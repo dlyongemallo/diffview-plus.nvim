@@ -310,16 +310,21 @@ end, { desc = 'Diffview commit' })
 <details>
 <summary><b>Commit Graph</b></summary>
 
-To browse a commit graph and open its commits in diffview, you have two
-options. [Neogit](https://github.com/NeogitOrg/neogit) renders a graph
-natively (`graph_style = "unicode"` or `"kitty"`) and opens diffs through
-its diffview integration. Alternatively,
-[gitgraph.nvim](https://github.com/isakbm/gitgraph.nvim) is a lightweight,
-graph-only alternative.
+To browse a commit graph and open its commits in diffview, wire one of these
+graph plugins to `:DiffviewOpen`. All three are git-only.
 
-gitgraph draws the graph and exposes `on_select_commit` /
-`on_select_range_commit` hooks. Wire them to `:DiffviewOpen` so that pressing
-`<CR>` on a commit or a visual selection opens it in diffview's layouts.
+- [gitgraph.nvim](https://github.com/isakbm/gitgraph.nvim) is lightweight and
+  graph-only, with `on_select_commit` / `on_select_range_commit` hooks.
+- [vim-flog](https://github.com/rbong/vim-flog) opens the graph in its own tab
+  (`:Flog`) or a docked split (`:Flogsplit`) and exposes a documented
+  `flog#Format()` interface (requires
+  [vim-fugitive](https://github.com/tpope/vim-fugitive)).
+- [Neogit](https://github.com/NeogitOrg/neogit) renders a graph natively
+  (`graph_style = "unicode"` or `"kitty"`) and opens diffs through its built-in
+  diffview integration.
+
+**gitgraph.nvim** draws the graph and fires its hooks on selection. Wire them so
+that `<CR>` on a commit or a visual range opens it in diffview's layouts.
 
 ```lua
 require("gitgraph").setup({
@@ -342,6 +347,59 @@ end, { desc = "Commit graph" })
 
 gitgraph can render the graph with plain box-drawing characters or with Kitty
 terminal branch glyphs via its `symbols` table; see its README for details.
+
+**vim-flog** opens the graph in its own tab (`:Flog`) or a docked split
+(`:Flogsplit`), and requires
+[vim-fugitive](https://github.com/tpope/vim-fugitive). It opens commits through
+fugitive by default, so rebind `<CR>` in its `floggraph` buffer to route them to
+diffview instead. `flog#Format()` resolves `%h` (the hash under the cursor) and
+`%(h'<,'>)` (the hashes in the visual selection, newest first; requires
+vim-flog v3.0.0+). Avoid binding `dd` / `dv` yourself; flog already uses those
+for its built-in diff.
+
+```lua
+-- Open commits from vim-flog's graph in diffview instead of fugitive.
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = "floggraph",
+  callback = function(ev)
+    -- <CR> on a commit: show that commit's own changes.
+    vim.keymap.set("n", "<cr>", function()
+      local hash = vim.fn["flog#Format"]("%h")
+      if hash ~= "" then
+        vim.cmd("DiffviewOpen " .. hash .. "^!")
+      end
+    end, { buffer = ev.buf, desc = "Diffview commit" })
+    -- <CR> over a visual range: diff the whole selection.
+    vim.keymap.set("x", "<cr>", function()
+      vim.cmd("normal! \27") -- Leave visual mode so '< and '> are set.
+      local hashes = vim.split(
+        vim.fn["flog#Format"]("%(h'<,'>)"), " ", { trimempty = true })
+      if #hashes > 0 then
+        -- flog lists commits newest first, so the last hash is the oldest.
+        vim.cmd("DiffviewOpen " .. hashes[#hashes] .. "~1.." .. hashes[1])
+      end
+    end, { buffer = ev.buf, desc = "Diffview range" })
+  end,
+})
+
+-- Use `:Flog` for a full-tab graph, or `:Flogsplit` for a docked side panel.
+vim.keymap.set("n", "<leader>dg", "<cmd>Flog<cr>", { desc = "Commit graph" })
+```
+
+**Neogit** needs no extra wiring: enable its diffview integration
+(`integrations = { diffview = true }`) and opening a commit from its log view
+uses diffview directly.
+
+None of these plugins serialize their own state, so to restore the panel after
+loading a session, regenerate it on `SessionLoadPost`:
+
+```lua
+vim.api.nvim_create_autocmd("SessionLoadPost", {
+  callback = function()
+    vim.cmd("Flog") -- or your gitgraph draw / Neogit log command.
+  end,
+})
+```
 
 When you open commits from a graph, the graph is already your navigation
 surface, so diffview's own file panel is redundant. Pass `--no-panel` to omit
