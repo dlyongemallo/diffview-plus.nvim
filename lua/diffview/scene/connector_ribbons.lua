@@ -23,6 +23,15 @@ local FOLD_NS = api.nvim_create_namespace("diffview_connector_ribbons_fold_watch
 local DEBOUNCE_MS = 16
 local INSERT_DEBOUNCE_MS = 100
 
+-- Confine per-instance gutter `number_hl_group` extmarks to this layout's diff
+-- windows so they do not leak into other windows displaying the same buffer.
+local has_stable_win_ns = api.nvim_win_add_ns ~= nil and api.nvim_win_remove_ns ~= nil
+local win_add_ns = has_stable_win_ns and api.nvim_win_add_ns or nil ---@type (fun(win: integer, ns: integer): boolean?)?
+local win_remove_ns = has_stable_win_ns and api.nvim_win_remove_ns or nil ---@type (fun(win: integer, ns: integer): boolean?)?
+---@diagnostic disable-next-line: undefined-field -- experimental 0.11 API.
+local ns_set = api.nvim__ns_set ---@type fun(ns: integer, opts: table): table?
+local WIN_SCOPE_SUPPORTED = has_stable_win_ns or ns_set ~= nil
+
 local next_instance_id = 0
 local next_buf_id = 0
 local syncing_winbar = false
@@ -244,18 +253,58 @@ local function normalize_case(lines)
   return out
 end
 
+---Normalise horizontal whitespace in `line` according to active `'diffopt'`
+---whitespace-ignore flags (`iwhiteall`, `iwhite`, `iwhiteeol`), matching `xdiff`.
+---@param line string
+---@param opts? table
+---@return string
+local function normalize_line_ws(line, opts)
+  if not opts then
+    return line
+  end
+  if opts.ignore_whitespace then
+    return (line:gsub("[ \t\r]+", ""))
+  elseif opts.ignore_whitespace_change then
+    -- `iwhite` collapses runs of spaces/tabs to a single space and strips
+    -- trailing whitespace, matching Neovim's `diff_cmp`.
+    return (line:gsub("[ \t\r]+$", ""):gsub("[ \t\r]+", " "))
+  elseif opts.ignore_whitespace_change_at_eol then
+    return (line:gsub("[ \t\r]+$", ""))
+  end
+  return line
+end
+
+---@param opts? table
+---@return boolean
+local function has_ws_ignore(opts)
+  return opts ~= nil
+    and (
+      opts.ignore_whitespace == true
+      or opts.ignore_whitespace_change == true
+      or opts.ignore_whitespace_change_at_eol == true
+    )
+end
+
 ---@param lines string[][]
 ---@param first integer
 ---@param first_range { start: integer, count: integer }
 ---@param second integer
 ---@param second_range { start: integer, count: integer }
+---@param opts? table
 ---@return boolean
-local function same_lines(lines, first, first_range, second, second_range)
+local function same_lines(lines, first, first_range, second, second_range, opts)
   if first_range.count ~= second_range.count then
     return false
   end
+  local ws = has_ws_ignore(opts)
   for offset = 0, first_range.count - 1 do
-    if lines[first][first_range.start + offset] ~= lines[second][second_range.start + offset] then
+    local l1 = lines[first][first_range.start + offset]
+    local l2 = lines[second][second_range.start + offset]
+    if ws then
+      l1 = normalize_line_ws(l1 or "", opts)
+      l2 = normalize_line_ws(l2 or "", opts)
+    end
+    if l1 ~= l2 then
       return false
     end
   end
@@ -267,8 +316,9 @@ end
 ---@param block table<integer, { start: integer, count: integer }>
 ---@param index integer
 ---@param lines string[][]
+---@param opts? table
 ---@return integer
-local function changed_count(block, index, lines)
+local function changed_count(block, index, lines, opts)
   local longest = 0
   local same = true
   for other, other_range in pairs(block) do
@@ -276,7 +326,7 @@ local function changed_count(block, index, lines)
       if other_range.count > longest then
         longest = other_range.count
       end
-      same = same and same_lines(lines, index, block[index], other, other_range)
+      same = same and same_lines(lines, index, block[index], other, other_range, opts)
     end
   end
   return same and 0 or math.min(block[index].count, longest)
@@ -288,15 +338,16 @@ end
 ---@param left integer
 ---@param right integer
 ---@param lines string[][]
+---@param opts? table
 ---@return diffview.RibbonHunk[]
-local function hunks_between(block, left, right, lines)
+local function hunks_between(block, left, right, lines, opts)
   local lr, rr = block[left], block[right]
   if lr.count == 0 and rr.count == 0 then
     return {}
   end
 
-  local lc = changed_count(block, left, lines)
-  local rc = changed_count(block, right, lines)
+  local lc = changed_count(block, left, lines, opts)
+  local rc = changed_count(block, right, lines, opts)
 
   -- Both sides hold identical lines that differ only from a third buffer.
   if lc == 0 and rc == 0 and lr.count > 0 and rr.count > 0 then
@@ -434,7 +485,10 @@ local function matched_char_count(h1, h2)
   return total
 end
 
-local LINEMATCH_MAX_STATES = 25000
+-- Cap DP table size to keep worst-case LuaJIT latency well under one 16 ms
+-- frame while covering all 3-way blocks up to `linematch:70` (`24^3 = 13,824`)
+-- and 4-way blocks up to 10 lines per pane (`11^4 = 14,641`).
+local LINEMATCH_MAX_STATES = 15000
 
 ---Refine a 3- or 4-buffer diff block with dynamic-programming line alignment
 ---when `linematch` is enabled and the block has more than two distinct sides.
@@ -624,15 +678,23 @@ local function linematch_multi_block(cmp_lines, block, nbuf, opts)
   local open_mask = nil
 
   local cur = 1
+  local ws = has_ws_ignore(opts)
   while cur < total_states do
     local m = dp_mask[cur]
     cur = dp_next[cur]
     local all_same = false
     if m == max_mask then
       all_same = true
-      local first_line = cmp_lines[1][block[1].start + off[1]]
+      local first_line = cmp_lines[1][block[1].start + off[1]] or ""
+      if ws then
+        first_line = normalize_line_ws(first_line, opts)
+      end
       for j = 2, nbuf do
-        if cmp_lines[j][block[j].start + off[j]] ~= first_line then
+        local lj = cmp_lines[j][block[j].start + off[j]] or ""
+        if ws then
+          lj = normalize_line_ws(lj, opts)
+        end
+        if lj ~= first_line then
           all_same = false
           break
         end
@@ -797,12 +859,12 @@ local function build_multi_blocks(cmp_lines, texts, opts)
       local b_rep = nil
       local two_sided = true
       for j = 2, nbuf do
-        if same_lines(cmp_lines, 1, block[1], j, block[j]) then
+        if same_lines(cmp_lines, 1, block[1], j, block[j], opts) then
           group_a[#group_a + 1] = j
         elseif not b_rep then
           b_rep = j
           group_b[#group_b + 1] = j
-        elseif same_lines(cmp_lines, b_rep, block[b_rep], j, block[j]) then
+        elseif same_lines(cmp_lines, b_rep, block[b_rep], j, block[j], opts) then
           group_b[#group_b + 1] = j
         else
           two_sided = false
@@ -910,7 +972,7 @@ local function compute_hunks_from_lines(line_lists, links, diff_opts, icase)
   for link_idx, link in ipairs(links) do
     local hlist = {}
     for _, block in ipairs(blocks) do
-      local items = hunks_between(block, link[1], link[2], cmp_lines)
+      local items = hunks_between(block, link[1], link[2], cmp_lines, opts)
       for _, h in ipairs(items) do
         hlist[#hlist + 1] = h
       end
@@ -1009,6 +1071,33 @@ local function get_hl_group(fg, bg)
   end
   if bg then
     spec.bg = bg.gui
+    spec.ctermbg = bg.cterm
+  end
+  api.nvim_set_hl(0, name, spec)
+  hl_cache[key] = name
+  return name
+end
+
+---Get or define a background-only highlight group for `number_hl_group` gutter
+---tinting so line numbers keep readable foreground contrast.
+---@param bg? diffview.RibbonColor
+---@return string?
+local function get_gutter_hl_group(bg)
+  if not bg then
+    return nil
+  end
+  local token = color_token(bg)
+  local key = "gutter__" .. token
+  local cached = hl_cache[key]
+  if cached then
+    return cached
+  end
+  local name = "DiffviewRibbonGutter_" .. token
+  local spec = {}
+  if bg.gui ~= nil then
+    spec.bg = bg.gui
+  end
+  if bg.cterm ~= nil then
     spec.ctermbg = bg.cterm
   end
   api.nvim_set_hl(0, name, spec)
@@ -1690,6 +1779,10 @@ end
 ---@field _warned_ambiwidth boolean
 ---@field _win_geom_fp table<integer, string>
 ---@field _pending_fold_render boolean
+---@field _gutter_ns integer
+---@field _gutter_bufs table<integer, integer>
+---@field _gutter_keys table<integer, string>
+---@field _gutter_scoped_wins table<integer, boolean>
 local ConnectorRibbons = oop.create_class("ConnectorRibbons")
 
 ---@param layout Layout
@@ -1705,6 +1798,10 @@ function ConnectorRibbons:init(layout)
   self._warned_ambiwidth = false
   self._win_geom_fp = {}
   self._pending_fold_render = false
+  self._gutter_ns = api.nvim_create_namespace("")
+  self._gutter_bufs = {}
+  self._gutter_keys = {}
+  self._gutter_scoped_wins = {}
 end
 
 ---Compute a safe divider width clamped against the row's available columns so
@@ -2095,6 +2192,7 @@ end
 ---Force the next `render()` to recompute hunks and repaint every divider.
 function ConnectorRibbons:invalidate()
   self._hunks_key = nil
+  self._gutter_keys = {}
   for _, slot in ipairs(self.slots) do
     slot.render_key = nil
   end
@@ -2243,6 +2341,218 @@ function ConnectorRibbons:_check_ambiwidth_warning(style)
   end
 end
 
+---Synchronise window scoping for this instance's gutter extmark namespace so
+---`number_hl_group` marks never leak into other windows showing the same buffer.
+---@param target_wins table<integer, boolean>
+function ConnectorRibbons:_sync_gutter_scope(target_wins)
+  if not WIN_SCOPE_SUPPORTED then
+    return
+  end
+  local changed = false
+  for wid in pairs(target_wins) do
+    if not self._gutter_scoped_wins[wid] then
+      changed = true
+      break
+    end
+  end
+  if not changed then
+    for wid in pairs(self._gutter_scoped_wins) do
+      if not target_wins[wid] then
+        changed = true
+        break
+      end
+    end
+  end
+  if not changed then
+    return
+  end
+
+  if win_add_ns and win_remove_ns then
+    for wid in pairs(self._gutter_scoped_wins) do
+      if not target_wins[wid] and api.nvim_win_is_valid(wid) then
+        pcall(win_remove_ns, wid, self._gutter_ns)
+      end
+    end
+    for wid in pairs(target_wins) do
+      if not self._gutter_scoped_wins[wid] and api.nvim_win_is_valid(wid) then
+        pcall(win_add_ns, wid, self._gutter_ns)
+      end
+    end
+  elseif ns_set then
+    local wins = {}
+    for wid in pairs(target_wins) do
+      if api.nvim_win_is_valid(wid) then
+        wins[#wins + 1] = wid
+      end
+    end
+    pcall(ns_set, self._gutter_ns, { wins = wins })
+  end
+
+  self._gutter_scoped_wins = {}
+  for wid in pairs(target_wins) do
+    if api.nvim_win_is_valid(wid) then
+      self._gutter_scoped_wins[wid] = true
+    end
+  end
+end
+
+---Clear all gutter `number_hl_group` extmarks and release window scoping.
+function ConnectorRibbons:_clear_gutter_marks()
+  local seen = {}
+  for _, buf in pairs(self._gutter_bufs) do
+    if buf and not seen[buf] and api.nvim_buf_is_valid(buf) then
+      seen[buf] = true
+      api.nvim_buf_clear_namespace(buf, self._gutter_ns, 0, -1)
+    end
+  end
+  self:_sync_gutter_scope({})
+  self._gutter_bufs = {}
+  self._gutter_keys = {}
+end
+
+local GUTTER_KIND_PRIO = { add = 1, delete = 1, change = 2 }
+
+---Update per-window `number_hl_group` gutter tinting across active diff panes
+---so ribbon colours continue across the line-number column.
+---@param hunks_per_slot diffview.RibbonHunk[][]?
+---@param slot_palettes table<integer, diffview.RibbonPalette>
+function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
+  -- Collect active windows and their per-line highlight colours across slots.
+  ---@type table<integer, boolean>
+  local active_wins = {}
+  ---@type table<integer, table<integer, { prio: integer, color: diffview.RibbonColor }>>
+  local win_marks = {}
+  ---@type table<integer, integer>
+  local active_bufs = {}
+
+  local function record_lines(wid, start_lnum, count, kind, color)
+    if count <= 0 or not color then
+      return
+    end
+    local marks = win_marks[wid]
+    if not marks then
+      marks = {}
+      win_marks[wid] = marks
+    end
+    local prio = GUTTER_KIND_PRIO[kind] or 1
+    for lnum = start_lnum, start_lnum + count - 1 do
+      local existing = marks[lnum]
+      if not existing or prio >= existing.prio then
+        marks[lnum] = { prio = prio, color = color }
+      end
+    end
+  end
+
+  for idx, slot in ipairs(self.slots) do
+    local palette = slot_palettes[idx]
+    local hunks = hunks_per_slot and hunks_per_slot[idx]
+    if
+      palette
+      and hunks
+      and slot.left:is_valid()
+      and slot.right:is_valid()
+      and not slot.left:is_nulled()
+      and not slot.right:is_nulled()
+    then
+      local lw, rw = slot.left.id, slot.right.id
+      active_wins[lw] = true
+      active_wins[rw] = true
+      active_bufs[lw] = api.nvim_win_get_buf(lw)
+      active_bufs[rw] = api.nvim_win_get_buf(rw)
+      for _, h in ipairs(hunks) do
+        local c = palette[h.kind]
+        record_lines(lw, h.left_start, h.left_count, h.kind, c)
+        record_lines(rw, h.right_start, h.right_count, h.kind, c)
+      end
+    end
+  end
+
+  self:_sync_gutter_scope(active_wins)
+
+  -- Clear marks from buffers that are no longer displayed in any active window.
+  local live_bufs = {}
+  for _, buf in pairs(active_bufs) do
+    live_bufs[buf] = true
+  end
+  for wid, old_buf in pairs(self._gutter_bufs) do
+    if not active_wins[wid] or active_bufs[wid] ~= old_buf then
+      if old_buf and not live_bufs[old_buf] and api.nvim_buf_is_valid(old_buf) then
+        api.nvim_buf_clear_namespace(old_buf, self._gutter_ns, 0, -1)
+      end
+      if not active_wins[wid] then
+        self._gutter_bufs[wid] = nil
+        self._gutter_keys[wid] = nil
+      end
+    end
+  end
+
+  -- Merge marks by buffer so shared buffers are cleared once before writing.
+  local buf_entries = {}
+  local buf_wins = {}
+  for wid, buf in pairs(active_bufs) do
+    if api.nvim_buf_is_valid(buf) then
+      buf_wins[buf] = buf_wins[buf] or {}
+      buf_wins[buf][#buf_wins[buf] + 1] = wid
+      local dst = buf_entries[buf]
+      if not dst then
+        dst = {}
+        buf_entries[buf] = dst
+      end
+      local marks = win_marks[wid]
+      if marks then
+        for lnum, entry in pairs(marks) do
+          local existing = dst[lnum]
+          if not existing or entry.prio >= existing.prio then
+            dst[lnum] = entry
+          end
+        end
+      end
+    end
+  end
+
+  for buf, marks in pairs(buf_entries) do
+    local lnums = {}
+    for lnum in pairs(marks) do
+      lnums[#lnums + 1] = lnum
+    end
+    table.sort(lnums)
+
+    local key_parts = { tostring(buf), tostring(api.nvim_buf_get_changedtick(buf)) }
+    for _, lnum in ipairs(lnums) do
+      key_parts[#key_parts + 1] = lnum .. ":" .. color_token(marks[lnum].color)
+    end
+    local key = table.concat(key_parts, "|")
+
+    local needs_update = false
+    for _, wid in ipairs(buf_wins[buf]) do
+      if self._gutter_keys[wid] ~= key or self._gutter_bufs[wid] ~= buf then
+        needs_update = true
+        break
+      end
+    end
+
+    if needs_update then
+      api.nvim_buf_clear_namespace(buf, self._gutter_ns, 0, -1)
+      local line_count = api.nvim_buf_line_count(buf)
+      for _, lnum in ipairs(lnums) do
+        if lnum >= 1 and lnum <= line_count then
+          local hl = get_gutter_hl_group(marks[lnum].color)
+          if hl then
+            api.nvim_buf_set_extmark(buf, self._gutter_ns, lnum - 1, 0, {
+              number_hl_group = hl,
+              priority = 90,
+            })
+          end
+        end
+      end
+      for _, wid in ipairs(buf_wins[buf]) do
+        self._gutter_bufs[wid] = buf
+        self._gutter_keys[wid] = key
+      end
+    end
+  end
+end
+
 ---Render all divider windows for the current viewport and diff state.
 function ConnectorRibbons:render()
   if self._destroying or #self.slots == 0 or not self:_is_tab_active() then
@@ -2255,6 +2565,7 @@ function ConnectorRibbons:render()
   local sep_char = vertical_sep_char()
   local hunks_per_slot = self:_current_hunks()
   local rendered_live = false
+  local slot_palettes = {}
 
   for idx, slot in ipairs(self.slots) do
     sync_winbar(slot)
@@ -2284,6 +2595,7 @@ function ConnectorRibbons:render()
         local right_vp = measure_viewport(slot.right.id)
         if left_vp and right_vp then
           local palette = resolve_palette(slot.left.id, slot.right.id)
+          slot_palettes[idx] = palette
           -- Reached only when `is_empty` was false, which required
           -- `hunks_per_slot` to be non-nil.
           local slot_hunks = (hunks_per_slot or {})[idx] or {}
@@ -2318,6 +2630,8 @@ function ConnectorRibbons:render()
     end
   end
 
+  self:_render_gutter(hunks_per_slot, slot_palettes)
+
   if rendered_live then
     self:_check_filler_warning()
     self:_check_ambiwidth_warning(style)
@@ -2330,6 +2644,8 @@ function ConnectorRibbons:destroy()
     return
   end
   self._destroying = true
+
+  self:_clear_gutter_marks()
 
   if self.timer then
     pcall(self.timer.stop, self.timer)
