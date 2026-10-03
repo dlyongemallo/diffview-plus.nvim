@@ -133,6 +133,23 @@ end
 ---@field float_cfg_key? string Last `{ row, col, width, height }` applied to `float_win`.
 ---@field buf? integer Scratch buffer displayed in `float_win` with rendered ribbons.
 ---@field render_key? string
+---@field backend_state? table Optional backend-private per-slot state (e.g., Kitty image IDs).
+
+---@class diffview.RibbonRenderCtx
+---@field slot diffview.RibbonSlot
+---@field ribbons diffview.RibbonSpan[]
+---@field width integer
+---@field height integer
+---@field palette diffview.RibbonPalette
+---@field style DiffviewConnectorRibbonStyle
+---@field sep_char string
+---@field is_empty boolean
+
+---@class diffview.RibbonRenderer
+---@field name string
+---@field render_slot fun(ctx: diffview.RibbonRenderCtx)
+---@field destroy_slot fun(slot: diffview.RibbonSlot)
+---@field check_warnings? fun(ribbons: ConnectorRibbons, style: DiffviewConnectorRibbonStyle)
 
 ---Encode a Unicode codepoint as UTF-8.
 ---@param cp integer
@@ -1653,6 +1670,7 @@ local function close_slot_float(slot)
   slot.float_win = nil
   slot.float_cfg_key = nil
   slot.render_key = nil
+  slot.backend_state = nil
 end
 
 ---Compute the exact editor-relative rectangle for `slot`'s overlay float.
@@ -1765,11 +1783,86 @@ local function sync_winbar(slot)
   end
 end
 
+---Build a deterministic cache key for a unicode-rendered divider frame.
+---@param render_style string
+---@param ctx diffview.RibbonRenderCtx
+---@return string
+local function build_unicode_render_key(render_style, ctx)
+  if ctx.is_empty then
+    return "blank|" .. ctx.width .. "x" .. ctx.height .. "|" .. ctx.sep_char
+  end
+  local key_parts = {
+    render_style,
+    ctx.width .. "x" .. ctx.height,
+    ctx.sep_char,
+    color_token(ctx.palette.add),
+    color_token(ctx.palette.delete),
+    color_token(ctx.palette.change),
+  }
+  for _, r in ipairs(ctx.ribbons) do
+    key_parts[#key_parts + 1] = string.format(
+      "%s:%.2f,%.2f,%.2f,%.2f",
+      r.kind,
+      r.left_top,
+      r.left_bottom,
+      r.right_top,
+      r.right_bottom
+    )
+  end
+  return table.concat(key_parts, "|")
+end
+
+---@type diffview.RibbonRenderer
+local UNICODE_RENDERER = {
+  name = "unicode",
+  render_slot = function(ctx)
+    local slot = ctx.slot
+    if not (slot.buf and slot.float_win) then
+      return
+    end
+    local render_style = effective_raster_style(ctx.style)
+    local key = build_unicode_render_key(render_style, ctx)
+    if slot.render_key == key then
+      return
+    end
+    slot.render_key = key
+    local lines, hls = rasterize(
+      ctx.is_empty and {} or ctx.ribbons,
+      ctx.width,
+      ctx.height,
+      ctx.is_empty and {} or ctx.palette,
+      ctx.style,
+      ctx.sep_char
+    )
+    write_divider(slot.buf, slot.float_win, lines, hls)
+  end,
+  destroy_slot = function(slot)
+    close_slot_float(slot)
+  end,
+  check_warnings = function(ribbons, style)
+    ribbons:_check_ambiwidth_warning(style)
+  end,
+}
+
+---@type table<string, diffview.RibbonRenderer>
+local RENDERERS = {
+  unicode = UNICODE_RENDERER,
+}
+
+---Select the renderer backend for `style`. Future backends (e.g., Kitty
+---graphics) plug in here while sharing all diff, geometry, and slot code.
+---@param style DiffviewConnectorRibbonStyle
+---@return diffview.RibbonRenderer
+local function resolve_renderer(style)
+  return RENDERERS[style] or UNICODE_RENDERER
+end
+
 ---@class ConnectorRibbons : diffview.Object
 ---@field layout Layout
 ---@field slots diffview.RibbonSlot[]
 ---@field augroup? integer
 ---@field timer? uv_timer_t
+---@field _renderer diffview.RibbonRenderer
 ---@field _hunks_key? string
 ---@field _hunks diffview.RibbonHunk[][]
 ---@field _destroying boolean
@@ -1789,6 +1882,7 @@ local ConnectorRibbons = oop.create_class("ConnectorRibbons")
 function ConnectorRibbons:init(layout)
   self.layout = layout
   self.slots = {}
+  self._renderer = UNICODE_RENDERER
   self._hunks_key = nil
   self._hunks = {}
   self._destroying = false
@@ -2561,7 +2655,14 @@ function ConnectorRibbons:render()
 
   local conf = config.get_config().view.connector_ribbons
   local style = conf.style
-  local render_style = effective_raster_style(style)
+  local renderer = resolve_renderer(style)
+  if self._renderer ~= renderer then
+    for _, slot in ipairs(self.slots) do
+      self._renderer.destroy_slot(slot)
+    end
+    self._renderer = renderer
+  end
+
   local sep_char = vertical_sep_char()
   local hunks_per_slot = self:_current_hunks()
   local rendered_live = false
@@ -2572,7 +2673,7 @@ function ConnectorRibbons:render()
 
     local row, col, div_w, div_h = compute_slot_rect(slot)
     if not (row and col and div_w and div_h) then
-      close_slot_float(slot)
+      renderer.destroy_slot(slot)
     elseif ensure_float(slot, row, col, div_w, div_h) then
       local is_empty = not (
         hunks_per_slot
@@ -2583,12 +2684,16 @@ function ConnectorRibbons:render()
       )
 
       if is_empty then
-        local key = "blank|" .. div_w .. "x" .. div_h .. "|" .. sep_char
-        if slot.render_key ~= key then
-          slot.render_key = key
-          local lines, hls = rasterize({}, div_w, div_h, {}, style, sep_char)
-          write_divider(slot.buf, slot.float_win, lines, hls)
-        end
+        renderer.render_slot({
+          slot = slot,
+          ribbons = {},
+          width = div_w,
+          height = div_h,
+          palette = {},
+          style = style,
+          sep_char = sep_char,
+          is_empty = true,
+        })
       else
         rendered_live = true
         local left_vp = measure_viewport(slot.left.id)
@@ -2600,31 +2705,16 @@ function ConnectorRibbons:render()
           -- `hunks_per_slot` to be non-nil.
           local slot_hunks = (hunks_per_slot or {})[idx] or {}
           local ribbons = compute_ribbons(slot_hunks, left_vp, right_vp, row, div_h)
-
-          local key_parts = {
-            render_style,
-            div_w .. "x" .. div_h,
-            sep_char,
-            color_token(palette.add),
-            color_token(palette.delete),
-            color_token(palette.change),
-          }
-          for _, r in ipairs(ribbons) do
-            key_parts[#key_parts + 1] = string.format(
-              "%s:%.2f,%.2f,%.2f,%.2f",
-              r.kind,
-              r.left_top,
-              r.left_bottom,
-              r.right_top,
-              r.right_bottom
-            )
-          end
-          local key = table.concat(key_parts, "|")
-          if slot.render_key ~= key then
-            slot.render_key = key
-            local lines, hls = rasterize(ribbons, div_w, div_h, palette, style, sep_char)
-            write_divider(slot.buf, slot.float_win, lines, hls)
-          end
+          renderer.render_slot({
+            slot = slot,
+            ribbons = ribbons,
+            width = div_w,
+            height = div_h,
+            palette = palette,
+            style = style,
+            sep_char = sep_char,
+            is_empty = false,
+          })
         end
       end
     end
@@ -2634,7 +2724,9 @@ function ConnectorRibbons:render()
 
   if rendered_live then
     self:_check_filler_warning()
-    self:_check_ambiwidth_warning(style)
+    if renderer.check_warnings then
+      renderer.check_warnings(self, style)
+    end
   end
 end
 
@@ -2659,7 +2751,7 @@ function ConnectorRibbons:destroy()
   end
 
   for _, slot in ipairs(self.slots) do
-    close_slot_float(slot)
+    self._renderer.destroy_slot(slot)
     if slot.win and api.nvim_win_is_valid(slot.win) then
       pcall(api.nvim_win_close, slot.win, true)
     end
@@ -2695,6 +2787,8 @@ M._test = {
   end,
   rasterize = rasterize,
   ease = ease,
+  resolve_renderer = resolve_renderer,
+  renderers = RENDERERS,
   clear_hl_cache = function()
     hl_cache = {}
   end,
