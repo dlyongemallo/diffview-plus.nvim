@@ -88,6 +88,19 @@ describe("diffview.scene.connector_ribbons", function()
       eq(true, conf.enabled)
       eq("sextant", conf.style)
       eq(6, conf.width)
+
+      for _, s in ipairs({ "wedge", "auto" }) do
+        config.setup({
+          view = {
+            connector_ribbons = {
+              enabled = true,
+              style = s,
+              width = 3,
+            },
+          },
+        })
+        eq(s, config.get_config().view.connector_ribbons.style)
+      end
     end)
 
     it("falls back to defaults on invalid style, out-of-range width, or non-table", function()
@@ -709,6 +722,201 @@ describe("diffview.scene.connector_ribbons", function()
         assert.is_true(ok, err)
       end
     )
+
+    it("detects Legacy Computing terminal support conservatively for auto style", function()
+      local tty_uis = { { stdout_tty = true } }
+      local gui_uis = { { stdout_tty = false } }
+
+      assert.is_true(rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1" }, tty_uis))
+      assert.is_true(rt.supports_legacy_computing({ TERM = "xterm-kitty" }, tty_uis))
+      assert.is_true(rt.supports_legacy_computing({ GHOSTTY_RESOURCES_DIR = "/usr/share/ghostty" }, tty_uis))
+      assert.is_true(rt.supports_legacy_computing({ TERM_PROGRAM = "WezTerm" }, tty_uis))
+      assert.is_true(rt.supports_legacy_computing({ TERM = "foot" }, tty_uis))
+      assert.is_true(rt.supports_legacy_computing({ WT_SESSION = "guid" }, tty_uis))
+      assert.is_true(rt.supports_legacy_computing({ CONTOUR_PROFILE = "default" }, tty_uis))
+      assert.is_true(rt.supports_legacy_computing({ KONSOLE_VERSION = "240200" }, tty_uis))
+
+      -- Alacritty (lacks built-in `U+1FB3C..U+1FB67` wedges), older Konsole,
+      -- unknown terminals, multiplexers, and GUIs fall back safely.
+      assert.is_false(rt.supports_legacy_computing({ ALACRITTY_SOCKET = "/tmp/alac.sock" }, tty_uis))
+      assert.is_false(rt.supports_legacy_computing({ KONSOLE_VERSION = "230800" }, tty_uis))
+      assert.is_false(rt.supports_legacy_computing({ TERM = "xterm-256color" }, tty_uis))
+      assert.is_false(
+        rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", TMUX = "/tmp/tmux-1000/default,1,0" }, tty_uis)
+      )
+      assert.is_false(rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", STY = "1234.pts" }, tty_uis))
+      assert.is_false(rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", ZELLIJ = "0" }, tty_uis))
+      assert.is_false(
+        rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", ZELLIJ_SESSION_NAME = "work" }, tty_uis)
+      )
+      assert.is_false(rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1" }, gui_uis))
+      -- Mixed GUI + TUI sessions must fail closed.
+      assert.is_false(
+        rt.supports_legacy_computing(
+          { KITTY_WINDOW_ID = "1" },
+          { { stdout_tty = true }, { stdout_tty = false } }
+        )
+      )
+      -- Remote-UI / mismatched `term_name` sessions must validate the active UI
+      -- rather than inheriting the server's `KITTY_WINDOW_ID`.
+      assert.is_false(
+        rt.supports_legacy_computing(
+          { KITTY_WINDOW_ID = "1", TERM = "xterm-kitty" },
+          { { stdout_tty = true, term_name = "xterm-256color" } }
+        )
+      )
+      assert.is_true(
+        rt.supports_legacy_computing(
+          { TERM = "xterm-256color" },
+          { { stdout_tty = true, term_name = "xterm-kitty" } }
+        )
+      )
+      assert.is_false(
+        rt.supports_legacy_computing(
+          { KITTY_WINDOW_ID = "1", TERM = "xterm-kitty" },
+          {
+            { stdout_tty = true, term_name = "xterm-kitty" },
+            { stdout_tty = true, term_name = "alacritty" },
+          }
+        )
+      )
+      assert.is_true(
+        rt.supports_legacy_computing(
+          { TERM = "xterm-256color" },
+          {
+            { stdout_tty = true, term_name = "xterm-kitty" },
+            { stdout_tty = true, term_name = "xterm-ghostty" },
+          }
+        )
+      )
+    end)
+
+    it("rasterises smooth Legacy Computing wedges, seamless touching diagonals, and thin-band fallbacks", function()
+      local palette = {
+        add = { gui = 0x228833 },
+        delete = { gui = 0xaa3344 },
+        change = { gui = 0x3355aa },
+      }
+
+      -- Verify exact complementary diagonal glyphs for rising, falling, and steep edges.
+      local ch_b, sig_b = rt.edge_to_wedge(1, 0, true)
+      local ch_a, sig_a = rt.edge_to_wedge(1, 0, false)
+      eq("◢", ch_b)
+      eq("◤", ch_a)
+      eq(sig_b, sig_a)
+
+      local ch_fb, sig_fb = rt.edge_to_wedge(0, 1, true)
+      local ch_fa, sig_fa = rt.edge_to_wedge(0, 1, false)
+      eq("◣", ch_fb)
+      eq("◥", ch_fa)
+      eq(sig_fb, sig_fa)
+
+      -- Steep crossing exiting top midpoint uses `U+1FB45` / `U+1FB5B`.
+      local ch_st_b, sig_st_b = rt.edge_to_wedge(1, -1, true)
+      local ch_st_a, sig_st_a = rt.edge_to_wedge(1, -1, false)
+      eq(vim.fn.nr2char(0x1FB45), ch_st_b)
+      eq(vim.fn.nr2char(0x1FB5B), ch_st_a)
+      eq(sig_st_b, sig_st_a)
+
+      -- Through-cell diagonals crossing both `y = 0` and `y = 1` are exact
+      -- horizontal mirrors with matching dual-merge signatures.
+      local ch_tr_b, sig_tr_b = rt.edge_to_wedge(2, -2, true)
+      local ch_tr_a, sig_tr_a = rt.edge_to_wedge(2, -2, false)
+      local ch_tf_b, sig_tf_b = rt.edge_to_wedge(-2, 2, true)
+      local ch_tf_a, sig_tf_a = rt.edge_to_wedge(-2, 2, false)
+      eq("▐", ch_tr_b)
+      eq("▌", ch_tr_a)
+      eq(sig_tr_b, sig_tr_a)
+      eq("▌", ch_tf_b)
+      eq("▐", ch_tf_a)
+      eq(sig_tf_b, sig_tf_a)
+
+      -- Flat change ribbon fills every cell cleanly with full blocks.
+      local flat_lines = rt.rasterize({
+        { kind = "change", left_top = 1, left_bottom = 3, right_top = 1, right_bottom = 3 },
+      }, 4, 5, palette, "wedge")
+      eq("████", flat_lines[2])
+      eq("████", flat_lines[3])
+
+      -- Sloped expanding band produces smooth diagonal wedge characters.
+      local sloped_lines, sloped_hls = rt.rasterize({
+        { kind = "change", left_top = 1, left_bottom = 3, right_top = 0, right_bottom = 5 },
+      }, 4, 6, palette, "wedge")
+      local has_wedge = false
+      for _, line in ipairs(sloped_lines) do
+        for _, cp in ipairs({ 0x25E2, 0x25E3, 0x25E4, 0x25E5 }) do
+          if line:find(vim.fn.nr2char(cp), 1, true) then
+            has_wedge = true
+          end
+        end
+        for cp = 0x1FB3C, 0x1FB67 do
+          if line:find(vim.fn.nr2char(cp), 1, true) then
+            has_wedge = true
+          end
+        end
+      end
+      assert.is_true(has_wedge)
+      assert.is_true(#sloped_hls > 0)
+
+      -- Touching sloped change + add ribbons preserve both colours across every
+      -- overlapping boundary cell, even when zero-width tip expansion causes
+      -- differing quantized edge signatures (e.g., row 1, columns 1 and 2).
+      local dual_lines, dual_hls = rt.rasterize({
+        { kind = "change", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 1 },
+        { kind = "add", left_top = 2, left_bottom = 2, right_top = 1, right_bottom = 4 },
+      }, 4, 5, palette, "wedge")
+      local function cell_hl_at(lines_tbl, hls_tbl, target_row, target_col)
+        local line = lines_tbl[target_row + 1]
+        local byte_idx = vim.str_byteindex(line, target_col)
+        for _, item in ipairs(hls_tbl) do
+          if item[1] == target_row and byte_idx >= item[2] and byte_idx < item[3] then
+            return item[4]
+          end
+        end
+        return nil
+      end
+      for _, col in ipairs({ 1, 2 }) do
+        local hl_name = cell_hl_at(dual_lines, dual_hls, 1, col)
+        assert.is_truthy(hl_name and hl_name:find("228833", 1, true) and hl_name:find("3355aa", 1, true))
+      end
+
+      -- Partially occupied mixed-colour fallback cells preserve the full union
+      -- of occupied sub-cells instead of dropping the secondary ribbon's bits.
+      local partial_lines = rt.rasterize({
+        { kind = "change", left_top = 0, left_bottom = 1, right_top = 1, right_bottom = 2 },
+        { kind = "add", left_top = 1, left_bottom = 1, right_top = 2, right_bottom = 3 },
+      }, 3, 4, palette, "wedge")
+      local partial_row = partial_lines[2]
+      local col1_start = vim.str_byteindex(partial_row, 1)
+      local col1_end = vim.str_byteindex(partial_row, 2)
+      local col1_char = partial_row:sub(col1_start + 1, col1_end)
+      eq(rt.sextant_char(47), col1_char)
+
+      -- Ribbons whose palette entry is nil (cleared diff highlight) are skipped
+      -- cleanly instead of drawing normal-fg blocks or overwriting coloured ribbons.
+      local no_change_palette = { add = palette.add, delete = palette.delete, change = nil }
+      local nil_lines, nil_hls = rt.rasterize({
+        { kind = "change", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 2 },
+      }, 3, 2, no_change_palette, "wedge", "│")
+      eq(" │ ", nil_lines[1])
+      eq(" │ ", nil_lines[2])
+      eq("WinSeparator", nil_hls[1][4])
+      local overlap_lines, overlap_hls = rt.rasterize({
+        { kind = "add", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 2 },
+        { kind = "change", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 2 },
+      }, 3, 2, no_change_palette, "wedge")
+      eq("███", overlap_lines[1])
+      assert.is_truthy(overlap_hls[1][4]:find("228833", 1, true))
+
+      -- Under `ambiwidth=double`, `wedge` falls back cleanly to single-column `"block"`.
+      local orig_ambi = vim.o.ambiwidth
+      local ok, err = pcall(function()
+        vim.o.ambiwidth = "double"
+        eq("block", rt.effective_raster_style("wedge"))
+      end)
+      vim.o.ambiwidth = orig_ambi
+      assert.is_true(ok, err)
+    end)
   end)
 
   describe("winhighlight palette resolution", function()

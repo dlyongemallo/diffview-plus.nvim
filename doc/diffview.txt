@@ -1350,7 +1350,7 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
                 Enable connector ribbons between side-by-side diff panes.
                 Default: `false`.
 
-            {style} ("halfblock"|"sextant")
+            {style} ("halfblock"|"sextant"|"wedge"|"auto")
                 Sub-cell glyph style used to rasterise the ribbons.
                 Default: `"halfblock"`.
                 - `"halfblock"`: Universal 1x2 half-block glyphs (`▀`/`▄`/`█`).
@@ -1358,6 +1358,16 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
                 - `"sextant"`: 2x3 Unicode Legacy Computing sextant glyphs
                   (`U+1FB00..U+1FB3B`) for smoother curves in terminals or
                   fonts with Legacy Computing support.
+                - `"wedge"`: Unicode 13.0 Legacy Computing smooth mosaic
+                  diagonals (`U+1FB3C..U+1FB67` plus `◢`/`◣`/`◤`/`◥`),
+                  rendered as native anti-aliased vectors in terminals such as
+                  Kitty, Ghostty, WezTerm, Foot, Windows Terminal, Contour,
+                  and Konsole 24+ (falling back per-cell to sextants on thin
+                  bands).
+                - `"auto"`: Uses `"wedge"` when a direct-TTY terminal known to
+                  render Legacy Computing natively is detected, and falls back
+                  to `"halfblock"` elsewhere (e.g., `tmux`, `screen`, GUIs, or
+                  unknown terminals).
 
             {width} (integer)
                 Total width in columns of each connector divider between
