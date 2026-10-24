@@ -6,6 +6,7 @@
 
 local bit = require("bit")
 local config = require("diffview.config")
+local kitty = require("diffview.scene.connector_ribbons_kitty")
 local oop = require("diffview.oop")
 local utils = require("diffview.utils")
 
@@ -39,6 +40,8 @@ local syncing_winbar = false
 local hl_cache = {}
 ---@type table<integer, ConnectorRibbons>
 local watched_diff_wins = {}
+---@type table<ConnectorRibbons, boolean>
+local active_instances = {}
 local fold_provider_installed = false
 
 ---Unregister the shared fold decoration provider once no ribbon instances
@@ -1495,7 +1498,7 @@ end
 ---@return "halfblock"|"sextant"|"wedge"|"block"
 local function effective_raster_style(style)
   local target = style
-  if target == "auto" then
+  if target == "auto" or target == "kitty" then
     target = supports_legacy_computing() and "wedge" or "halfblock"
   end
 
@@ -2399,16 +2402,53 @@ local UNICODE_RENDERER = {
   end,
 }
 
+---@type diffview.RibbonRenderer
+local KITTY_RENDERER = kitty.create_renderer({
+  write_divider = write_divider,
+  close_slot_float = close_slot_float,
+  build_render_key = build_unicode_render_key,
+  fallback_render_slot = UNICODE_RENDERER.render_slot,
+})
+
 ---@type table<string, diffview.RibbonRenderer>
 local RENDERERS = {
   unicode = UNICODE_RENDERER,
+  kitty = KITTY_RENDERER,
 }
 
----Select the renderer backend for `style`. Future backends (e.g., Kitty
----graphics) plug in here while sharing all diff, geometry, and slot code.
+---Invalidate and schedule a re-render across active ribbon instances once an
+---asynchronous Kitty capability probe resolves or session eligibility changes.
+local function on_kitty_refresh()
+  vim.schedule(function()
+    for inst in pairs(active_instances) do
+      if not inst._destroying then
+        inst:invalidate()
+        inst:render()
+      end
+    end
+  end)
+end
+
+kitty.set_refresh_callback(on_kitty_refresh)
+
+---Select the renderer backend for `style`. For `"kitty"` and `"auto"`, uses
+---the probed Kitty Unicode-placeholder backend once confirmed on Neovim 0.12+,
+---starting the in-band probe lazily on first render while serving Unicode
+---immediately so there is never a blank frame.
 ---@param style DiffviewConnectorRibbonStyle
 ---@return diffview.RibbonRenderer
 local function resolve_renderer(style)
+  if style == "kitty" or style == "auto" then
+    local state = kitty.get_probe_state()
+    if state == "supported" and kitty.placeholder_is_single_width() then
+      return RENDERERS.kitty
+    elseif state == "idle" then
+      if style == "kitty" or kitty.can_probe() then
+        kitty.probe(on_kitty_refresh)
+      end
+    end
+    return UNICODE_RENDERER
+  end
   return RENDERERS[style] or UNICODE_RENDERER
 end
 
@@ -2425,6 +2465,7 @@ end
 ---@field _warned_filler boolean
 ---@field _warned_linematch boolean
 ---@field _warned_ambiwidth boolean
+---@field _warned_kitty boolean
 ---@field _win_geom_fp table<integer, string>
 ---@field _pending_fold_render boolean
 ---@field _gutter_ns integer
@@ -2445,6 +2486,7 @@ function ConnectorRibbons:init(layout)
   self._warned_filler = false
   self._warned_linematch = false
   self._warned_ambiwidth = false
+  self._warned_kitty = false
   self._win_geom_fp = {}
   self._pending_fold_render = false
   self._gutter_ns = api.nvim_create_namespace("")
@@ -2567,6 +2609,7 @@ function ConnectorRibbons:create()
     api.nvim_set_current_win(curwin)
   end
 
+  active_instances[self] = true
   for _, w in ipairs(self.layout.windows) do
     if w:is_valid() then
       watched_diff_wins[w.id] = self
@@ -2779,6 +2822,7 @@ function ConnectorRibbons:_install_autocmds()
     group = group,
     callback = function()
       hl_cache = {}
+      kitty.clear_hl_cache()
       if not self._destroying then
         self:invalidate()
         self:refresh()
@@ -2987,6 +3031,32 @@ function ConnectorRibbons:_check_ambiwidth_warning(style)
     end
   else
     self._warned_ambiwidth = false
+  end
+end
+
+---Warn once when `style = "kitty"` is requested explicitly on an environment
+---where the Kitty Unicode-placeholder probe determined it is unavailable.
+---@param style DiffviewConnectorRibbonStyle
+function ConnectorRibbons:_check_kitty_warning(style)
+  if style ~= "kitty" then
+    self._warned_kitty = false
+    return
+  end
+  local state, reason = kitty.get_probe_state()
+  if state == "unsupported" then
+    if not self._warned_kitty then
+      self._warned_kitty = true
+      local detail = reason and (": " .. reason) or ""
+      utils.warn(
+        string.format(
+          "`view.connector_ribbons.style = \"kitty\"` is unavailable%s; "
+            .. "falling back to Unicode connector ribbons.",
+          detail
+        )
+      )
+    end
+  elseif state == "supported" then
+    self._warned_kitty = false
   end
 end
 
@@ -3279,6 +3349,7 @@ function ConnectorRibbons:render()
 
   if rendered_live then
     self:_check_filler_warning()
+    self:_check_kitty_warning(style)
     if renderer.check_warnings then
       renderer.check_warnings(self, style)
     end
@@ -3314,6 +3385,7 @@ function ConnectorRibbons:destroy()
     slot.split_buf = nil
     slot.buf = nil
   end
+  active_instances[self] = nil
   for wid, owner in pairs(watched_diff_wins) do
     if owner == self then
       watched_diff_wins[wid] = nil
@@ -3348,6 +3420,7 @@ M._test = {
   renderers = RENDERERS,
   clear_hl_cache = function()
     hl_cache = {}
+    kitty.clear_hl_cache()
   end,
 }
 

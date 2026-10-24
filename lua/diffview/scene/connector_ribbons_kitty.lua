@@ -11,6 +11,9 @@ local M = {}
 -- other Kitty-graphics plugins (e.g., `image.nvim`, `snacks.nvim`) that start
 -- allocating IDs from `1`.
 local PROBE_IMAGE_ID = 0x445600
+local ID_POOL_START = 0x445601
+local ID_POOL_END = 0x44FFFE
+local CHUNK_SIZE = 4096
 local PROBE_TIMEOUT_MS = 250
 local MAX_RASTER_BYTES = 16 * 1024 * 1024
 local DEFAULT_CELL_W = 10
@@ -18,6 +21,48 @@ local DEFAULT_CELL_H = 20
 local MIN_CELL_W, MAX_CELL_W = 4, 128
 local MIN_CELL_H, MAX_CELL_H = 6, 256
 local unpack_tbl = table.unpack or unpack
+
+---Encode a Unicode codepoint as UTF-8.
+---@param cp integer
+---@return string
+local function utf8_char(cp)
+  if cp < 0x80 then
+    return string.char(cp)
+  elseif cp < 0x800 then
+    return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+  elseif cp < 0x10000 then
+    return string.char(
+      0xE0 + math.floor(cp / 0x1000),
+      0x80 + math.floor(cp / 0x40) % 0x40,
+      0x80 + cp % 0x40
+    )
+  end
+  return string.char(
+    0xF0 + math.floor(cp / 0x40000),
+    0x80 + math.floor(cp / 0x1000) % 0x40,
+    0x80 + math.floor(cp / 0x40) % 0x40,
+    0x80 + cp % 0x40
+  )
+end
+
+-- Kitty Graphics Protocol Unicode placeholder character (`U+10EEEE`) and the
+-- official 297-entry row/column diacritic table (`rowcolumn-diacritics.txt`).
+local PLACEHOLDER_CHAR = utf8_char(0x10EEEE)
+local DIACRITIC_HEX = vim.split(
+  "0305,030D,030E,0310,0312,033D,033E,033F,0346,034A,034B,034C,0350,0351,0352,0357,035B,0363,0364,0365,0366,0367,0368,0369,036A,036B,036C,036D,036E,036F,0483,0484,0485,0486,0487,0592,0593,0594,0595,0597,0598,0599,059C,059D,059E,059F,05A0,05A1,05A8,05A9,05AB,05AC,05AF,05C4,0610,0611,0612,0613,0614,0615,0616,0617,0657,0658,0659,065A,065B,065D,065E,06D6,06D7,06D8,06D9,06DA,06DB,06DC,06DF,06E0,06E1,06E2,06E4,06E7,06E8,06EB,06EC,0730,0732,0733,0735,0736,073A,073D,073F,0740,0741,0743,0745,0747,0749,074A,07EB,07EC,07ED,07EE,07EF,07F0,07F1,07F3,0816,0817,0818,0819,081B,081C,081D,081E,081F,0820,0821,0822,0823,0825,0826,0827,0829,082A,082B,082C,082D,0951,0953,0954,0F82,0F83,0F86,0F87,135D,135E,135F,17DD,193A,1A17,1A75,1A76,1A77,1A78,1A79,1A7A,1A7B,1A7C,1B6B,1B6D,1B6E,1B6F,1B70,1B71,1B72,1B73,1CD0,1CD1,1CD2,1CDA,1CDB,1CE0,1DC0,1DC1,1DC3,1DC4,1DC5,1DC6,1DC7,1DC8,1DC9,1DCB,1DCC,1DD1,1DD2,1DD3,1DD4,1DD5,1DD6,1DD7,1DD8,1DD9,1DDA,1DDB,1DDC,1DDD,1DDE,1DDF,1DE0,1DE1,1DE2,1DE3,1DE4,1DE5,1DE6,1DFE,20D0,20D1,20D4,20D5,20D6,20D7,20DB,20DC,20E1,20E7,20E9,20F0,2CEF,2CF0,2CF1,2DE0,2DE1,2DE2,2DE3,2DE4,2DE5,2DE6,2DE7,2DE8,2DE9,2DEA,2DEB,2DEC,2DED,2DEE,2DEF,2DF0,2DF1,2DF2,2DF3,2DF4,2DF5,2DF6,2DF7,2DF8,2DF9,2DFA,2DFB,2DFC,2DFD,2DFE,2DFF,A66F,A67C,A67D,A6F0,A6F1,A8E0,A8E1,A8E2,A8E3,A8E4,A8E5,A8E6,A8E7,A8E8,A8E9,A8EA,A8EB,A8EC,A8ED,A8EE,A8EF,A8F0,A8F1,AAB0,AAB2,AAB3,AAB7,AAB8,AABE,AABF,AAC1,FE20,FE21,FE22,FE23,FE24,FE25,FE26,10A0F,10A38,1D185,1D186,1D187,1D188,1D189,1D1AA,1D1AB,1D1AC,1D1AD,1D242,1D243,1D244",
+  ","
+)
+local DIACRITICS = {}
+for i, hex in ipairs(DIACRITIC_HEX) do
+  DIACRITICS[i - 1] = utf8_char(tonumber(hex, 16) --[[@as integer]])
+end
+local MAX_DIACRITIC_INDEX = #DIACRITIC_HEX - 1
+
+local next_image_id = ID_POOL_START
+---@type integer[]
+local free_image_ids = {}
+---@type table<integer, string>
+local id_hl_cache = {}
 
 ---@alias diffview.KittyProbeState "idle"|"probing"|"supported"|"unsupported"
 
@@ -57,6 +102,10 @@ local probe_timer = nil
 local cached_cell_px = nil
 ---@type integer?
 local session_augroup = nil
+---@type (fun(data: string))?
+local active_ui_send = nil
+---@type (fun())?
+local refresh_callback = nil
 
 -- In-flight probe accumulator.
 local inflight = {
@@ -114,6 +163,15 @@ local function resolve_ui_send(opts)
   return api.nvim_ui_send
 end
 
+---Check whether Neovim renders Kitty `U+10EEEE` Unicode placeholders (with
+---row/column diacritics) as single-column cells. Under `'ambiwidth'` = `"double"`,
+---placeholders take two columns and clip/misalign the fixed-width overlay.
+---@return boolean
+function M.placeholder_is_single_width()
+  return vim.fn.strdisplaywidth(PLACEHOLDER_CHAR) == 1
+    and vim.fn.strdisplaywidth(PLACEHOLDER_CHAR .. DIACRITICS[0] .. DIACRITICS[0]) == 1
+end
+
 ---Check whether the current session is eligible to probe and use the Kitty
 ---Graphics Protocol (`U=1` Unicode placeholders) over a direct TTY.
 ---@param opts? diffview.KittyProbeOpts
@@ -131,6 +189,10 @@ function M.can_probe(opts)
   end
   if not tgc then
     return false, "requires `'termguicolors'` for 24-bit placeholder image IDs"
+  end
+
+  if not M.placeholder_is_single_width() then
+    return false, "Kitty U=1 placeholders require single-column display width"
   end
 
   local env = (opts and opts.env) or vim.env
@@ -304,8 +366,17 @@ local function cleanup_probe_handles()
   end
 end
 
+---Register a callback invoked whenever session eligibility changes (e.g., UI
+---attach/detach, `'termguicolors'`, or `'ambiwidth'`) require active ribbon
+---instances to re-evaluate their renderer backend.
+---@param cb? fun()
+function M.set_refresh_callback(cb)
+  refresh_callback = cb
+end
+
 ---Reset cached probe state and cell metrics, notifying any in-flight callers
----that their pending probe was cancelled.
+---that their pending probe was cancelled and triggering any registered refresh
+---callback so active ribbons downgrade or re-probe immediately.
 ---@param reason string
 local function invalidate_session_probe(reason)
   probe_generation = probe_generation + 1
@@ -316,14 +387,18 @@ local function invalidate_session_probe(reason)
   probe_reason = nil
   probe_from_eligibility = false
   cached_cell_px = nil
+  active_ui_send = nil
   for _, cb in ipairs(pending) do
     pcall(cb, false, reason)
+  end
+  if refresh_callback then
+    pcall(refresh_callback)
   end
 end
 
 ---Install session lifecycle listeners that invalidate cached cell pixel metrics
----on `VimResized` and reset cached probe state whenever attached UIs or
----`'termguicolors'` change.
+---on `VimResized` and reset cached probe state whenever attached UIs,
+---`'termguicolors'`, or `'ambiwidth'` change.
 local function ensure_session_watchers()
   if session_augroup then
     return
@@ -345,9 +420,11 @@ local function ensure_session_watchers()
   })
   api.nvim_create_autocmd("OptionSet", {
     group = session_augroup,
-    pattern = "termguicolors",
-    callback = function()
-      invalidate_session_probe("Kitty probe cancelled: termguicolors changed")
+    pattern = { "termguicolors", "ambiwidth" },
+    callback = function(ev)
+      invalidate_session_probe(
+        string.format("Kitty probe cancelled: %s changed", ev.match or "option")
+      )
     end,
   })
 end
@@ -510,6 +587,7 @@ function M.probe(callback, opts)
   end
 
   local ui_send = assert(resolve_ui_send(opts))
+  active_ui_send = ui_send
   probe_generation = probe_generation + 1
   local gen = probe_generation
   probe_state = "probing"
@@ -980,6 +1058,385 @@ function M.rasterize_rgba(ribbons, cols, rows, cell_w, cell_h, palette)
   }
 end
 
+---Allocate the next unique 24-bit Kitty image ID within Diffview's dedicated
+---`"DV"` namespace (`0x445601..0x44FFFE`), recycling released IDs first so
+---global highlight groups stay bounded by concurrently live slots.
+---@return integer
+local function alloc_image_id()
+  local recycled = table.remove(free_image_ids)
+  if recycled then
+    return recycled
+  end
+  local id = next_image_id
+  next_image_id = next_image_id + 1
+  if next_image_id > ID_POOL_END then
+    next_image_id = ID_POOL_START
+  end
+  return id
+end
+
+---Return a released Kitty image ID to the free pool for reuse.
+---@param id? integer
+local function release_image_id(id)
+  if id then
+    free_image_ids[#free_image_ids + 1] = id
+  end
+end
+
+---Get or define the foreground highlight group carrying a 24-bit Kitty image ID.
+---Sets `blend = 0` so window transparency (`'winblend'`) cannot alter the RGB
+---foreground encoding the image ID.
+---@param id integer
+---@return string
+local function get_id_hl_group(id)
+  local name = id_hl_cache[id]
+  if name then
+    return name
+  end
+  name = string.format("DiffviewRibbonKitty_%06x", id)
+  api.nvim_set_hl(0, name, { fg = id, blend = 0 })
+  id_hl_cache[id] = name
+  return name
+end
+
+---Clear cached Kitty image-ID highlight groups (called on `ColorScheme`).
+function M.clear_hl_cache()
+  id_hl_cache = {}
+end
+
+local B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+---Base64-encode binary `data`, preferring Neovim's built-in `vim.base64.encode`.
+---@param data string
+---@return string
+function M.base64_encode(data)
+  if vim.base64 and vim.base64.encode then
+    return vim.base64.encode(data)
+  end
+  local out = {}
+  local len = #data
+  local i = 1
+  while i <= len do
+    local a = data:byte(i) or 0
+    local b = i + 1 <= len and data:byte(i + 1) or 0
+    local c = i + 2 <= len and data:byte(i + 2) or 0
+    local n = bit.lshift(a, 16) + bit.lshift(b, 8) + c
+    local c1 = bit.band(bit.rshift(n, 18), 63) + 1
+    local c2 = bit.band(bit.rshift(n, 12), 63) + 1
+    local c3 = bit.band(bit.rshift(n, 6), 63) + 1
+    local c4 = bit.band(n, 63) + 1
+    out[#out + 1] = B64_ALPHABET:sub(c1, c1)
+      .. B64_ALPHABET:sub(c2, c2)
+      .. (i + 1 <= len and B64_ALPHABET:sub(c3, c3) or "=")
+      .. (i + 2 <= len and B64_ALPHABET:sub(c4, c4) or "=")
+    i = i + 3
+  end
+  return table.concat(out)
+end
+
+---Encode a chunked Kitty Graphics Protocol `a=T,f=32,U=1,C=1,q=2` RGBA
+---transmission and virtual placement sequence for `id`.
+---@param id integer
+---@param rgba string
+---@param px_w integer
+---@param px_h integer
+---@param cols integer
+---@param rows integer
+---@return string
+function M.encode_transmit(id, rgba, px_w, px_h, cols, rows)
+  local encoded = M.base64_encode(rgba)
+  local total = #encoded
+  if total <= CHUNK_SIZE then
+    return string.format(
+      "\027_Ga=T,f=32,s=%d,v=%d,c=%d,r=%d,U=1,C=1,q=2,i=%d,m=0;%s\027\\",
+      px_w,
+      px_h,
+      cols,
+      rows,
+      id,
+      encoded
+    )
+  end
+
+  local parts = {}
+  local pos = 1
+  local first = true
+  while pos <= total do
+    local stop = math.min(total, pos + CHUNK_SIZE - 1)
+    local more = stop < total and 1 or 0
+    local chunk = encoded:sub(pos, stop)
+    if first then
+      parts[#parts + 1] = string.format(
+        "\027_Ga=T,f=32,s=%d,v=%d,c=%d,r=%d,U=1,C=1,q=2,i=%d,m=%d;%s\027\\",
+        px_w,
+        px_h,
+        cols,
+        rows,
+        id,
+        more,
+        chunk
+      )
+      first = false
+    else
+      parts[#parts + 1] = string.format("\027_Gm=%d;%s\027\\", more, chunk)
+    end
+    pos = stop + 1
+  end
+  return table.concat(parts)
+end
+
+---Encode a Kitty Graphics Protocol image deletion command (`d=I,q=2`) that
+---frees stored pixel data for `id`.
+---@param id integer
+---@return string
+function M.encode_delete(id)
+  return string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", id)
+end
+
+---Build plain divider lines showing only the optional centre separator.
+---@param cols integer
+---@param rows integer
+---@param sep_char? string
+---@return string[] lines
+---@return { [1]: integer, [2]: integer, [3]: integer, [4]: string }[] hls
+local function build_blank_grid(cols, rows, sep_char)
+  local lines = {}
+  local hls = {}
+  local sep_col = math.floor(cols / 2)
+  if sep_char then
+    local sep_len = #sep_char
+    local line = string.rep(" ", sep_col) .. sep_char .. string.rep(" ", cols - sep_col - 1)
+    for row = 0, rows - 1 do
+      lines[row + 1] = line
+      hls[#hls + 1] = { row, sep_col, sep_col + sep_len, "WinSeparator" }
+    end
+  else
+    local blank = string.rep(" ", cols)
+    for row = 0, rows - 1 do
+      lines[row + 1] = blank
+    end
+  end
+  return lines, hls
+end
+
+---Build buffer lines and extmark highlights placing Kitty `U+10EEEE` Unicode
+---placeholder cells only on cells touched by non-transparent ribbon pixels,
+---leaving empty cells as native text (with `sep_char` on the centre column).
+---@param id integer
+---@param cols integer
+---@param rows integer
+---@param occupied table<integer, boolean>
+---@param sep_char? string
+---@return string[] lines
+---@return { [1]: integer, [2]: integer, [3]: integer, [4]: string }[] hls
+function M.build_placeholder_grid(id, cols, rows, occupied, sep_char)
+  local id_hl = get_id_hl_group(id)
+  local sep_col = math.floor(cols / 2)
+  local lines = {}
+  local hls = {}
+
+  for row = 0, rows - 1 do
+    local row_diac = row <= MAX_DIACRITIC_INDEX and DIACRITICS[row] or nil
+    local parts = {}
+    local byte_col = 0
+    local run_start = 0
+    local run_hl = nil
+
+    local function flush_run()
+      if run_hl and byte_col > run_start then
+        hls[#hls + 1] = { row, run_start, byte_col, run_hl }
+      end
+      run_hl = nil
+    end
+
+    local row_base = row * cols
+    for col = 0, cols - 1 do
+      local ch = " "
+      local hl = nil
+      if row_diac and col <= MAX_DIACRITIC_INDEX and occupied[row_base + col] then
+        ch = PLACEHOLDER_CHAR .. row_diac .. DIACRITICS[col]
+        hl = id_hl
+      elseif sep_char and col == sep_col then
+        ch = sep_char
+        hl = "WinSeparator"
+      end
+
+      if hl ~= run_hl then
+        flush_run()
+        if hl then
+          run_start = byte_col
+          run_hl = hl
+        end
+      end
+      parts[#parts + 1] = ch
+      byte_col = byte_col + #ch
+    end
+
+    flush_run()
+    lines[row + 1] = table.concat(parts)
+  end
+
+  return lines, hls
+end
+
+---Send raw escape data through the active `nvim_ui_send` (or mocked sender).
+---@param data string
+---@param ui_send? fun(data: string)
+local function send_ui(data, ui_send)
+  local fn = ui_send or active_ui_send
+  if not fn then
+    ---@diagnostic disable-next-line: undefined-field -- Neovim 0.12 API.
+    fn = api.nvim_ui_send
+  end
+  if type(fn) == "function" then
+    pcall(fn, data)
+  end
+end
+
+---Free any Kitty image IDs held by `slot.backend_state`.
+---@param slot diffview.RibbonSlot
+---@param ui_send? fun(data: string)
+function M.clear_slot_images(slot, ui_send)
+  local st = slot.backend_state
+  if not st then
+    return
+  end
+  if st.ids then
+    if st.uploaded then
+      for _, id in ipairs(st.ids) do
+        if st.uploaded[id] then
+          send_ui(M.encode_delete(id), ui_send)
+        end
+      end
+      st.uploaded = {}
+    elseif st.active_idx and st.active_idx > 0 then
+      local active_id = st.ids[st.active_idx]
+      if active_id then
+        send_ui(M.encode_delete(active_id), ui_send)
+      end
+    end
+  end
+  st.active_idx = 0
+end
+
+---@class diffview.KittyRendererDeps
+---@field write_divider fun(buf: integer, win: integer, lines: string[], hls: table[])
+---@field close_slot_float fun(slot: diffview.RibbonSlot)
+---@field build_render_key fun(render_style: string, ctx: diffview.RibbonRenderCtx): string
+---@field fallback_render_slot? fun(ctx: diffview.RibbonRenderCtx)
+---@field ui_send? fun(data: string)
+---@field cell_px_opts? diffview.KittyCellPxOpts
+
+---Create a `diffview.RibbonRenderer` backed by double-buffered Kitty Graphics
+---Protocol Unicode placeholders (`U=1`).
+---@param deps diffview.KittyRendererDeps
+---@return diffview.RibbonRenderer
+function M.create_renderer(deps)
+  return {
+    name = "kitty",
+    render_slot = function(ctx)
+      local slot = ctx.slot
+      if not (slot.buf and slot.float_win) then
+        return
+      end
+
+      local metrics = M.get_cell_px(deps.cell_px_opts)
+      -- Fall back to Unicode when cell pixel metrics are unverified guesses
+      -- (aspect ratio mismatch shifts/shrinks Kitty placements) or when the
+      -- divider exceeds the 297-row/col Unicode placeholder diacritic table.
+      if
+        metrics.source == "fallback"
+        or ctx.height > MAX_DIACRITIC_INDEX + 1
+        or ctx.width > MAX_DIACRITIC_INDEX + 1
+      then
+        M.clear_slot_images(slot, deps.ui_send)
+        if deps.fallback_render_slot then
+          deps.fallback_render_slot(ctx)
+        else
+          local lines, hls = build_blank_grid(ctx.width, ctx.height, ctx.sep_char)
+          deps.write_divider(slot.buf, slot.float_win, lines, hls)
+        end
+        return
+      end
+
+      -- Ensure the overlay float never blends placeholder foreground colours
+      -- (which carry the 24-bit Kitty image ID).
+      pcall(api.nvim_set_option_value, "winblend", 0, { win = slot.float_win })
+
+      local cell_w, cell_h = metrics.width, metrics.height
+      local grid_key = string.format("%d:%d:%d:%d", ctx.width, ctx.height, cell_w, cell_h)
+      local render_key = deps.build_render_key("kitty:" .. grid_key, ctx)
+
+      local st = slot.backend_state
+      if not st then
+        st = {
+          ids = { alloc_image_id(), alloc_image_id() },
+          active_idx = 0,
+          uploaded = {},
+          grid_key = nil,
+        }
+        slot.backend_state = st
+      end
+
+      if slot.render_key == render_key then
+        return
+      end
+
+      -- Ghostty requires deleting existing virtual-placement image IDs when
+      -- the `cols x rows` or pixel grid changes before re-transmitting.
+      if st.grid_key ~= nil and st.grid_key ~= grid_key then
+        M.clear_slot_images(slot, deps.ui_send)
+      end
+      st.grid_key = grid_key
+
+      if ctx.is_empty or #ctx.ribbons == 0 then
+        M.clear_slot_images(slot, deps.ui_send)
+        slot.render_key = render_key
+        local lines, hls = build_blank_grid(ctx.width, ctx.height, ctx.sep_char)
+        deps.write_divider(slot.buf, slot.float_win, lines, hls)
+        return
+      end
+
+      local ras = M.rasterize_rgba(ctx.ribbons, ctx.width, ctx.height, cell_w, cell_h, ctx.palette)
+      if not ras.has_pixels then
+        M.clear_slot_images(slot, deps.ui_send)
+        slot.render_key = render_key
+        local lines, hls = build_blank_grid(ctx.width, ctx.height, ctx.sep_char)
+        deps.write_divider(slot.buf, slot.float_win, lines, hls)
+        return
+      end
+
+      local next_idx = st.active_idx == 1 and 2 or 1
+      local next_id = st.ids[next_idx]
+
+      -- Transmit to the inactive buffer ID without synchronously deleting the
+      -- previous ID: `nvim_ui_send` flushes before Neovim's TUI redraws the
+      -- replacement placeholder cells, so keeping both IDs resident across
+      -- same-grid swaps prevents a blank-frame flash. Both IDs are bounded
+      -- (two per slot) and deleted together on grid resize, empty frame, or
+      -- slot destruction.
+      send_ui(M.encode_transmit(next_id, ras.rgba, ras.px_w, ras.px_h, ctx.width, ctx.height), deps.ui_send)
+      st.uploaded = st.uploaded or {}
+      st.uploaded[next_id] = true
+      local lines, hls = M.build_placeholder_grid(next_id, ctx.width, ctx.height, ras.occupied, ctx.sep_char)
+      deps.write_divider(slot.buf, slot.float_win, lines, hls)
+
+      st.active_idx = next_idx
+      slot.render_key = render_key
+    end,
+    destroy_slot = function(slot)
+      local st = slot.backend_state
+      M.clear_slot_images(slot, deps.ui_send)
+      if st and st.ids then
+        release_image_id(st.ids[2])
+        release_image_id(st.ids[1])
+      end
+      slot.backend_state = nil
+      deps.close_slot_float(slot)
+    end,
+  }
+end
+
 ---Reset all cached probe state, timers, and autocmds (for tests).
 function M.reset()
   probe_generation = probe_generation + 1
@@ -994,8 +1451,12 @@ function M.reset()
   probe_reason = nil
   probe_from_eligibility = false
   cached_cell_px = nil
+  active_ui_send = nil
   bezier_lut_cache = {}
   bezier_lut_cache_count = 0
+  id_hl_cache = {}
+  free_image_ids = {}
+  next_image_id = ID_POOL_START
   inflight = {
     kitty_ok = false,
     kitty_rejected = nil,
@@ -1007,8 +1468,12 @@ function M.reset()
 end
 
 M.PROBE_IMAGE_ID = PROBE_IMAGE_ID
+M.ID_POOL_START = ID_POOL_START
 M.MAX_RASTER_BYTES = MAX_RASTER_BYTES
+M.PLACEHOLDER_CHAR = PLACEHOLDER_CHAR
+M.DIACRITICS = DIACRITICS
 M.DEFAULT_CELL_W = DEFAULT_CELL_W
 M.DEFAULT_CELL_H = DEFAULT_CELL_H
+M.MAX_PLACEHOLDER_ROWS = MAX_DIACRITIC_INDEX + 1
 
 return M

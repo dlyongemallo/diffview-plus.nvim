@@ -1350,8 +1350,8 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
                 Enable connector ribbons between side-by-side diff panes.
                 Default: `false`.
 
-            {style} ("halfblock"|"sextant"|"wedge"|"auto")
-                Sub-cell glyph style used to rasterise the ribbons.
+            {style} ("halfblock"|"sextant"|"wedge"|"kitty"|"auto")
+                Rendering style used for connector ribbons.
                 Default: `"halfblock"`.
                 - `"halfblock"`: Universal 1x2 half-block glyphs (`▀`/`▄`/`█`).
                   Works in every terminal and font.
@@ -1364,10 +1364,18 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
                   Kitty, Ghostty, WezTerm, Foot, Windows Terminal, Contour,
                   and Konsole 24+ (falling back per-cell to sextants on thin
                   bands).
-                - `"auto"`: Uses `"wedge"` when a direct-TTY terminal known to
-                  render Legacy Computing natively is detected, and falls back
-                  to `"halfblock"` elsewhere (e.g., `tmux`, `screen`, GUIs, or
-                  unknown terminals).
+                - `"kitty"`: Pixel-accurate anti-aliased cubic Bézier S-curves
+                  rendered via Kitty Graphics Protocol Unicode placeholders
+                  (`U=1`). Requires Neovim 0.12+ (`nvim_ui_send`),
+                  `'termguicolors'`, and a direct TTY terminal confirmed by an
+                  in-band capability probe (e.g., Kitty 0.28+ or Ghostty);
+                  warns once and falls back to `"wedge"` or `"halfblock"`
+                  elsewhere.
+                - `"auto"`: Prefers `"kitty"` when Neovim 0.12+ and the
+                  in-band Kitty `U=1` probe succeed, then `"wedge"` on
+                  direct-TTY terminals with native Legacy Computing support,
+                  and `"halfblock"` elsewhere (e.g., `tmux`, `screen`,
+                  `zellij`, GUIs, or unknown terminals).
 
             {width} (integer)
                 Total width in columns of each connector divider between

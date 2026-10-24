@@ -646,4 +646,377 @@ describe("diffview.scene.connector_ribbons_kitty", function()
       end
     end)
   end)
+
+  describe("Kitty U=1 transport and KITTY_RENDERER backend", function()
+    local api = vim.api
+    local async = require("diffview.async")
+    local config = require("diffview.config")
+    local connector_ribbons = require("diffview.scene.connector_ribbons")
+    local Diff2Hor = require("diffview.scene.layouts.diff_2_hor").Diff2Hor
+    local rt = connector_ribbons._test
+    local noop_async = async.wrap(function(_, cb)
+      cb()
+    end)
+
+    it("encodes chunked a=T,f=32,U=1,C=1,q=2 transmissions and d=I deletions", function()
+      local small = kitty.encode_transmit(0x445601, "1234", 1, 1, 1, 1)
+      assert.is_truthy(small:find("a=T,f=32,s=1,v=1,c=1,r=1,U=1,C=1,q=2,i=4478465,m=0;", 1, true))
+      assert.is_truthy(small:find("MTIzNA==\027\\", 1, true))
+
+      -- Payload > 4096 base64 bytes splits into m=1 ... m=0 chunks.
+      local big_rgba = string.rep("\255", 4000) -- 5336 base64 bytes -> 2 chunks
+      local big = kitty.encode_transmit(0x445602, big_rgba, 20, 50, 2, 2)
+      assert.is_truthy(big:find("m=1;", 1, true))
+      assert.is_truthy(big:find("\027_Gm=0;", 1, true))
+
+      local del = kitty.encode_delete(0x445601)
+      eq("\027_Ga=d,d=I,i=4478465,q=2\027\\", del)
+    end)
+
+    it("builds sparse U+10EEEE placeholder grids preserving WinSeparator on empty cells", function()
+      local occupied = { [3] = true, [4] = true } -- row 1, cols 0 and 1 (width = 3)
+      local lines, hls = kitty.build_placeholder_grid(0x445601, 3, 2, occupied, "│")
+      eq(2, #lines)
+      -- Row 0 has no occupied cells: native `WinSeparator` at centre col 1.
+      eq(" │ ", lines[1])
+      -- Row 1 has placeholders on cols 0..1 and space on col 2.
+      local expected_c0 = kitty.PLACEHOLDER_CHAR .. kitty.DIACRITICS[1] .. kitty.DIACRITICS[0]
+      local expected_c1 = kitty.PLACEHOLDER_CHAR .. kitty.DIACRITICS[1] .. kitty.DIACRITICS[1]
+      eq(expected_c0 .. expected_c1 .. " ", lines[2])
+
+      -- Image ID highlight carries exact 24-bit foreground colour.
+      local id_hl = api.nvim_get_hl(0, { name = "DiffviewRibbonKitty_445601" })
+      eq(0x445601, id_hl.fg)
+      eq("WinSeparator", hls[1][4])
+      eq("DiffviewRibbonKitty_445601", hls[2][4])
+    end)
+
+    it("double-buffers frames, deletes both IDs on Ghostty grid resize, and frees IDs on destroy", function()
+      local sent = {}
+      local written_lines = {}
+      local closed = false
+      local renderer = kitty.create_renderer({
+        ui_send = function(data)
+          sent[#sent + 1] = data
+        end,
+        cell_px_opts = { cell_px = { width = 8, height = 16 } },
+        write_divider = function(_, _, lines)
+          written_lines[#written_lines + 1] = lines
+        end,
+        close_slot_float = function(slot)
+          closed = true
+          slot.backend_state = nil
+        end,
+        build_render_key = function(style_tag, ctx)
+          local parts = { style_tag, ctx.width .. "x" .. ctx.height }
+          for _, r in ipairs(ctx.ribbons) do
+            parts[#parts + 1] = string.format("%s:%.1f,%.1f", r.kind, r.left_top, r.right_top)
+          end
+          return table.concat(parts, "|")
+        end,
+      })
+
+      local palette = { add = { gui = 0x20a040 } }
+      local slot = { buf = 1, float_win = 1 }
+      local ctx1 = {
+        slot = slot,
+        ribbons = { { kind = "add", left_top = 0, left_bottom = 1, right_top = 0, right_bottom = 1 } },
+        width = 3,
+        height = 3,
+        palette = palette,
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      }
+
+      -- Frame 1: transmits first buffered ID (`0x445601`).
+      renderer.render_slot(ctx1)
+      eq(1, #sent)
+      assert.is_truthy(sent[1]:find("i=4478465,", 1, true))
+      assert.is_truthy(written_lines[1][1]:find(kitty.PLACEHOLDER_CHAR, 1, true))
+
+      -- Identical frame is a cache hit (zero extra sends).
+      renderer.render_slot(ctx1)
+      eq(1, #sent)
+
+      -- Frame 2 (same grid, moved ribbon): transmits second ID (`0x445602`) without
+      -- synchronously deleting the first ID so the previous frame stays visible
+      -- until Neovim's TUI flushes the updated placeholder cells (no flicker).
+      local ctx2 = vim.tbl_extend("force", ctx1, {
+        ribbons = { { kind = "add", left_top = 1, left_bottom = 2, right_top = 1, right_bottom = 2 } },
+      })
+      renderer.render_slot(ctx2)
+      eq(2, #sent)
+      assert.is_truthy(sent[2]:find("i=4478466,", 1, true))
+
+      -- Frame 3 (resized grid): deletes BOTH uploaded buffered IDs first
+      -- (Ghostty requirement), then transmits.
+      local ctx3 = vim.tbl_extend("force", ctx2, { height = 4 })
+      renderer.render_slot(ctx3)
+      eq(5, #sent)
+      eq(kitty.encode_delete(4478465), sent[3])
+      eq(kitty.encode_delete(4478466), sent[4])
+      assert.is_truthy(sent[5]:find("r=4,U=1", 1, true))
+
+      -- Destroy deletes the uploaded image ID and closes the float.
+      renderer.destroy_slot(slot)
+      eq(6, #sent)
+      eq(kitty.encode_delete(4478465), sent[6])
+      assert.is_true(closed)
+    end)
+
+    it("integrates with ConnectorRibbons: auto upgrades after probe, kitty warns once when unsupported", function()
+      -- Config accepts `style = "kitty"`.
+      config.setup({ view = { connector_ribbons = { enabled = true, style = "kitty", width = 3 } } })
+      eq("kitty", config.get_config().view.connector_ribbons.style)
+
+      -- When probe resolves supported, both `"kitty"` and `"auto"` resolve to `RENDERERS.kitty`.
+      local sent = {}
+      kitty.probe(nil, {
+        ui_send = function(data)
+          sent[#sent + 1] = data
+        end,
+        termguicolors = true,
+        env = { TERM = "xterm-kitty" },
+        uis = { { stdout_tty = true } },
+        neovide = false,
+      })
+      kitty._handle_term_response(string.format("\027_Gi=%d;OK\027\\", kitty.PROBE_IMAGE_ID))
+      kitty._handle_term_response("\027P>|kitty(0.39.0)\027\\")
+      kitty._handle_term_response("\027[?62;22c")
+      eq("supported", kitty.get_probe_state())
+      eq("kitty", rt.resolve_renderer("kitty").name)
+      eq("kitty", rt.resolve_renderer("auto").name)
+
+      -- Under `ambiwidth=double`, `U+10EEEE` placeholders become double-width,
+      -- so resolver falls back safely to Unicode.
+      local orig_ambi = vim.o.ambiwidth
+      local ok_ambi, err_ambi = pcall(function()
+        vim.o.ambiwidth = "double"
+        assert.is_false(kitty.placeholder_is_single_width())
+        eq("unicode", rt.resolve_renderer("kitty").name)
+        eq("unicode", rt.resolve_renderer("auto").name)
+      end)
+      vim.o.ambiwidth = orig_ambi
+      assert.is_true(ok_ambi, err_ambi)
+
+      -- Re-establish supported probe + verified cell metrics after the `OptionSet ambiwidth` reset above.
+      kitty.probe(nil, {
+        ui_send = function() end,
+        termguicolors = true,
+        env = { TERM = "xterm-kitty" },
+        uis = { { stdout_tty = true } },
+        neovide = false,
+      })
+      kitty._handle_term_response(string.format("\027_Gi=%d;OK\027\\", kitty.PROBE_IMAGE_ID))
+      kitty._handle_term_response("\027P>|kitty(0.39.0)\027\\")
+      kitty._handle_term_response("\027[?62;22c")
+      eq("supported", kitty.get_probe_state())
+      kitty.get_cell_px({ ioctl_fn = function() return 10, 20 end })
+
+      -- Render a real Diff2Hor layout with `style = "auto"` and verify U+10EEEE placeholders are written.
+      local orig_tab = api.nvim_get_current_tabpage()
+      vim.cmd("tabnew")
+      local tab = api.nvim_get_current_tabpage()
+      local pivot = api.nvim_get_current_win()
+      local buf_a = api.nvim_create_buf(false, true)
+      local buf_b = api.nvim_create_buf(false, true)
+      api.nvim_buf_set_lines(buf_a, 0, -1, false, { "same", "old" })
+      api.nvim_buf_set_lines(buf_b, 0, -1, false, { "same", "new1", "new2" })
+
+      config.setup({ view = { connector_ribbons = { enabled = true, style = "auto", width = 4 } } })
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x1f2f4a })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x1f3a1f })
+
+      -- Non-zero `winblend` on the overlay float must be reset to 0 and placeholder
+      -- highlights must specify `blend = 0` so image-ID RGB values are never altered.
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+      eq("kitty", layout.ribbons._renderer.name)
+      local slot = layout.ribbons.slots[1]
+      api.nvim_set_option_value("winblend", 20, { win = slot.float_win })
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+      eq(0, api.nvim_get_option_value("winblend", { win = slot.float_win }))
+      local lines = api.nvim_buf_get_lines(slot.buf, 0, -1, false)
+      local found_placeholder = false
+      for _, line in ipairs(lines) do
+        if line:find(kitty.PLACEHOLDER_CHAR, 1, true) then
+          found_placeholder = true
+          break
+        end
+      end
+      assert.is_true(found_placeholder, "expected Kitty U+10EEEE placeholder cells in overlay buffer")
+
+      -- Placeholder highlight carries `blend = 0`.
+      local kitty_hl = api.nvim_get_hl(0, { name = string.format("DiffviewRibbonKitty_%06x", slot.backend_state.ids[slot.backend_state.active_idx]) })
+      eq(0, kitty_hl.blend)
+
+      -- Session eligibility change (`OptionSet termguicolors`) immediately downgrades
+      -- active Kitty ribbon instances back to Unicode via the refresh callback.
+      api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      vim.wait(100, function()
+        return layout.ribbons._renderer.name == "unicode"
+      end)
+      eq("unicode", layout.ribbons._renderer.name)
+
+      layout:destroy()
+      pcall(api.nvim_set_current_tabpage, tab)
+      pcall(vim.cmd, "tabclose!")
+      if api.nvim_tabpage_is_valid(orig_tab) then
+        pcall(api.nvim_set_current_tabpage, orig_tab)
+      end
+
+      -- When unsupported, `style = "kitty"` warns once and falls back to Unicode.
+      kitty.reset()
+      local warnings = {}
+      local orig_notify = vim.notify
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+
+      local ok, err = pcall(function()
+        kitty.probe(nil, {
+          ui_send = false,
+          termguicolors = true,
+          env = {},
+          uis = { { stdout_tty = true } },
+          neovide = false,
+        })
+        eq("unsupported", kitty.get_probe_state())
+        eq("unicode", rt.resolve_renderer("kitty").name)
+        eq("unicode", rt.resolve_renderer("auto").name)
+
+        local cr = connector_ribbons.ConnectorRibbons({ windows = {} })
+        cr:_check_kitty_warning("kitty")
+        eq(1, #warnings)
+        assert.is_truthy(warnings[1]:match("kitty"))
+        -- Idempotent on repeated renders.
+        cr:_check_kitty_warning("kitty")
+        eq(1, #warnings)
+        -- Silent for `style = "auto"`.
+        cr:_check_kitty_warning("auto")
+        eq(1, #warnings)
+      end)
+
+      vim.notify = orig_notify
+      config.setup({})
+      assert.is_true(ok, err)
+    end)
+
+    it("recycles image IDs on destroy and falls back to Unicode on fallback metrics or tall dividers", function()
+      local sent = {}
+      local fallback_calls = 0
+      local renderer = kitty.create_renderer({
+        write_divider = function() end,
+        close_slot_float = function() end,
+        build_render_key = function(prefix, ctx)
+          return prefix .. ":" .. #ctx.ribbons
+        end,
+        fallback_render_slot = function()
+          fallback_calls = fallback_calls + 1
+        end,
+        ui_send = function(data)
+          sent[#sent + 1] = data
+        end,
+        cell_px_opts = { cell_px = { width = 10, height = 20 } },
+      })
+
+      local palette = { change = { gui = 0x3060c0 } }
+      local ribbons = { { kind = "change", left_top = 0, left_bottom = 1, right_top = 0, right_bottom = 1 } }
+
+      -- Create and destroy a slot twice: recycled IDs match the first pair.
+      local slot1 = { buf = 1, float_win = 1 }
+      renderer.render_slot({
+        slot = slot1,
+        ribbons = ribbons,
+        width = 3,
+        height = 4,
+        palette = palette,
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      local first_ids = { slot1.backend_state.ids[1], slot1.backend_state.ids[2] }
+      renderer.destroy_slot(slot1)
+      assert.is_nil(slot1.backend_state)
+
+      local slot2 = { buf = 1, float_win = 1 }
+      renderer.render_slot({
+        slot = slot2,
+        ribbons = ribbons,
+        width = 3,
+        height = 4,
+        palette = palette,
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      eq(first_ids[1], slot2.backend_state.ids[1])
+      eq(first_ids[2], slot2.backend_state.ids[2])
+
+      -- Tall divider (> 297 rows) delegates to `fallback_render_slot` instead of truncating.
+      local sent_before_tall = #sent
+      renderer.render_slot({
+        slot = slot2,
+        ribbons = ribbons,
+        width = 3,
+        height = kitty.MAX_PLACEHOLDER_ROWS + 1,
+        palette = palette,
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      eq(1, fallback_calls)
+      -- Active image deleted, no new `a=T` transmitted.
+      assert.is_nil(sent[#sent]:find("a=T", 1, true))
+      assert.is_true(#sent >= sent_before_tall)
+
+      -- Unknown cell metrics (`source = "fallback"`) delegates to `fallback_render_slot`.
+      local fb_renderer = kitty.create_renderer({
+        write_divider = function() end,
+        close_slot_float = function() end,
+        build_render_key = function(prefix)
+          return prefix
+        end,
+        fallback_render_slot = function()
+          fallback_calls = fallback_calls + 1
+        end,
+        ui_send = function(data)
+          sent[#sent + 1] = data
+        end,
+        cell_px_opts = {
+          ioctl_fn = function()
+            return nil, nil
+          end,
+        },
+      })
+      kitty.invalidate_cell_px()
+      local sent_before_fb = #sent
+      fb_renderer.render_slot({
+        slot = { buf = 1, float_win = 1 },
+        ribbons = ribbons,
+        width = 3,
+        height = 4,
+        palette = palette,
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      eq(2, fallback_calls)
+      eq(sent_before_fb, #sent)
+    end)
+  end)
 end)

@@ -454,15 +454,15 @@ M.defaults = {
       fold_unchanged = false,
     },
 
-    ---@alias DiffviewConnectorRibbonStyle "halfblock"|"sextant"|"wedge"|"auto"
+    ---@alias DiffviewConnectorRibbonStyle "halfblock"|"sextant"|"wedge"|"kitty"|"auto"
     ---@class DiffviewConnectorRibbonsConfig
     ---@field enabled boolean
     ---@field style DiffviewConnectorRibbonStyle
     ---@field width integer
 
     ---@class DiffviewConnectorRibbonsConfig.user
-    ---@field enabled? boolean Show Unicode sub-cell connector ribbons in a narrow divider window between side-by-side diff panes.
-    ---@field style? DiffviewConnectorRibbonStyle Glyph style used to rasterise connector ribbons: `"halfblock"` (universal 1x2), `"sextant"` (2x3 Legacy Computing), `"wedge"` (smooth Legacy Computing diagonals), or `"auto"` (`"wedge"` on supported TTY terminals, `"halfblock"` elsewhere).
+    ---@field enabled? boolean Show connector ribbons in a narrow divider window between side-by-side diff panes.
+    ---@field style? DiffviewConnectorRibbonStyle Rendering style for connector ribbons: `"halfblock"` (universal 1x2), `"sextant"` (2x3 Legacy Computing), `"wedge"` (smooth Legacy Computing diagonals), `"kitty"` (anti-aliased cubic Bézier RGBA via Kitty `U=1` placeholders on Neovim 0.12+, falling back to Unicode elsewhere), or `"auto"` (`"kitty"` -> `"wedge"` -> `"halfblock"`).
     ---@field width? integer Width in columns of each connector divider window (1 to 12).
     -- Options for Unicode sub-cell connector ribbons between side-by-side diff
     -- panes (`diff2_horizontal*`, `diff3_horizontal`, `diff3_mixed`, `diff4_mixed`).
@@ -1751,7 +1751,7 @@ function M.setup(user_config)
   validate.enum(
     view.connector_ribbons,
     "style",
-    { "halfblock", "sextant", "wedge", "auto" },
+    { "halfblock", "sextant", "wedge", "kitty", "auto" },
     d.view.connector_ribbons.style,
     { path = "view.connector_ribbons.style" }
   )
