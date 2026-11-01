@@ -594,6 +594,24 @@ describe("diffview.scene.connector_ribbons_kitty", function()
       local _, _, _, a_bof = rgba_at(bof, 0, 1)
       eq(255, a_bof)
 
+      -- Non-BOF 0-line tip at row 1 (`y = 20`, `cell_h = 20`) is 4px tall and
+      -- sits flush against the cell-row boundary (`[16, 20)`) so its bottom
+      -- edge coincides with the next cell's top.
+      local non_bof = kitty.rasterize_rgba(
+        { { kind = "add", left_top = 1, left_bottom = 1, right_top = 1, right_bottom = 2 } },
+        4,
+        3,
+        10,
+        20,
+        palette
+      )
+      local _, _, _, a_above_tip = rgba_at(non_bof, 0, 15)
+      local _, _, _, a_tip_top = rgba_at(non_bof, 0, 16)
+      local _, _, _, a_tip_bot = rgba_at(non_bof, 0, 19)
+      eq(0, a_above_tip)
+      eq(255, a_tip_top)
+      eq(255, a_tip_bot)
+
       local offscreen = kitty.rasterize_rgba(
         { { kind = "add", left_top = -3, left_bottom = -3, right_top = 1, right_bottom = 2 } },
         4,

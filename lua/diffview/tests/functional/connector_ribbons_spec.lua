@@ -729,7 +729,9 @@ describe("diffview.scene.connector_ribbons", function()
 
       assert.is_true(rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1" }, tty_uis))
       assert.is_true(rt.supports_legacy_computing({ TERM = "xterm-kitty" }, tty_uis))
-      assert.is_true(rt.supports_legacy_computing({ GHOSTTY_RESOURCES_DIR = "/usr/share/ghostty" }, tty_uis))
+      assert.is_true(
+        rt.supports_legacy_computing({ GHOSTTY_RESOURCES_DIR = "/usr/share/ghostty" }, tty_uis)
+      )
       assert.is_true(rt.supports_legacy_computing({ TERM_PROGRAM = "WezTerm" }, tty_uis))
       assert.is_true(rt.supports_legacy_computing({ TERM = "foot" }, tty_uis))
       assert.is_true(rt.supports_legacy_computing({ WT_SESSION = "guid" }, tty_uis))
@@ -738,16 +740,28 @@ describe("diffview.scene.connector_ribbons", function()
 
       -- Alacritty (lacks built-in `U+1FB3C..U+1FB67` wedges), older Konsole,
       -- unknown terminals, multiplexers, and GUIs fall back safely.
-      assert.is_false(rt.supports_legacy_computing({ ALACRITTY_SOCKET = "/tmp/alac.sock" }, tty_uis))
+      assert.is_false(
+        rt.supports_legacy_computing({ ALACRITTY_SOCKET = "/tmp/alac.sock" }, tty_uis)
+      )
       assert.is_false(rt.supports_legacy_computing({ KONSOLE_VERSION = "230800" }, tty_uis))
       assert.is_false(rt.supports_legacy_computing({ TERM = "xterm-256color" }, tty_uis))
       assert.is_false(
-        rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", TMUX = "/tmp/tmux-1000/default,1,0" }, tty_uis)
+        rt.supports_legacy_computing(
+          { KITTY_WINDOW_ID = "1", TMUX = "/tmp/tmux-1000/default,1,0" },
+          tty_uis
+        )
       )
-      assert.is_false(rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", STY = "1234.pts" }, tty_uis))
-      assert.is_false(rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", ZELLIJ = "0" }, tty_uis))
       assert.is_false(
-        rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", ZELLIJ_SESSION_NAME = "work" }, tty_uis)
+        rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", STY = "1234.pts" }, tty_uis)
+      )
+      assert.is_false(
+        rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", ZELLIJ = "0" }, tty_uis)
+      )
+      assert.is_false(
+        rt.supports_legacy_computing(
+          { KITTY_WINDOW_ID = "1", ZELLIJ_SESSION_NAME = "work" },
+          tty_uis
+        )
       )
       assert.is_false(rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1" }, gui_uis))
       -- Mixed GUI + TUI sessions must fail closed.
@@ -772,151 +786,219 @@ describe("diffview.scene.connector_ribbons", function()
         )
       )
       assert.is_false(
-        rt.supports_legacy_computing(
-          { KITTY_WINDOW_ID = "1", TERM = "xterm-kitty" },
-          {
-            { stdout_tty = true, term_name = "xterm-kitty" },
-            { stdout_tty = true, term_name = "alacritty" },
-          }
-        )
+        rt.supports_legacy_computing({ KITTY_WINDOW_ID = "1", TERM = "xterm-kitty" }, {
+          { stdout_tty = true, term_name = "xterm-kitty" },
+          { stdout_tty = true, term_name = "alacritty" },
+        })
       )
-      assert.is_true(
-        rt.supports_legacy_computing(
-          { TERM = "xterm-256color" },
-          {
-            { stdout_tty = true, term_name = "xterm-kitty" },
-            { stdout_tty = true, term_name = "xterm-ghostty" },
-          }
-        )
-      )
+      assert.is_true(rt.supports_legacy_computing({ TERM = "xterm-256color" }, {
+        { stdout_tty = true, term_name = "xterm-kitty" },
+        { stdout_tty = true, term_name = "xterm-ghostty" },
+      }))
     end)
 
-    it("rasterises smooth Legacy Computing wedges, seamless touching diagonals, and thin-band fallbacks", function()
-      local palette = {
-        add = { gui = 0x228833 },
-        delete = { gui = 0xaa3344 },
-        change = { gui = 0x3355aa },
-      }
+    it(
+      "rasterises smooth Legacy Computing wedges, seamless touching diagonals, and thin-band fallbacks",
+      function()
+        local palette = {
+          add = { gui = 0x228833 },
+          delete = { gui = 0xaa3344 },
+          change = { gui = 0x3355aa },
+        }
 
-      -- Verify exact complementary diagonal glyphs for rising, falling, and steep edges.
-      local ch_b, sig_b = rt.edge_to_wedge(1, 0, true)
-      local ch_a, sig_a = rt.edge_to_wedge(1, 0, false)
-      eq("◢", ch_b)
-      eq("◤", ch_a)
-      eq(sig_b, sig_a)
+        -- Verify exact complementary diagonal glyphs for rising, falling, and steep edges.
+        local ch_b, sig_b = rt.edge_to_wedge(1, 0, true)
+        local ch_a, sig_a = rt.edge_to_wedge(1, 0, false)
+        eq("◢", ch_b)
+        eq("◤", ch_a)
+        eq(sig_b, sig_a)
 
-      local ch_fb, sig_fb = rt.edge_to_wedge(0, 1, true)
-      local ch_fa, sig_fa = rt.edge_to_wedge(0, 1, false)
-      eq("◣", ch_fb)
-      eq("◥", ch_fa)
-      eq(sig_fb, sig_fa)
+        local ch_fb, sig_fb = rt.edge_to_wedge(0, 1, true)
+        local ch_fa, sig_fa = rt.edge_to_wedge(0, 1, false)
+        eq("◣", ch_fb)
+        eq("◥", ch_fa)
+        eq(sig_fb, sig_fa)
 
-      -- Steep crossing exiting top midpoint uses `U+1FB45` / `U+1FB5B`.
-      local ch_st_b, sig_st_b = rt.edge_to_wedge(1, -1, true)
-      local ch_st_a, sig_st_a = rt.edge_to_wedge(1, -1, false)
-      eq(vim.fn.nr2char(0x1FB45), ch_st_b)
-      eq(vim.fn.nr2char(0x1FB5B), ch_st_a)
-      eq(sig_st_b, sig_st_a)
+        -- Steep crossing exiting top midpoint uses `U+1FB45` / `U+1FB5B`.
+        local ch_st_b, sig_st_b = rt.edge_to_wedge(1, -1, true)
+        local ch_st_a, sig_st_a = rt.edge_to_wedge(1, -1, false)
+        eq(vim.fn.nr2char(0x1FB45), ch_st_b)
+        eq(vim.fn.nr2char(0x1FB5B), ch_st_a)
+        eq(sig_st_b, sig_st_a)
 
-      -- Through-cell diagonals crossing both `y = 0` and `y = 1` are exact
-      -- horizontal mirrors with matching dual-merge signatures.
-      local ch_tr_b, sig_tr_b = rt.edge_to_wedge(2, -2, true)
-      local ch_tr_a, sig_tr_a = rt.edge_to_wedge(2, -2, false)
-      local ch_tf_b, sig_tf_b = rt.edge_to_wedge(-2, 2, true)
-      local ch_tf_a, sig_tf_a = rt.edge_to_wedge(-2, 2, false)
-      eq("▐", ch_tr_b)
-      eq("▌", ch_tr_a)
-      eq(sig_tr_b, sig_tr_a)
-      eq("▌", ch_tf_b)
-      eq("▐", ch_tf_a)
-      eq(sig_tf_b, sig_tf_a)
+        -- Through-cell diagonals crossing both `y = 0` and `y = 1` are exact
+        -- horizontal mirrors with matching dual-merge signatures.
+        local ch_tr_b, sig_tr_b = rt.edge_to_wedge(2, -2, true)
+        local ch_tr_a, sig_tr_a = rt.edge_to_wedge(2, -2, false)
+        local ch_tf_b, sig_tf_b = rt.edge_to_wedge(-2, 2, true)
+        local ch_tf_a, sig_tf_a = rt.edge_to_wedge(-2, 2, false)
+        eq("▐", ch_tr_b)
+        eq("▌", ch_tr_a)
+        eq(sig_tr_b, sig_tr_a)
+        eq("▌", ch_tf_b)
+        eq("▐", ch_tf_a)
+        eq(sig_tf_b, sig_tf_a)
 
-      -- Flat change ribbon fills every cell cleanly with full blocks.
-      local flat_lines = rt.rasterize({
-        { kind = "change", left_top = 1, left_bottom = 3, right_top = 1, right_bottom = 3 },
-      }, 4, 5, palette, "wedge")
-      eq("████", flat_lines[2])
-      eq("████", flat_lines[3])
+        -- Flat change ribbon fills every cell cleanly with full blocks.
+        local flat_lines = rt.rasterize({
+          { kind = "change", left_top = 1, left_bottom = 3, right_top = 1, right_bottom = 3 },
+        }, 4, 5, palette, "wedge")
+        eq("████", flat_lines[2])
+        eq("████", flat_lines[3])
 
-      -- Sloped expanding band produces smooth diagonal wedge characters.
-      local sloped_lines, sloped_hls = rt.rasterize({
-        { kind = "change", left_top = 1, left_bottom = 3, right_top = 0, right_bottom = 5 },
-      }, 4, 6, palette, "wedge")
-      local has_wedge = false
-      for _, line in ipairs(sloped_lines) do
-        for _, cp in ipairs({ 0x25E2, 0x25E3, 0x25E4, 0x25E5 }) do
-          if line:find(vim.fn.nr2char(cp), 1, true) then
-            has_wedge = true
+        -- Sloped expanding band produces smooth diagonal wedge characters.
+        local sloped_lines, sloped_hls = rt.rasterize({
+          { kind = "change", left_top = 1, left_bottom = 3, right_top = 0, right_bottom = 5 },
+        }, 4, 6, palette, "wedge")
+        local has_wedge = false
+        for _, line in ipairs(sloped_lines) do
+          for _, cp in ipairs({ 0x25E2, 0x25E3, 0x25E4, 0x25E5 }) do
+            if line:find(vim.fn.nr2char(cp), 1, true) then
+              has_wedge = true
+            end
+          end
+          for cp = 0x1FB3C, 0x1FB67 do
+            if line:find(vim.fn.nr2char(cp), 1, true) then
+              has_wedge = true
+            end
           end
         end
-        for cp = 0x1FB3C, 0x1FB67 do
-          if line:find(vim.fn.nr2char(cp), 1, true) then
-            has_wedge = true
+        assert.is_true(has_wedge)
+        assert.is_true(#sloped_hls > 0)
+
+        -- Touching sloped change + add ribbons preserve both colours across every
+        -- overlapping boundary cell, even when zero-width tip expansion causes
+        -- differing quantized edge signatures (e.g., row 1, columns 1 and 2).
+        local dual_lines, dual_hls = rt.rasterize({
+          { kind = "change", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 1 },
+          { kind = "add", left_top = 2, left_bottom = 2, right_top = 1, right_bottom = 4 },
+        }, 4, 5, palette, "wedge")
+        local function cell_hl_at(lines_tbl, hls_tbl, target_row, target_col)
+          local line = lines_tbl[target_row + 1]
+          local byte_idx = vim.str_byteindex(line, target_col)
+          for _, item in ipairs(hls_tbl) do
+            if item[1] == target_row and byte_idx >= item[2] and byte_idx < item[3] then
+              return item[4]
+            end
+          end
+          return nil
+        end
+        for _, col in ipairs({ 1, 2 }) do
+          local hl_name = cell_hl_at(dual_lines, dual_hls, 1, col)
+          assert.is_truthy(
+            hl_name and hl_name:find("228833", 1, true) and hl_name:find("3355aa", 1, true)
+          )
+        end
+
+        -- Partially occupied mixed-colour fallback cells preserve the full union
+        -- of occupied sub-cells instead of dropping the secondary ribbon's bits.
+        local partial_lines = rt.rasterize({
+          { kind = "change", left_top = 0, left_bottom = 1, right_top = 1, right_bottom = 2 },
+          { kind = "add", left_top = 1, left_bottom = 1, right_top = 2, right_bottom = 3 },
+        }, 3, 4, palette, "wedge")
+        local partial_row = partial_lines[2]
+        local col1_start = vim.str_byteindex(partial_row, 1)
+        local col1_end = vim.str_byteindex(partial_row, 2)
+        local col1_char = partial_row:sub(col1_start + 1, col1_end)
+        eq(rt.sextant_char(47), col1_char)
+
+        -- Ribbons whose palette entry is nil (cleared diff highlight) are skipped
+        -- cleanly instead of drawing normal-fg blocks or overwriting coloured ribbons.
+        local no_change_palette = { add = palette.add, delete = palette.delete, change = nil }
+        local nil_lines, nil_hls = rt.rasterize({
+          { kind = "change", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 2 },
+        }, 3, 2, no_change_palette, "wedge", "│")
+        eq(" │ ", nil_lines[1])
+        eq(" │ ", nil_lines[2])
+        eq("WinSeparator", nil_hls[1][4])
+        local overlap_lines, overlap_hls = rt.rasterize({
+          { kind = "add", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 2 },
+          { kind = "change", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 2 },
+        }, 3, 2, no_change_palette, "wedge")
+        eq("███", overlap_lines[1])
+        assert.is_truthy(overlap_hls[1][4]:find("228833", 1, true))
+
+        -- Flat 1-line deletion in wedge style tapers down to a 1/8-cell bottom tip (`▁`)
+        -- to blend smoothly into the anchor underline.
+        local del_lines = rt.rasterize(
+          { { kind = "delete", left_top = 0, left_bottom = 1, right_top = 1, right_bottom = 1 } },
+          7,
+          2,
+          palette,
+          "wedge"
+        )
+        assert.is_truthy(del_lines[1]:find("\226\150\129", 1, true)) -- ▁ (U+2581)
+
+        -- Steep addition and its mirrored deletion in an 8-column wedge divider
+        -- keep their anchor columns occupied even when the thin tip crosses a cell boundary.
+        local steep_add_lines = rt.rasterize(
+          { { kind = "add", left_top = 1, left_bottom = 1, right_top = 9, right_bottom = 10 } },
+          8,
+          11,
+          palette,
+          "wedge"
+        )
+        local steep_add_col0_occupied = false
+        for _, line in ipairs(steep_add_lines) do
+          if line:sub(1, 1) ~= " " then
+            steep_add_col0_occupied = true
+            break
           end
         end
-      end
-      assert.is_true(has_wedge)
-      assert.is_true(#sloped_hls > 0)
+        assert.is_true(
+          steep_add_col0_occupied,
+          "expected steep addition anchor column 0 to stay occupied"
+        )
 
-      -- Touching sloped change + add ribbons preserve both colours across every
-      -- overlapping boundary cell, even when zero-width tip expansion causes
-      -- differing quantized edge signatures (e.g., row 1, columns 1 and 2).
-      local dual_lines, dual_hls = rt.rasterize({
-        { kind = "change", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 1 },
-        { kind = "add", left_top = 2, left_bottom = 2, right_top = 1, right_bottom = 4 },
-      }, 4, 5, palette, "wedge")
-      local function cell_hl_at(lines_tbl, hls_tbl, target_row, target_col)
-        local line = lines_tbl[target_row + 1]
-        local byte_idx = vim.str_byteindex(line, target_col)
-        for _, item in ipairs(hls_tbl) do
-          if item[1] == target_row and byte_idx >= item[2] and byte_idx < item[3] then
-            return item[4]
+        local steep_del_lines = rt.rasterize(
+          { { kind = "delete", left_top = 9, left_bottom = 10, right_top = 1, right_bottom = 1 } },
+          8,
+          11,
+          palette,
+          "wedge"
+        )
+        local steep_del_last_occupied = false
+        for _, line in ipairs(steep_del_lines) do
+          if line:sub(-1) ~= " " then
+            steep_del_last_occupied = true
+            break
           end
         end
-        return nil
+        assert.is_true(
+          steep_del_last_occupied,
+          "expected steep deletion anchor column 7 to stay occupied"
+        )
+
+        -- Steep width-3 tapered addition and mirrored deletion preserve visible tip
+        -- coverage right on the anchor row (row 0) and outermost column (col 0 / col 2).
+        local steep_w3_add = rt.rasterize(
+          { { kind = "add", left_top = 1, left_bottom = 1, right_top = 4, right_bottom = 5 } },
+          3,
+          6,
+          palette,
+          "wedge"
+        )
+        assert.are_not.equal(" ", steep_w3_add[1]:sub(1, 1))
+
+        local steep_w3_del = rt.rasterize(
+          { { kind = "delete", left_top = 4, left_bottom = 5, right_top = 1, right_bottom = 1 } },
+          3,
+          6,
+          palette,
+          "wedge"
+        )
+        assert.are_not.equal(" ", steep_w3_del[1]:sub(-1))
+
+        -- Under `ambiwidth=double`, `wedge` falls back cleanly to single-column `"block"`.
+        local orig_ambi = vim.o.ambiwidth
+        local ok, err = pcall(function()
+          vim.o.ambiwidth = "double"
+          eq("block", rt.effective_raster_style("wedge"))
+        end)
+        vim.o.ambiwidth = orig_ambi
+        assert.is_true(ok, err)
       end
-      for _, col in ipairs({ 1, 2 }) do
-        local hl_name = cell_hl_at(dual_lines, dual_hls, 1, col)
-        assert.is_truthy(hl_name and hl_name:find("228833", 1, true) and hl_name:find("3355aa", 1, true))
-      end
-
-      -- Partially occupied mixed-colour fallback cells preserve the full union
-      -- of occupied sub-cells instead of dropping the secondary ribbon's bits.
-      local partial_lines = rt.rasterize({
-        { kind = "change", left_top = 0, left_bottom = 1, right_top = 1, right_bottom = 2 },
-        { kind = "add", left_top = 1, left_bottom = 1, right_top = 2, right_bottom = 3 },
-      }, 3, 4, palette, "wedge")
-      local partial_row = partial_lines[2]
-      local col1_start = vim.str_byteindex(partial_row, 1)
-      local col1_end = vim.str_byteindex(partial_row, 2)
-      local col1_char = partial_row:sub(col1_start + 1, col1_end)
-      eq(rt.sextant_char(47), col1_char)
-
-      -- Ribbons whose palette entry is nil (cleared diff highlight) are skipped
-      -- cleanly instead of drawing normal-fg blocks or overwriting coloured ribbons.
-      local no_change_palette = { add = palette.add, delete = palette.delete, change = nil }
-      local nil_lines, nil_hls = rt.rasterize({
-        { kind = "change", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 2 },
-      }, 3, 2, no_change_palette, "wedge", "│")
-      eq(" │ ", nil_lines[1])
-      eq(" │ ", nil_lines[2])
-      eq("WinSeparator", nil_hls[1][4])
-      local overlap_lines, overlap_hls = rt.rasterize({
-        { kind = "add", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 2 },
-        { kind = "change", left_top = 0, left_bottom = 2, right_top = 0, right_bottom = 2 },
-      }, 3, 2, no_change_palette, "wedge")
-      eq("███", overlap_lines[1])
-      assert.is_truthy(overlap_hls[1][4]:find("228833", 1, true))
-
-      -- Under `ambiwidth=double`, `wedge` falls back cleanly to single-column `"block"`.
-      local orig_ambi = vim.o.ambiwidth
-      local ok, err = pcall(function()
-        vim.o.ambiwidth = "double"
-        eq("block", rt.effective_raster_style("wedge"))
-      end)
-      vim.o.ambiwidth = orig_ambi
-      assert.is_true(ok, err)
-    end)
+    )
   end)
 
   describe("winhighlight palette resolution", function()
@@ -1967,16 +2049,28 @@ describe("diffview.scene.connector_ribbons", function()
         local buf_b = make_buf({ "same", "new line", "tail", "added" })
 
         local layout = Diff2Hor({
-          a = { is_valid = function() return false end },
-          b = { is_valid = function() return false end },
+          a = {
+            is_valid = function()
+              return false
+            end,
+          },
+          b = {
+            is_valid = function()
+              return false
+            end,
+          },
         })
         layout.open_files = noop_async
         layout:create(pivot)
 
         api.nvim_win_set_buf(layout.a.id, buf_a)
         api.nvim_win_set_buf(layout.b.id, buf_b)
-        layout.a.is_nulled = function() return false end
-        layout.b.is_nulled = function() return false end
+        layout.a.is_nulled = function()
+          return false
+        end
+        layout.b.is_nulled = function()
+          return false
+        end
 
         layout.ribbons:invalidate()
         layout.ribbons:render()
@@ -2037,16 +2131,28 @@ describe("diffview.scene.connector_ribbons", function()
       local buf_a = make_buf({ "same", "old" })
       local buf_b = make_buf({ "same", "new" })
       local layout = Diff2Hor({
-        a = { is_valid = function() return false end },
-        b = { is_valid = function() return false end },
+        a = {
+          is_valid = function()
+            return false
+          end,
+        },
+        b = {
+          is_valid = function()
+            return false
+          end,
+        },
       })
       layout.open_files = noop_async
       layout:create(pivot)
 
       api.nvim_win_set_buf(layout.a.id, buf_a)
       api.nvim_win_set_buf(layout.b.id, buf_b)
-      layout.a.is_nulled = function() return false end
-      layout.b.is_nulled = function() return false end
+      layout.a.is_nulled = function()
+        return false
+      end
+      layout.b.is_nulled = function()
+        return false
+      end
 
       local rendered = 0
       local destroyed = 0
@@ -2091,16 +2197,28 @@ describe("diffview.scene.connector_ribbons", function()
       local buf_a = make_buf({ "same", "old", "tail" })
       local buf_b = make_buf({ "same", "new", "tail" })
       local layout = Diff2Hor({
-        a = { is_valid = function() return false end },
-        b = { is_valid = function() return false end },
+        a = {
+          is_valid = function()
+            return false
+          end,
+        },
+        b = {
+          is_valid = function()
+            return false
+          end,
+        },
       })
       layout.open_files = noop_async
       layout:create(pivot)
 
       api.nvim_win_set_buf(layout.a.id, buf_a)
       api.nvim_win_set_buf(layout.b.id, buf_b)
-      layout.a.is_nulled = function() return false end
-      layout.b.is_nulled = function() return false end
+      layout.a.is_nulled = function()
+        return false
+      end
+      layout.b.is_nulled = function()
+        return false
+      end
       vim.wo[layout.a.id].winbar = "left-context"
       vim.wo[layout.b.id].winbar = "right-context"
 
@@ -2133,252 +2251,323 @@ describe("diffview.scene.connector_ribbons", function()
       close_tab(tab)
     end)
 
-    it("draws thin coloured gap underlines on 0-line insertion/deletion anchor lines and combines with gutter tints", function()
-      local tab, pivot = open_scratch_tab()
-      local orig_diffopt = vim.o.diffopt
-      vim.opt.diffopt = { "internal", "closeoff" }
-      config.setup({
-        view = {
-          connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
-        },
-      })
+    it(
+      "draws thin coloured gap underlines on 0-line insertion/deletion anchor lines and combines with gutter tints",
+      function()
+        local tab, pivot = open_scratch_tab()
+        local orig_diffopt = vim.o.diffopt
+        vim.opt.diffopt = { "internal", "closeoff" }
+        config.setup({
+          view = {
+            connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
+          },
+        })
 
-      -- Pure addition after line 1 (`new_add`), pure deletion after line 2 (`del_only`),
-      -- and an unequal 2->1 change (`old1`, `old2` -> `changed1`) whose trailing delete
-      -- anchors on the changed right line itself.
-      local buf_a = make_buf({ "a1", "a2", "del_only", "a3", "old1", "old2", "tail" })
-      local buf_b = make_buf({ "a1", "new_add", "a2", "a3", "changed1", "tail" })
-      local layout = Diff2Hor({
-        a = { is_valid = function() return false end },
-        b = { is_valid = function() return false end },
-      })
-      layout.open_files = noop_async
-      layout:create(pivot)
+        -- Pure addition after line 1 (`new_add`), pure deletion after line 2 (`del_only`),
+        -- and an unequal 2->1 change (`old1`, `old2` -> `changed1`) whose trailing delete
+        -- anchors on the changed right line itself.
+        local buf_a = make_buf({ "a1", "a2", "del_only", "a3", "old1", "old2", "tail" })
+        local buf_b = make_buf({ "a1", "new_add", "a2", "a3", "changed1", "tail" })
+        local layout = Diff2Hor({
+          a = {
+            is_valid = function()
+              return false
+            end,
+          },
+          b = {
+            is_valid = function()
+              return false
+            end,
+          },
+        })
+        layout.open_files = noop_async
+        layout:create(pivot)
 
-      api.nvim_win_set_buf(layout.a.id, buf_a)
-      api.nvim_win_set_buf(layout.b.id, buf_b)
-      layout.a.is_nulled = function() return false end
-      layout.b.is_nulled = function() return false end
-      api.nvim_set_hl(0, "DiffAdd", { bg = 0x1f3a1f })
-      api.nvim_set_hl(0, "DiffChange", { bg = 0x1f2f4a })
-      api.nvim_set_hl(0, "DiffviewDiffAddAsDelete", { bg = 0x4a1f1f })
-      vim.wo[layout.a.id].winhighlight = "DiffAdd:DiffviewDiffAddAsDelete"
+        api.nvim_win_set_buf(layout.a.id, buf_a)
+        api.nvim_win_set_buf(layout.b.id, buf_b)
+        layout.a.is_nulled = function()
+          return false
+        end
+        layout.b.is_nulled = function()
+          return false
+        end
+        api.nvim_set_hl(0, "DiffAdd", { bg = 0x1f3a1f })
+        api.nvim_set_hl(0, "DiffChange", { bg = 0x1f2f4a })
+        api.nvim_set_hl(0, "DiffviewDiffAddAsDelete", { bg = 0x4a1f1f })
+        vim.wo[layout.a.id].winhighlight = "DiffAdd:DiffviewDiffAddAsDelete"
 
-      layout.ribbons:invalidate()
-      layout.ribbons:render()
+        layout.ribbons:invalidate()
+        layout.ribbons:render()
 
-      local ns = layout.ribbons._gutter_ns
-      local marks_a = api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, { details = true })
-      local marks_b = api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, { details = true })
-      local by_row_a, by_row_b = {}, {}
-      for _, m in ipairs(marks_a) do
-        by_row_a[m[2] + 1] = m[4]
+        local ns = layout.ribbons._gutter_ns
+        local marks_a = api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, { details = true })
+        local marks_b = api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, { details = true })
+        local by_row_a, by_row_b = {}, {}
+        for _, m in ipairs(marks_a) do
+          by_row_a[m[2] + 1] = m[4]
+        end
+        for _, m in ipairs(marks_b) do
+          by_row_b[m[2] + 1] = m[4]
+        end
+
+        -- Left line 1 (`a1`) anchors pure addition `new_add` with a composable green double underline.
+        assert.is_not_nil(by_row_a[1])
+        assert.is_nil(by_row_a[1].line_hl_group)
+        assert.is_not_nil(by_row_a[1].hl_group)
+        assert.is_true(by_row_a[1].hl_eol)
+        local add_gap_hl = api.nvim_get_hl(0, { name = by_row_a[1].hl_group })
+        assert.is_true(add_gap_hl.underdouble)
+        eq(0x1f3a1f, add_gap_hl.sp)
+
+        -- Right line 3 (`a2`) anchors pure deletion `del_only` with a composable red double underline.
+        assert.is_not_nil(by_row_b[3])
+        assert.is_nil(by_row_b[3].line_hl_group)
+        assert.is_not_nil(by_row_b[3].hl_group)
+        assert.is_true(by_row_b[3].hl_eol)
+        local del_gap_hl = api.nvim_get_hl(0, { name = by_row_b[3].hl_group })
+        assert.is_true(del_gap_hl.underdouble)
+        eq(0x4a1f1f, del_gap_hl.sp)
+
+        -- Right line 5 (`changed1`) has BOTH blue `DiffChange` gutter tint AND red
+        -- trailing-deletion gap underline combined on `number_hl_group` + `hl_group`.
+        assert.is_not_nil(by_row_b[5])
+        assert.is_not_nil(by_row_b[5].number_hl_group)
+        assert.is_not_nil(by_row_b[5].hl_group)
+        assert.is_true(by_row_b[5].hl_eol)
+        local combo_num_hl = api.nvim_get_hl(0, { name = by_row_b[5].number_hl_group })
+        eq(0x1f2f4a, combo_num_hl.bg)
+        assert.is_true(combo_num_hl.underdouble)
+        eq(0x4a1f1f, combo_num_hl.sp)
+
+        -- Composable gap underline preserves lower-priority `line_hl_group` backgrounds
+        -- (e.g., breakpoint or GitSigns line highlights) instead of clobbering them.
+        local bg_ns = api.nvim_create_namespace("diffview_test_gap_bg")
+        api.nvim_set_hl(0, "DiffviewTestLineBg", { bg = 0x112233 })
+        api.nvim_set_hl(0, "DiffviewTestLineBgCombo", {
+          bg = 0x112233,
+          underdouble = true,
+          cterm = { underline = true },
+          sp = 0x1f3a1f,
+        })
+        api.nvim_buf_set_extmark(
+          buf_a,
+          bg_ns,
+          0,
+          0,
+          { line_hl_group = "DiffviewTestLineBg", priority = 10 }
+        )
+        api.nvim_buf_set_extmark(
+          buf_a,
+          bg_ns,
+          6,
+          0,
+          { line_hl_group = "DiffviewTestLineBgCombo", priority = 10 }
+        )
+        vim.cmd("redraw!")
+        local sp_anchor = vim.fn.screenpos(layout.a.id, 1, 1)
+        local sp_ref = vim.fn.screenpos(layout.a.id, 7, 1)
+        eq(
+          vim.fn.screenattr(sp_ref.row, sp_ref.col),
+          vim.fn.screenattr(sp_anchor.row, sp_anchor.col)
+        )
+        api.nvim_buf_clear_namespace(buf_a, bg_ns, 0, -1)
+
+        -- Wrapped anchor line underlines ONLY its final display row (both normally
+        -- and when its first display row is scrolled out of view).
+        local wrap_tab, wrap_pivot = open_scratch_tab()
+        local long_anchor = string.rep("abcdefghij", 8) -- wraps across 2+ display rows
+        local w_lines_a = { long_anchor }
+        local w_lines_b = { long_anchor, "inserted_after_wrap" }
+        for i = 2, 30 do
+          w_lines_a[#w_lines_a + 1] = "ctx_" .. i
+          w_lines_b[#w_lines_b + 1] = "ctx_" .. i
+        end
+        local wbuf_a = make_buf(w_lines_a)
+        local wbuf_b = make_buf(w_lines_b)
+        local wlayout = Diff2Hor({
+          a = {
+            is_valid = function()
+              return false
+            end,
+          },
+          b = {
+            is_valid = function()
+              return false
+            end,
+          },
+        })
+        wlayout.open_files = noop_async
+        wlayout:create(wrap_pivot)
+        api.nvim_win_set_buf(wlayout.a.id, wbuf_a)
+        api.nvim_win_set_buf(wlayout.b.id, wbuf_b)
+        wlayout.a.is_nulled = function()
+          return false
+        end
+        wlayout.b.is_nulled = function()
+          return false
+        end
+        vim.wo[wlayout.a.id].wrap = true
+        vim.wo[wlayout.a.id].smoothscroll = true
+        vim.wo[wlayout.a.id].scrolloff = 0
+        vim.wo[wlayout.b.id].wrap = true
+        vim.cmd("redraw!")
+
+        wlayout.ribbons:invalidate()
+        wlayout.ribbons:render()
+        vim.cmd("redraw!")
+
+        local sp_w_first = vim.fn.screenpos(wlayout.a.id, 1, 1)
+        local sp_w_last = vim.fn.screenpos(wlayout.a.id, 1, #long_anchor)
+        assert.is_true(sp_w_last.row > sp_w_first.row, "expected anchor line to wrap")
+        local sp_w_plain = vim.fn.screenpos(wlayout.a.id, 2, 1)
+        -- Row 1 of wrapped anchor has normal (un-underlined) attributes; final row has gap underline.
+        eq(
+          vim.fn.screenattr(sp_w_plain.row, sp_w_plain.col),
+          vim.fn.screenattr(sp_w_first.row, sp_w_first.col)
+        )
+        assert.are_not.equal(
+          vim.fn.screenattr(sp_w_plain.row, sp_w_plain.col),
+          vim.fn.screenattr(sp_w_last.row, sp_w_last.col)
+        )
+
+        -- Scroll the first display row of the wrapped anchor out of view; the visible
+        -- final display row still carries the gap underline.
+        api.nvim_set_current_win(wlayout.a.id)
+        vim.cmd("normal! \x05")
+        vim.cmd("redraw!")
+        wlayout.ribbons:invalidate()
+        wlayout.ribbons:render()
+        vim.cmd("redraw!")
+        local sp_sc_first = vim.fn.screenpos(wlayout.a.id, 1, 1)
+        local sp_sc_last = vim.fn.screenpos(wlayout.a.id, 1, #long_anchor)
+        local sp_sc_plain = vim.fn.screenpos(wlayout.a.id, 2, 1)
+        eq(0, sp_sc_first.row)
+        assert.is_true(sp_sc_last.row > 0)
+        assert.are_not.equal(
+          vim.fn.screenattr(sp_sc_plain.row, sp_sc_plain.col),
+          vim.fn.screenattr(sp_sc_last.row, sp_sc_last.col)
+        )
+
+        wlayout:destroy()
+        close_tab(wrap_tab)
+
+        -- Shared buffer displayed in two differently-sized wrapped panes (3-way layout)
+        -- computes independent final-row gap underlines per window with no cross-leakage.
+        local multi_tab, multi_pivot = open_scratch_tab()
+        local shared_anchor = string.rep("x", 81)
+        local shared_buf = make_buf({ shared_anchor, "plain" })
+        local mid_buf = make_buf({ shared_anchor, "inserted", "plain" })
+        local mlayout = Diff3Hor({
+          a = {
+            is_valid = function()
+              return false
+            end,
+          },
+          b = {
+            is_valid = function()
+              return false
+            end,
+          },
+          c = {
+            is_valid = function()
+              return false
+            end,
+          },
+        })
+        mlayout.open_files = noop_async
+        mlayout:create(multi_pivot)
+        api.nvim_win_set_buf(mlayout.a.id, shared_buf)
+        api.nvim_win_set_buf(mlayout.b.id, mid_buf)
+        api.nvim_win_set_buf(mlayout.c.id, shared_buf)
+        mlayout.a.is_nulled = function()
+          return false
+        end
+        mlayout.b.is_nulled = function()
+          return false
+        end
+        mlayout.c.is_nulled = function()
+          return false
+        end
+        for _, wid in ipairs({ mlayout.a.id, mlayout.b.id, mlayout.c.id }) do
+          vim.wo[wid].wrap = true
+          vim.wo[wid].number = false
+          vim.wo[wid].signcolumn = "no"
+        end
+        api.nvim_win_set_width(mlayout.a.id, 20)
+        api.nvim_win_set_width(mlayout.c.id, 30)
+        vim.cmd("redraw!")
+
+        mlayout.ribbons:invalidate()
+        mlayout.ribbons:render()
+        vim.cmd("redraw!")
+
+        -- Pane `a` (width 20 -> 5 rows, final row starts at byte 80) keeps col 61 plain and col 81 underlined.
+        local a_plain = vim.fn.screenpos(mlayout.a.id, 2, 1)
+        local a_c61 = vim.fn.screenpos(mlayout.a.id, 1, 61)
+        local a_c81 = vim.fn.screenpos(mlayout.a.id, 1, 81)
+        eq(vim.fn.screenattr(a_plain.row, a_plain.col), vim.fn.screenattr(a_c61.row, a_c61.col))
+        assert.are_not.equal(
+          vim.fn.screenattr(a_plain.row, a_plain.col),
+          vim.fn.screenattr(a_c81.row, a_c81.col)
+        )
+
+        -- Pane `c` (width 30 -> 3 rows, final row starts at byte 60) keeps col 31 plain and col 61 underlined.
+        local c_plain = vim.fn.screenpos(mlayout.c.id, 2, 1)
+        local c_c31 = vim.fn.screenpos(mlayout.c.id, 1, 31)
+        local c_c61 = vim.fn.screenpos(mlayout.c.id, 1, 61)
+        eq(vim.fn.screenattr(c_plain.row, c_plain.col), vim.fn.screenattr(c_c31.row, c_c31.col))
+        assert.are_not.equal(
+          vim.fn.screenattr(c_plain.row, c_plain.col),
+          vim.fn.screenattr(c_c61.row, c_c61.col)
+        )
+
+        -- Switching pane `c` away from `shared_buf` retires its per-window
+        -- namespace and must clear all extmarks from `shared_buf` so marks never
+        -- leak into unrelated windows displaying `shared_buf`.
+        local c_win_ns = mlayout.ribbons._gutter_win_ns[mlayout.c.id]
+        assert.is_not_nil(c_win_ns)
+        local other_buf = make_buf({ shared_anchor, "plain" })
+        api.nvim_win_set_buf(mlayout.c.id, other_buf)
+        mlayout.ribbons:invalidate()
+        mlayout.ribbons:render()
+        assert.is_nil(mlayout.ribbons._gutter_win_ns[mlayout.c.id])
+        eq(0, #api.nvim_buf_get_extmarks(shared_buf, c_win_ns, 0, -1, {}))
+
+        -- Wrapped anchor whose trailing `listchars=eol:$` overflows onto a final
+        -- empty display row underlines only that overflow row, leaving row 1 plain.
+        local eol_buf = make_buf({ string.rep("z", 20), "plain" })
+        local eol_mid = make_buf({ string.rep("z", 20), "inserted", "plain" })
+        api.nvim_win_set_buf(mlayout.a.id, eol_buf)
+        api.nvim_win_set_buf(mlayout.b.id, eol_mid)
+        api.nvim_win_set_buf(mlayout.c.id, eol_mid)
+        vim.wo[mlayout.a.id].list = true
+        vim.wo[mlayout.a.id].listchars = "eol:$"
+        api.nvim_win_set_width(mlayout.a.id, 20)
+        vim.cmd("redraw!")
+        mlayout.ribbons:invalidate()
+        mlayout.ribbons:render()
+        vim.cmd("redraw!")
+        local eol_plain = vim.fn.screenpos(mlayout.a.id, 2, 1)
+        local eol_r1 = vim.fn.screenpos(mlayout.a.id, 1, 1)
+        eq(
+          vim.fn.screenattr(eol_plain.row, eol_plain.col),
+          vim.fn.screenattr(eol_r1.row, eol_r1.col)
+        )
+        assert.are_not.equal(
+          vim.fn.screenattr(eol_plain.row, eol_plain.col),
+          vim.fn.screenattr(eol_r1.row + 1, eol_r1.col)
+        )
+
+        mlayout:destroy()
+        close_tab(multi_tab)
+
+        layout:destroy()
+        eq(0, #api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, {}))
+        eq(0, #api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, {}))
+        vim.o.diffopt = orig_diffopt
+        close_tab(tab)
       end
-      for _, m in ipairs(marks_b) do
-        by_row_b[m[2] + 1] = m[4]
-      end
-
-      -- Left line 1 (`a1`) anchors pure addition `new_add` with a composable green underline.
-      assert.is_not_nil(by_row_a[1])
-      assert.is_nil(by_row_a[1].line_hl_group)
-      assert.is_not_nil(by_row_a[1].hl_group)
-      assert.is_true(by_row_a[1].hl_eol)
-      local add_gap_hl = api.nvim_get_hl(0, { name = by_row_a[1].hl_group })
-      assert.is_true(add_gap_hl.underline)
-      eq(0x1f3a1f, add_gap_hl.sp)
-
-      -- Right line 3 (`a2`) anchors pure deletion `del_only` with a composable red underline.
-      assert.is_not_nil(by_row_b[3])
-      assert.is_nil(by_row_b[3].line_hl_group)
-      assert.is_not_nil(by_row_b[3].hl_group)
-      assert.is_true(by_row_b[3].hl_eol)
-      local del_gap_hl = api.nvim_get_hl(0, { name = by_row_b[3].hl_group })
-      assert.is_true(del_gap_hl.underline)
-      eq(0x4a1f1f, del_gap_hl.sp)
-
-      -- Right line 5 (`changed1`) has BOTH blue `DiffChange` gutter tint AND red
-      -- trailing-deletion gap underline combined on `number_hl_group` + `hl_group`.
-      assert.is_not_nil(by_row_b[5])
-      assert.is_not_nil(by_row_b[5].number_hl_group)
-      assert.is_not_nil(by_row_b[5].hl_group)
-      assert.is_true(by_row_b[5].hl_eol)
-      local combo_num_hl = api.nvim_get_hl(0, { name = by_row_b[5].number_hl_group })
-      eq(0x1f2f4a, combo_num_hl.bg)
-      assert.is_true(combo_num_hl.underline)
-      eq(0x4a1f1f, combo_num_hl.sp)
-
-      -- Composable gap underline preserves lower-priority `line_hl_group` backgrounds
-      -- (e.g., breakpoint or GitSigns line highlights) instead of clobbering them.
-      local bg_ns = api.nvim_create_namespace("diffview_test_gap_bg")
-      api.nvim_set_hl(0, "DiffviewTestLineBg", { bg = 0x112233 })
-      api.nvim_set_hl(0, "DiffviewTestLineBgCombo", { bg = 0x112233, underline = true, sp = 0x1f3a1f })
-      api.nvim_buf_set_extmark(buf_a, bg_ns, 0, 0, { line_hl_group = "DiffviewTestLineBg", priority = 10 })
-      api.nvim_buf_set_extmark(buf_a, bg_ns, 6, 0, { line_hl_group = "DiffviewTestLineBgCombo", priority = 10 })
-      vim.cmd("redraw!")
-      local sp_anchor = vim.fn.screenpos(layout.a.id, 1, 1)
-      local sp_ref = vim.fn.screenpos(layout.a.id, 7, 1)
-      eq(vim.fn.screenattr(sp_ref.row, sp_ref.col), vim.fn.screenattr(sp_anchor.row, sp_anchor.col))
-      api.nvim_buf_clear_namespace(buf_a, bg_ns, 0, -1)
-
-      -- Wrapped anchor line underlines ONLY its final display row (both normally
-      -- and when its first display row is scrolled out of view).
-      local wrap_tab, wrap_pivot = open_scratch_tab()
-      local long_anchor = string.rep("abcdefghij", 8) -- wraps across 2+ display rows
-      local w_lines_a = { long_anchor }
-      local w_lines_b = { long_anchor, "inserted_after_wrap" }
-      for i = 2, 30 do
-        w_lines_a[#w_lines_a + 1] = "ctx_" .. i
-        w_lines_b[#w_lines_b + 1] = "ctx_" .. i
-      end
-      local wbuf_a = make_buf(w_lines_a)
-      local wbuf_b = make_buf(w_lines_b)
-      local wlayout = Diff2Hor({
-        a = { is_valid = function() return false end },
-        b = { is_valid = function() return false end },
-      })
-      wlayout.open_files = noop_async
-      wlayout:create(wrap_pivot)
-      api.nvim_win_set_buf(wlayout.a.id, wbuf_a)
-      api.nvim_win_set_buf(wlayout.b.id, wbuf_b)
-      wlayout.a.is_nulled = function() return false end
-      wlayout.b.is_nulled = function() return false end
-      vim.wo[wlayout.a.id].wrap = true
-      vim.wo[wlayout.a.id].smoothscroll = true
-      vim.wo[wlayout.a.id].scrolloff = 0
-      vim.wo[wlayout.b.id].wrap = true
-      vim.cmd("redraw!")
-
-      wlayout.ribbons:invalidate()
-      wlayout.ribbons:render()
-      vim.cmd("redraw!")
-
-      local sp_w_first = vim.fn.screenpos(wlayout.a.id, 1, 1)
-      local sp_w_last = vim.fn.screenpos(wlayout.a.id, 1, #long_anchor)
-      assert.is_true(sp_w_last.row > sp_w_first.row, "expected anchor line to wrap")
-      local sp_w_plain = vim.fn.screenpos(wlayout.a.id, 2, 1)
-      -- Row 1 of wrapped anchor has normal (un-underlined) attributes; final row has gap underline.
-      eq(vim.fn.screenattr(sp_w_plain.row, sp_w_plain.col), vim.fn.screenattr(sp_w_first.row, sp_w_first.col))
-      assert.are_not.equal(
-        vim.fn.screenattr(sp_w_plain.row, sp_w_plain.col),
-        vim.fn.screenattr(sp_w_last.row, sp_w_last.col)
-      )
-
-      -- Scroll the first display row of the wrapped anchor out of view; the visible
-      -- final display row still carries the gap underline.
-      api.nvim_set_current_win(wlayout.a.id)
-      vim.cmd("normal! \x05")
-      vim.cmd("redraw!")
-      wlayout.ribbons:invalidate()
-      wlayout.ribbons:render()
-      vim.cmd("redraw!")
-      local sp_sc_first = vim.fn.screenpos(wlayout.a.id, 1, 1)
-      local sp_sc_last = vim.fn.screenpos(wlayout.a.id, 1, #long_anchor)
-      local sp_sc_plain = vim.fn.screenpos(wlayout.a.id, 2, 1)
-      eq(0, sp_sc_first.row)
-      assert.is_true(sp_sc_last.row > 0)
-      assert.are_not.equal(
-        vim.fn.screenattr(sp_sc_plain.row, sp_sc_plain.col),
-        vim.fn.screenattr(sp_sc_last.row, sp_sc_last.col)
-      )
-
-      wlayout:destroy()
-      close_tab(wrap_tab)
-
-      -- Shared buffer displayed in two differently-sized wrapped panes (3-way layout)
-      -- computes independent final-row gap underlines per window with no cross-leakage.
-      local multi_tab, multi_pivot = open_scratch_tab()
-      local shared_anchor = string.rep("x", 81)
-      local shared_buf = make_buf({ shared_anchor, "plain" })
-      local mid_buf = make_buf({ shared_anchor, "inserted", "plain" })
-      local mlayout = Diff3Hor({
-        a = { is_valid = function() return false end },
-        b = { is_valid = function() return false end },
-        c = { is_valid = function() return false end },
-      })
-      mlayout.open_files = noop_async
-      mlayout:create(multi_pivot)
-      api.nvim_win_set_buf(mlayout.a.id, shared_buf)
-      api.nvim_win_set_buf(mlayout.b.id, mid_buf)
-      api.nvim_win_set_buf(mlayout.c.id, shared_buf)
-      mlayout.a.is_nulled = function() return false end
-      mlayout.b.is_nulled = function() return false end
-      mlayout.c.is_nulled = function() return false end
-      for _, wid in ipairs({ mlayout.a.id, mlayout.b.id, mlayout.c.id }) do
-        vim.wo[wid].wrap = true
-        vim.wo[wid].number = false
-        vim.wo[wid].signcolumn = "no"
-      end
-      api.nvim_win_set_width(mlayout.a.id, 20)
-      api.nvim_win_set_width(mlayout.c.id, 30)
-      vim.cmd("redraw!")
-
-      mlayout.ribbons:invalidate()
-      mlayout.ribbons:render()
-      vim.cmd("redraw!")
-
-      -- Pane `a` (width 20 -> 5 rows, final row starts at byte 80) keeps col 61 plain and col 81 underlined.
-      local a_plain = vim.fn.screenpos(mlayout.a.id, 2, 1)
-      local a_c61 = vim.fn.screenpos(mlayout.a.id, 1, 61)
-      local a_c81 = vim.fn.screenpos(mlayout.a.id, 1, 81)
-      eq(vim.fn.screenattr(a_plain.row, a_plain.col), vim.fn.screenattr(a_c61.row, a_c61.col))
-      assert.are_not.equal(
-        vim.fn.screenattr(a_plain.row, a_plain.col),
-        vim.fn.screenattr(a_c81.row, a_c81.col)
-      )
-
-      -- Pane `c` (width 30 -> 3 rows, final row starts at byte 60) keeps col 31 plain and col 61 underlined.
-      local c_plain = vim.fn.screenpos(mlayout.c.id, 2, 1)
-      local c_c31 = vim.fn.screenpos(mlayout.c.id, 1, 31)
-      local c_c61 = vim.fn.screenpos(mlayout.c.id, 1, 61)
-      eq(vim.fn.screenattr(c_plain.row, c_plain.col), vim.fn.screenattr(c_c31.row, c_c31.col))
-      assert.are_not.equal(
-        vim.fn.screenattr(c_plain.row, c_plain.col),
-        vim.fn.screenattr(c_c61.row, c_c61.col)
-      )
-
-      -- Switching pane `c` away from `shared_buf` retires its per-window
-      -- namespace and must clear all extmarks from `shared_buf` so marks never
-      -- leak into unrelated windows displaying `shared_buf`.
-      local c_win_ns = mlayout.ribbons._gutter_win_ns[mlayout.c.id]
-      assert.is_not_nil(c_win_ns)
-      local other_buf = make_buf({ shared_anchor, "plain" })
-      api.nvim_win_set_buf(mlayout.c.id, other_buf)
-      mlayout.ribbons:invalidate()
-      mlayout.ribbons:render()
-      assert.is_nil(mlayout.ribbons._gutter_win_ns[mlayout.c.id])
-      eq(0, #api.nvim_buf_get_extmarks(shared_buf, c_win_ns, 0, -1, {}))
-
-      -- Wrapped anchor whose trailing `listchars=eol:$` overflows onto a final
-      -- empty display row underlines only that overflow row, leaving row 1 plain.
-      local eol_buf = make_buf({ string.rep("z", 20), "plain" })
-      local eol_mid = make_buf({ string.rep("z", 20), "inserted", "plain" })
-      api.nvim_win_set_buf(mlayout.a.id, eol_buf)
-      api.nvim_win_set_buf(mlayout.b.id, eol_mid)
-      api.nvim_win_set_buf(mlayout.c.id, eol_mid)
-      vim.wo[mlayout.a.id].list = true
-      vim.wo[mlayout.a.id].listchars = "eol:$"
-      api.nvim_win_set_width(mlayout.a.id, 20)
-      vim.cmd("redraw!")
-      mlayout.ribbons:invalidate()
-      mlayout.ribbons:render()
-      vim.cmd("redraw!")
-      local eol_plain = vim.fn.screenpos(mlayout.a.id, 2, 1)
-      local eol_r1 = vim.fn.screenpos(mlayout.a.id, 1, 1)
-      eq(vim.fn.screenattr(eol_plain.row, eol_plain.col), vim.fn.screenattr(eol_r1.row, eol_r1.col))
-      assert.are_not.equal(
-        vim.fn.screenattr(eol_plain.row, eol_plain.col),
-        vim.fn.screenattr(eol_r1.row + 1, eol_r1.col)
-      )
-
-      mlayout:destroy()
-      close_tab(multi_tab)
-
-      layout:destroy()
-      eq(0, #api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, {}))
-      eq(0, #api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, {}))
-      vim.o.diffopt = orig_diffopt
-      close_tab(tab)
-    end)
+    )
   end)
 
   describe("view diffopt filler management", function()
@@ -2844,7 +3033,11 @@ describe("diffview.scene.connector_ribbons", function()
           vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " config user.name test")
           vim.fn.writefile({ "a", "b", "c", "d" }, tmp .. "/foo.txt")
           vim.fn.system(
-            "git -C " .. vim.fn.shellescape(tmp) .. " add foo.txt && git -C " .. vim.fn.shellescape(tmp) .. " commit -qm init"
+            "git -C "
+              .. vim.fn.shellescape(tmp)
+              .. " add foo.txt && git -C "
+              .. vim.fn.shellescape(tmp)
+              .. " commit -qm init"
           )
           vim.fn.writefile({ "a", "B", "x", "y", "c", "d" }, tmp .. "/foo.txt")
 

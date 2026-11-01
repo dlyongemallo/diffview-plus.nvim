@@ -728,8 +728,8 @@ end
 
 ---Convert one side's `[top, bottom]` row bounds to pixel-row coordinates.
 ---Empty 0-line insertion/deletion gaps get a thin crisp tip (`gap_px` tall)
----just above the gap, or `[0, gap_px]` at BOF (`y == 0`), keeping true
----negative coordinates when off-screen above row 0.
+---flush against the cell-row boundary, or `[0, gap_px]` at BOF (`y == 0`),
+---keeping true negative coordinates when off-screen above row 0.
 ---@param top number
 ---@param bottom number
 ---@param cell_h integer

@@ -182,6 +182,9 @@ end
 local CHAR_UPPER_HALF = utf8_char(0x2580) -- ▀
 local CHAR_LOWER_HALF = utf8_char(0x2584) -- ▄
 local CHAR_FULL_BLOCK = utf8_char(0x2588) -- █
+local CHAR_LOWER_ONE_EIGHTH = utf8_char(0x2581) -- ▁
+local CHAR_UPPER_ONE_EIGHTH = utf8_char(0x2594) -- ▔
+local WEDGE_GAP_HEIGHT = 0.125
 
 ---Map a 6-bit sextant mask (bits 0..5 = TL, TR, ML, MR, BL, BR) to its Unicode
 ---character (`U+1FB00..U+1FB3B`, with `▌`, `▐`, `█`, and `" "` at masks 21, 42,
@@ -1317,7 +1320,7 @@ local function get_gutter_hl_group(bg, gap)
     end
   end
   if gap then
-    spec.underline = true
+    spec.underdouble = true
     spec.cterm = { underline = true }
     if gap.gui ~= nil then
       spec.sp = gap.gui
@@ -1344,7 +1347,7 @@ local function get_gap_line_hl_group(gap)
   end
   local name = "DiffviewRibbonGap_" .. token
   local spec = {
-    underline = true,
+    underdouble = true,
     cterm = { underline = true },
   }
   if gap.gui ~= nil then
@@ -1602,6 +1605,8 @@ local function effective_raster_style(style)
   if target == "wedge" then
     if
       vim.fn.strdisplaywidth(CHAR_FULL_BLOCK) == 1
+      and vim.fn.strdisplaywidth(CHAR_LOWER_ONE_EIGHTH) == 1
+      and vim.fn.strdisplaywidth(CHAR_UPPER_ONE_EIGHTH) == 1
       and vim.fn.strdisplaywidth(SEXTANT_LUT[1]) == 1
       and vim.fn.strdisplaywidth(SEXTANT_LUT[21]) == 1
       and vim.fn.strdisplaywidth(SEXTANT_LUT[42]) == 1
@@ -1680,13 +1685,20 @@ local function edge_to_wedge(yL, yR, fill_below)
     return fill_below and SEXTANT_LUT[21] or SEXTANT_LUT[42], "vsplit_f"
   end
 
+  local thin_thresh = WEDGE_GAP_HEIGHT * 0.5
   local steep_tbl = fill_below and STEEP_BELOW or STEEP_ABOVE
   if yL > yR then
     -- Rising left-to-right.
     if yR < 0 and yL > 0 then
       local x_top = yL / (yL - yR)
       if x_top < 0.25 then
-        return fill_below and CHAR_FULL_BLOCK or nil, fill_below and "full" or "empty"
+        if fill_below then
+          return CHAR_FULL_BLOCK, "full"
+        end
+        if yL >= thin_thresh then
+          return steep_tbl.rise_top[1], "sr_top:1"
+        end
+        return nil, "empty"
       elseif x_top <= 0.75 then
         local ql = math.max(1, math.min(3, math.floor(yL * 3 + 0.5)))
         return steep_tbl.rise_top[ql], "sr_top:" .. ql
@@ -1694,7 +1706,13 @@ local function edge_to_wedge(yL, yR, fill_below)
     elseif yL > 1 and yR < 1 then
       local x_bot = (yL - 1) / (yL - yR)
       if x_bot > 0.75 then
-        return fill_below and nil or CHAR_FULL_BLOCK, fill_below and "empty" or "full"
+        if not fill_below then
+          return CHAR_FULL_BLOCK, "full"
+        end
+        if yR <= 1 - thin_thresh then
+          return steep_tbl.rise_bot[2], "sr_bot:2"
+        end
+        return nil, "empty"
       elseif x_bot >= 0.25 then
         local qr = math.max(0, math.min(2, math.floor(yR * 3 + 0.5)))
         return steep_tbl.rise_bot[qr], "sr_bot:" .. qr
@@ -1705,7 +1723,13 @@ local function edge_to_wedge(yL, yR, fill_below)
     if yR > 1 and yL < 1 then
       local x_bot = (1 - yL) / (yR - yL)
       if x_bot < 0.25 then
-        return fill_below and nil or CHAR_FULL_BLOCK, fill_below and "empty" or "full"
+        if not fill_below then
+          return CHAR_FULL_BLOCK, "full"
+        end
+        if yL <= 1 - thin_thresh then
+          return steep_tbl.fall_bot[2], "sf_bot:2"
+        end
+        return nil, "empty"
       elseif x_bot <= 0.75 then
         local ql = math.max(0, math.min(2, math.floor(yL * 3 + 0.5)))
         return steep_tbl.fall_bot[ql], "sf_bot:" .. ql
@@ -1713,7 +1737,13 @@ local function edge_to_wedge(yL, yR, fill_below)
     elseif yL < 0 and yR > 0 then
       local x_top = -yL / (yR - yL)
       if x_top > 0.75 then
-        return fill_below and CHAR_FULL_BLOCK or nil, fill_below and "full" or "empty"
+        if fill_below then
+          return CHAR_FULL_BLOCK, "full"
+        end
+        if yR >= thin_thresh then
+          return steep_tbl.fall_top[1], "sf_top:1"
+        end
+        return nil, "empty"
       elseif x_top >= 0.25 then
         local qr = math.max(1, math.min(3, math.floor(yR * 3 + 0.5)))
         return steep_tbl.fall_top[qr], "sf_top:" .. qr
@@ -1727,9 +1757,21 @@ local function edge_to_wedge(yL, yR, fill_below)
   local qr = math.floor(cr * 3 + 0.5)
   if ql == qr then
     if ql == 0 then
-      return fill_below and CHAR_FULL_BLOCK or nil, fill_below and "full" or "empty"
+      if fill_below then
+        return CHAR_FULL_BLOCK, "full"
+      end
+      if math.max(yL, yR) >= thin_thresh then
+        return CHAR_UPPER_ONE_EIGHTH, "thin_top"
+      end
+      return nil, "empty"
     elseif ql == 3 then
-      return fill_below and nil or CHAR_FULL_BLOCK, fill_below and "empty" or "full"
+      if not fill_below then
+        return CHAR_FULL_BLOCK, "full"
+      end
+      if math.min(yL, yR) <= 1 - thin_thresh then
+        return CHAR_LOWER_ONE_EIGHTH, "thin_bot"
+      end
+      return nil, "empty"
     end
     local flat_tbl = fill_below and FLAT_BELOW or FLAT_ABOVE
     return flat_tbl[ql], "flat:" .. ql
@@ -1790,24 +1832,50 @@ local function rasterize_wedge(ribbons, width, height, palette, sep_char)
   end
 
   -- Precompute per-ribbon, per-column continuous row bounds `[top_L, top_R]`
-  -- and `[bot_L, bot_R]` in cell-row coordinates (`1/3`-row minimum thickness).
+  -- and `[bot_L, bot_R]` in cell-row coordinates. Zero-line tips taper down to
+  -- `WEDGE_GAP_HEIGHT` (`1/8` cell, matching `▁`/`▔` and the anchor underline)
+  -- instead of clamping to a thick `1/3`-cell block.
   local curves = {}
-  local inv_sub = 1 / 3
+  local half_min = WEDGE_GAP_HEIGHT * 0.5
   for _, r in ipairs(ribbons) do
     if palette[r.kind] then
-      local lt, lb = side_sub_bounds(r.left_top, r.left_bottom, 3)
-      local rt, rb = side_sub_bounds(r.right_top, r.right_bottom, 3)
+      local lt, lb
+      if r.left_bottom > r.left_top then
+        lt, lb = r.left_top, r.left_bottom
+      elseif r.left_top == 0 then
+        lt, lb = 0, WEDGE_GAP_HEIGHT
+      else
+        lt, lb = r.left_top - WEDGE_GAP_HEIGHT, r.left_top
+      end
+
+      local rt, rb
+      if r.right_bottom > r.right_top then
+        rt, rb = r.right_top, r.right_bottom
+      elseif r.right_top == 0 then
+        rt, rb = 0, WEDGE_GAP_HEIGHT
+      else
+        rt, rb = r.right_top - WEDGE_GAP_HEIGHT, r.right_top
+      end
+
       local cols = {}
       for col = 0, width - 1 do
         local e0 = ease(col / width)
         local e1 = ease((col + 1) / width)
-        local tl, bl = ensure_min_thickness(lt + (rt - lt) * e0, lb + (rb - lb) * e0)
-        local tr, br = ensure_min_thickness(lt + (rt - lt) * e1, lb + (rb - lb) * e1)
+        local tl, bl = lt + (rt - lt) * e0, lb + (rb - lb) * e0
+        if bl - tl < WEDGE_GAP_HEIGHT then
+          local m = (tl + bl) * 0.5
+          tl, bl = m - half_min, m + half_min
+        end
+        local tr, br = lt + (rt - lt) * e1, lb + (rb - lb) * e1
+        if br - tr < WEDGE_GAP_HEIGHT then
+          local m = (tr + br) * 0.5
+          tr, br = m - half_min, m + half_min
+        end
         cols[col] = {
-          tl = tl * inv_sub,
-          tr = tr * inv_sub,
-          bl = bl * inv_sub,
-          br = br * inv_sub,
+          tl = tl,
+          tr = tr,
+          bl = bl,
+          br = br,
         }
       end
       curves[#curves + 1] = { kind = r.kind, lt = lt, lb = lb, rt = rt, rb = rb, cols = cols }
@@ -1832,8 +1900,8 @@ local function rasterize_wedge(ribbons, width, height, palette, sep_char)
         local cy = sy + 0.5
         for _, c in ipairs(curves) do
           local top, bot = ensure_min_thickness(
-            c.lt + (c.rt - c.lt) * step,
-            c.lb + (c.rb - c.lb) * step
+            (c.lt + (c.rt - c.lt) * step) * 3,
+            (c.lb + (c.rb - c.lb) * step) * 3
           )
           if cy >= top and cy < bot then
             hit = c.kind
