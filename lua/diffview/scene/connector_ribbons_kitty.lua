@@ -7,15 +7,21 @@ local uv = vim.uv or vim.loop
 
 local M = {}
 
--- Dedicated image ID namespace (`"DV\0"` = `0x445600`) to avoid colliding with
--- other Kitty-graphics plugins (e.g., `image.nvim`, `snacks.nvim`) that start
--- allocating IDs from `1`.
+-- Dedicated image ID namespace (`"DV\0"` = `0x445600` for probes; per-process
+-- 64-ID buckets across `0x450000..0xFFFFFF`, 191,488 buckets) so sibling
+-- Neovim instances sharing an outer terminal (e.g., multiple tmux panes) have
+-- probabilistic isolation (`1 / 191,488` collision rate) and avoid colliding
+-- with low-ID Kitty-graphics plugins.
 local PROBE_IMAGE_ID = 0x445600
-local ID_POOL_START = 0x445601
-local ID_POOL_END = 0x44FFFE
+local ID_SPACE_BASE = 0x450000
+local ID_BUCKET_SIZE = 64
+local ID_BUCKET_COUNT = 191488 -- 0x450000..0xFFFFFF
+local id_pool_start = ID_SPACE_BASE
+local id_pool_end = ID_SPACE_BASE + ID_BUCKET_SIZE - 1
 local CHUNK_SIZE = 4096
 local PROBE_TIMEOUT_MS = 250
 local MAX_RASTER_BYTES = 16 * 1024 * 1024
+local TMUX_RECHECK_MIN_NS = 2 * 1e9
 local DEFAULT_CELL_W = 10
 local DEFAULT_CELL_H = 20
 local MIN_CELL_W, MAX_CELL_W = 4, 128
@@ -61,18 +67,95 @@ for i, hex in ipairs(DIACRITIC_HEX) do
 end
 local MAX_DIACRITIC_INDEX = #DIACRITIC_HEX - 1
 
-local next_image_id = ID_POOL_START
+local next_image_id = id_pool_start
 ---@type integer[]
 local free_image_ids = {}
+---@type table<integer, boolean>
+local in_use_image_ids = {}
 ---@type table<integer, string>
 local id_hl_cache = {}
+
+---Exact 32-bit unsigned multiplication without exceeding Lua's 53-bit float
+---mantissa.
+---@param a integer
+---@param b integer
+---@return integer
+local function mul_u32(a, b)
+  local alo = bit.band(a, 0xFFFF)
+  local ahi = bit.rshift(a, 16)
+  local blo = bit.band(b, 0xFFFF)
+  local bhi = bit.rshift(b, 16)
+  local lo = alo * blo
+  local mid = (ahi * blo + alo * bhi) % 0x10000
+  return bit.tobit(lo + mid * 0x10000)
+end
+
+---32-bit avalanche hash returning an unsigned integer in `[0, 2^32 - 1]`.
+---@param x integer
+---@return integer
+local function mix_u32(x)
+  x = bit.tobit(x)
+  x = bit.bxor(x, bit.rshift(x, 16))
+  x = mul_u32(x, 0x45d9f3b)
+  x = bit.bxor(x, bit.rshift(x, 16))
+  x = mul_u32(x, 0x45d9f3b)
+  x = bit.bxor(x, bit.rshift(x, 16))
+  if x < 0 then
+    return x + 0x100000000
+  end
+  return x
+end
+
+---Initialise the per-process 64-ID Kitty image bucket across `191,488` buckets
+---in `0x450000..0xFFFFFF`. When `seed` is omitted, hashes PID together with
+---`uv.hrtime()` and `TMUX_PANE` for probabilistic isolation across sibling
+---Neovim instances sharing an outer terminal.
+---@param seed? integer
+local function init_id_pool(seed)
+  local h
+  if seed ~= nil then
+    local n = tonumber(seed) or 0
+    h = mix_u32(math.floor(n))
+  else
+    local pid = (vim.fn and vim.fn.getpid and vim.fn.getpid()) or 0
+    h = mix_u32(pid)
+    if uv and uv.hrtime then
+      local ns = uv.hrtime()
+      h = mix_u32(bit.bxor(h, bit.tobit(ns % 0x100000000)))
+      h = mix_u32(bit.bxor(h, bit.tobit(math.floor(ns / 0x100000000))))
+    end
+    local pane = vim.env and vim.env.TMUX_PANE
+    if type(pane) == "string" and pane ~= "" then
+      for i = 1, #pane do
+        h = mix_u32(bit.bxor(h, pane:byte(i)))
+      end
+    end
+  end
+  local bucket = h % ID_BUCKET_COUNT
+  id_pool_start = ID_SPACE_BASE + bucket * ID_BUCKET_SIZE
+  id_pool_end = id_pool_start + ID_BUCKET_SIZE - 1
+  next_image_id = id_pool_start
+  free_image_ids = {}
+  in_use_image_ids = {}
+  M.ID_POOL_START = id_pool_start
+end
+
+init_id_pool()
+
+---Override the process ID bucket seed (for tests simulating sibling Neovim
+---instances sharing an outer terminal).
+---@param seed integer
+function M._set_id_pool_seed(seed)
+  init_id_pool(seed)
+  id_hl_cache = {}
+end
 
 ---@alias diffview.KittyProbeState "idle"|"probing"|"supported"|"unsupported"
 
 ---@class diffview.KittyCellMetrics
 ---@field width integer Cell width in pixels.
 ---@field height integer Cell height in pixels.
----@field source "override"|"ioctl"|"fallback"
+---@field source "override"|"tmux"|"ioctl"|"fallback"
 
 ---@class diffview.KittyProbeOpts
 ---@field ui_send? fun(data: string)
@@ -81,6 +164,14 @@ local id_hl_cache = {}
 ---@field termguicolors? boolean
 ---@field neovide? boolean
 ---@field timeout_ms? integer
+---@field system_fn? fun(cmd: string[], opts: table, on_exit: fun(obj: { code: integer, stdout?: string, stderr?: string })): table?
+
+---@class diffview.KittyTransmitOpts
+---@field compress? boolean Default `true`; uses `zlib` FFI (`o=z`) when smaller than raw RGBA.
+---@field tmux? boolean Wrap each APC chunk in a tmux DCS passthrough envelope.
+
+---@class diffview.KittyDeleteOpts
+---@field tmux? boolean Wrap the delete command in a tmux DCS passthrough envelope.
 
 ---@class diffview.KittyCellPxOpts
 ---@field cell_px? { width?: integer, height?: integer }
@@ -100,6 +191,8 @@ local probe_callbacks = {}
 local probe_augroup = nil
 ---@type uv_timer_t?
 local probe_timer = nil
+---@type table?
+local probe_proc = nil
 
 ---@type diffview.KittyCellMetrics?
 local cached_cell_px = nil
@@ -107,6 +200,20 @@ local cached_cell_px = nil
 local session_augroup = nil
 ---@type (fun(data: string))?
 local active_ui_send = nil
+local using_tmux = false
+local in_tmux_env = false
+---@type string?
+local active_tmux_pane = nil
+local tmux_refresh_inflight = false
+local tmux_refresh_pending = false
+---@type uv_timer_t?
+local tmux_refresh_timer = nil
+---@type table?
+local tmux_refresh_proc = nil
+local tmux_refresh_gen = 0
+local last_tmux_check_ns = 0
+---@type (fun(cmd: string[], opts: table, on_exit: fun(obj: { code: integer, stdout?: string, stderr?: string })): table?)?
+local active_system_fn = nil
 ---@type (fun())?
 local refresh_callback = nil
 
@@ -118,6 +225,9 @@ local inflight = {
 }
 
 local ffi_loaded, ffi_ioctl_ok = false, false
+local zlib_loaded = false
+---@type any
+local zlib_lib = nil
 local ok_ffi_mod, ffi_mod = pcall(require, "ffi")
 local has_ffi = ok_ffi_mod and ffi_mod ~= nil
 
@@ -199,8 +309,8 @@ function M.can_probe(opts)
   end
 
   local env = (opts and opts.env) or vim.env
-  if (env.TMUX and env.TMUX ~= "") or (env.STY and env.STY ~= "") or (env.ZELLIJ and env.ZELLIJ ~= "") then
-    return false, "terminal multiplexers are not supported by the direct-TTY Kitty probe"
+  if (env.STY and env.STY ~= "") or (env.ZELLIJ and env.ZELLIJ ~= "") then
+    return false, "screen and zellij are not supported by the Kitty graphics backend"
   end
 
   local is_neovide = opts and opts.neovide
@@ -267,10 +377,14 @@ end
 ---Decide whether a terminal that acknowledged `a=q` also implements Kitty
 ---Unicode placeholders (`U=1`), guarding against terminals (e.g., Konsole,
 ---older WezTerm) that answer `OK` to `a=q` yet print raw `U+10EEEE` boxes.
+---`client_term` should only be passed from a live multiplexer query (e.g.,
+---tmux `#{client_termname}`), never from inherited server environment
+---variables.
 ---@param xtversion? string
+---@param client_term? string
 ---@return boolean supported
 ---@return string? reason
-function M.supports_unicode_placeholders(xtversion)
+function M.supports_unicode_placeholders(xtversion, client_term)
   if xtversion and xtversion ~= "" then
     local lower = xtversion:lower()
     if lower:match("^ghostty%f[%W]") then
@@ -287,7 +401,14 @@ function M.supports_unicode_placeholders(xtversion)
       end
       return false, string.format("unable to parse Kitty version from XTVERSION `%s`", xtversion)
     end
-    return false, string.format("terminal `%s` is not known to support Kitty U=1 placeholders", xtversion)
+    return false,
+      string.format("terminal `%s` is not known to support Kitty U=1 placeholders", xtversion)
+  end
+
+  if type(client_term) == "string" and client_term ~= "" then
+    if client_term == "xterm-kitty" or client_term == "xterm-ghostty" then
+      return true, nil
+    end
   end
 
   return false, "could not verify Kitty U=1 placeholder support"
@@ -356,12 +477,48 @@ function M.invalidate_cell_px()
   cached_cell_px = nil
 end
 
----Stop and release in-flight probe listeners and timers.
+local TMUX_INFO_FMT =
+  "#{version}|#{allow-passthrough}|#{client_termtype}|#{client_termname}|#{client_termfeatures}|#{client_cell_width}|#{client_cell_height}|#{pane_tty}|#{pane_id}|#{focus-events}|#{session_attached}|#{window_linked}"
+
+---Build the `tmux display-message` command targeting `pane_id` explicitly when
+---known so pane-scoped options (`allow-passthrough`) are never read from an
+---unrelated focused pane.
+---@param pane_id? string
+---@return string[]
+local function build_tmux_info_cmd(pane_id)
+  if pane_id and pane_id ~= "" then
+    return { "tmux", "display-message", "-t", pane_id, "-p", TMUX_INFO_FMT }
+  end
+  return { "tmux", "display-message", "-p", TMUX_INFO_FMT }
+end
+
+---Stop and release in-flight tmux refresh timer and subprocess handles.
+local function cleanup_tmux_refresh_handles()
+  if tmux_refresh_timer then
+    pcall(tmux_refresh_timer.stop, tmux_refresh_timer)
+    pcall(tmux_refresh_timer.close, tmux_refresh_timer)
+    tmux_refresh_timer = nil
+  end
+  if tmux_refresh_proc then
+    if type(tmux_refresh_proc) == "table" and type(tmux_refresh_proc.kill) == "function" then
+      pcall(tmux_refresh_proc.kill, tmux_refresh_proc, 9)
+    end
+    tmux_refresh_proc = nil
+  end
+end
+
+---Stop and release in-flight probe listeners, timers, and subprocess handles.
 local function cleanup_probe_handles()
   if probe_timer then
     pcall(probe_timer.stop, probe_timer)
     pcall(probe_timer.close, probe_timer)
     probe_timer = nil
+  end
+  if probe_proc then
+    if type(probe_proc) == "table" and type(probe_proc.kill) == "function" then
+      pcall(probe_proc.kill, probe_proc, 9)
+    end
+    probe_proc = nil
   end
   if probe_augroup then
     pcall(api.nvim_del_augroup_by_id, probe_augroup)
@@ -369,12 +526,239 @@ local function cleanup_probe_handles()
   end
 end
 
----Register a callback invoked whenever session eligibility changes (e.g., UI
----attach/detach, `'termguicolors'`, or `'ambiwidth'`) require active ribbon
----instances to re-evaluate their renderer backend.
+---Wrap a single escape sequence in a tmux DCS passthrough envelope
+---(`\027Ptmux;<doubled-ESC>\027\\`). Callers must wrap each Kitty APC chunk
+---individually so no single DCS sequence exceeds tmux's passthrough limit.
+---@param seq string
+---@return string
+function M.wrap_tmux_passthrough(seq)
+  return "\027Ptmux;" .. seq:gsub("\027", "\027\027") .. "\027\\"
+end
+
+---Parse the pipe-delimited output of `tmux display-message -p` using
+---`TMUX_INFO_FMT`. When `expected_pane_id` is supplied, verifies field 9
+---(`#{pane_id}`) matches so cross-pane metadata cannot be misattributed.
+---@param stdout? string
+---@param expected_pane_id? string
+---@return boolean supported
+---@return string? reason
+---@return { width?: integer, height?: integer }? cell_px
+function M.parse_tmux_info(stdout, expected_pane_id)
+  if type(stdout) ~= "string" or vim.trim(stdout) == "" then
+    return false, "tmux returned empty client metadata", nil
+  end
+  local line = vim.trim(stdout):match("([^\r\n]+)") or ""
+  local fields = vim.split(line, "|", { plain = true })
+  local ver_str = fields[1] or ""
+  local allow_pt = (fields[2] or ""):lower()
+  local termtype = fields[3] or ""
+  local termname = fields[4] or ""
+  local features = fields[5] or ""
+  local cw = sanitize_px(fields[6], MIN_CELL_W, MAX_CELL_W)
+  local ch = sanitize_px(fields[7], MIN_CELL_H, MAX_CELL_H)
+  local pane_id = fields[9] or ""
+  local focus_events = (fields[10] or ""):lower()
+  local session_attached = tonumber(fields[11] or "")
+  local window_linked = fields[12] or ""
+
+  if expected_pane_id and expected_pane_id ~= "" and pane_id ~= expected_pane_id then
+    return false,
+      string.format(
+        "tmux metadata pane mismatch (expected `%s`, got `%s`)",
+        expected_pane_id,
+        pane_id ~= "" and pane_id or "none"
+      ),
+      nil
+  end
+
+  local maj, min = ver_str:match("(%d+)%.(%d+)")
+  local m1, m2 = tonumber(maj), tonumber(min)
+  if not (m1 and m2) or (m1 < 3 or (m1 == 3 and m2 < 3)) then
+    return false,
+      string.format(
+        "tmux %s is older than 3.3 (required for `allow-passthrough`)",
+        ver_str ~= "" and ver_str or "unknown"
+      ),
+      nil
+  end
+
+  -- tmux 3.3 formats `allow-passthrough` as a numeric flag (`1`/`0`), while
+  -- tmux 3.4+ formats it as `on`/`all`/`off`.
+  if allow_pt ~= "on" and allow_pt ~= "all" and allow_pt ~= "1" then
+    return false,
+      string.format(
+        "tmux `allow-passthrough` is `%s` (set `set -g allow-passthrough on` or `all`)",
+        allow_pt ~= "" and allow_pt or "off"
+      ),
+      nil
+  end
+
+  if focus_events ~= "1" and focus_events ~= "on" then
+    return false,
+      "tmux `focus-events` is disabled (set `set -g focus-events on` so detach/reattach re-validates Kitty passthrough)",
+      nil
+  end
+
+  if window_linked == "1" then
+    return false,
+      "tmux window is linked across multiple sessions; Kitty passthrough requires a single client",
+      nil
+  end
+
+  if session_attached == nil or session_attached < 1 then
+    return false, "no tmux client attached to session", nil
+  end
+  if session_attached > 1 then
+    return false,
+      "multiple tmux clients attached to session; Kitty passthrough requires a single client",
+      nil
+  end
+
+  local has_rgb = false
+  for _, feat in ipairs(vim.split(features, ",", { trimempty = true })) do
+    if feat == "RGB" or feat == "Tc" then
+      has_rgb = true
+      break
+    end
+  end
+  if not has_rgb then
+    return false,
+      "tmux client lacks `RGB` true-colour feature required for 24-bit Kitty image IDs",
+      nil
+  end
+
+  local ok_u1, u1_reason = M.supports_unicode_placeholders(
+    termtype ~= "" and termtype or nil,
+    termname ~= "" and termname or nil
+  )
+  if not ok_u1 then
+    return false, u1_reason, nil
+  end
+
+  local metrics = (cw and ch) and { width = cw, height = ch } or nil
+  return true, nil, metrics
+end
+
+---Register a callback invoked when session eligibility changes or when Kitty
+---frames should be re-transmitted (e.g., after `FocusGained` / client reattach
+---or `VimResized` cell-size updates inside tmux).
 ---@param cb? fun()
 function M.set_refresh_callback(cb)
   refresh_callback = cb
+end
+
+---Return true when the active Kitty backend is routing through tmux DCS
+---passthrough.
+---@return boolean
+function M.is_tmux_passthrough()
+  return using_tmux
+end
+
+---Re-query tmux asynchronously for full client capability metadata and cell
+---pixel dimensions, updating support state across detach/reattach transitions
+---and notifying `refresh_callback` so active ribbons re-transmit or downgrade.
+---Coalesces concurrent triggers into a single trailing refresh and enforces a
+---strict timeout guard so hanging subprocesses cannot stall future refreshes.
+local function refresh_tmux_client()
+  if tmux_refresh_inflight then
+    tmux_refresh_pending = true
+    return
+  end
+  local gen = probe_generation
+  tmux_refresh_gen = tmux_refresh_gen + 1
+  local rgen = tmux_refresh_gen
+
+  local function downgrade_tmux(reason)
+    probe_state = "unsupported"
+    probe_reason = reason
+    probe_from_eligibility = false
+    using_tmux = false
+    cached_cell_px = nil
+  end
+
+  local function finish_refresh(apply_fn)
+    if rgen ~= tmux_refresh_gen then
+      return
+    end
+    cleanup_tmux_refresh_handles()
+    tmux_refresh_inflight = false
+    if gen ~= probe_generation or not in_tmux_env then
+      tmux_refresh_pending = false
+      return
+    end
+    last_tmux_check_ns = uv and uv.hrtime and uv.hrtime() or 0
+    apply_fn()
+    if refresh_callback then
+      pcall(refresh_callback)
+    end
+    if tmux_refresh_pending then
+      tmux_refresh_pending = false
+      refresh_tmux_client()
+    end
+  end
+
+  local sys = active_system_fn or vim.system
+  if type(sys) ~= "function" then
+    downgrade_tmux("async `vim.system` is required to probe tmux passthrough")
+    if refresh_callback then
+      vim.schedule(refresh_callback)
+    end
+    return
+  end
+
+  tmux_refresh_inflight = true
+  local ok_timer, timer = pcall(uv.new_timer)
+  if ok_timer and timer then
+    tmux_refresh_timer = timer
+    tmux_refresh_timer:start(
+      PROBE_TIMEOUT_MS,
+      0,
+      vim.schedule_wrap(function()
+        finish_refresh(function()
+          downgrade_tmux("tmux capability refresh timed out")
+        end)
+      end)
+    )
+  end
+
+  local ok_sys, proc_or_err = pcall(
+    sys,
+    build_tmux_info_cmd(active_tmux_pane),
+    { text = true, timeout = PROBE_TIMEOUT_MS },
+    function(res)
+      vim.schedule(function()
+        finish_refresh(function()
+          if res and res.code == 0 and type(res.stdout) == "string" then
+            local ok_tmux, reason_tmux, px = M.parse_tmux_info(res.stdout, active_tmux_pane)
+            if ok_tmux then
+              probe_state = "supported"
+              probe_reason = nil
+              probe_from_eligibility = false
+              using_tmux = true
+              if px and px.width and px.height then
+                cached_cell_px = { width = px.width, height = px.height, source = "tmux" }
+              else
+                cached_cell_px = nil
+              end
+            else
+              downgrade_tmux(reason_tmux)
+            end
+          else
+            downgrade_tmux("failed to query tmux client capabilities")
+          end
+        end)
+      end)
+    end
+  )
+  if not ok_sys then
+    finish_refresh(function()
+      downgrade_tmux("failed to spawn tmux refresh: " .. tostring(proc_or_err))
+    end)
+    return
+  end
+  if type(proc_or_err) == "table" and tmux_refresh_inflight and rgen == tmux_refresh_gen then
+    tmux_refresh_proc = proc_or_err
+  end
 end
 
 ---Reset cached probe state and cell metrics, notifying any in-flight callers
@@ -383,7 +767,9 @@ end
 ---@param reason string
 local function invalidate_session_probe(reason)
   probe_generation = probe_generation + 1
+  tmux_refresh_gen = tmux_refresh_gen + 1
   cleanup_probe_handles()
+  cleanup_tmux_refresh_handles()
   local pending = probe_callbacks
   probe_callbacks = {}
   probe_state = "idle"
@@ -391,6 +777,13 @@ local function invalidate_session_probe(reason)
   probe_from_eligibility = false
   cached_cell_px = nil
   active_ui_send = nil
+  using_tmux = false
+  in_tmux_env = false
+  active_tmux_pane = nil
+  tmux_refresh_inflight = false
+  tmux_refresh_pending = false
+  last_tmux_check_ns = 0
+  active_system_fn = nil
   for _, cb in ipairs(pending) do
     pcall(cb, false, reason)
   end
@@ -400,8 +793,9 @@ local function invalidate_session_probe(reason)
 end
 
 ---Install session lifecycle listeners that invalidate cached cell pixel metrics
----on `VimResized` and reset cached probe state whenever attached UIs,
----`'termguicolors'`, or `'ambiwidth'` change.
+---on `VimResized`, re-validate tmux client capabilities on `FocusGained`,
+---`VimResized`, and rate-limited `CursorHold`, and reset cached probe state
+---whenever attached UIs, `'termguicolors'`, or `'ambiwidth'` change.
 local function ensure_session_watchers()
   if session_augroup then
     return
@@ -409,10 +803,38 @@ local function ensure_session_watchers()
   session_augroup = api.nvim_create_augroup("diffview_connector_ribbons_kitty_session", {
     clear = true,
   })
+  local function can_refresh_tmux()
+    return in_tmux_env
+      and (
+        probe_state == "supported" or (probe_state == "unsupported" and not probe_from_eligibility)
+      )
+  end
   api.nvim_create_autocmd("VimResized", {
     group = session_augroup,
     callback = function()
       cached_cell_px = nil
+      if can_refresh_tmux() then
+        refresh_tmux_client()
+      end
+    end,
+  })
+  api.nvim_create_autocmd("FocusGained", {
+    group = session_augroup,
+    callback = function()
+      if can_refresh_tmux() then
+        refresh_tmux_client()
+      end
+    end,
+  })
+  api.nvim_create_autocmd("CursorHold", {
+    group = session_augroup,
+    callback = function()
+      if can_refresh_tmux() then
+        local now = uv and uv.hrtime and uv.hrtime() or 0
+        if now == 0 or (now - last_tmux_check_ns) >= TMUX_RECHECK_MIN_NS then
+          refresh_tmux_client()
+        end
+      end
     end,
   })
   api.nvim_create_autocmd({ "UIEnter", "UILeave" }, {
@@ -526,10 +948,7 @@ end
 ---`XTVERSION`, and `DA1` completion sentinel.
 ---@return string
 function M.build_probe_sequence()
-  return string.format(
-    "\027_Ga=q,i=%d,f=24,s=1,v=1,U=1;AAAA\027\\\027[>q\027[c",
-    PROBE_IMAGE_ID
-  )
+  return string.format("\027_Ga=q,i=%d,f=24,s=1,v=1,U=1;AAAA\027\\\027[>q\027[c", PROBE_IMAGE_ID)
 end
 
 ---Probe whether the active terminal supports Kitty Unicode placeholders (`U=1`).
@@ -591,11 +1010,13 @@ function M.probe(callback, opts)
 
   local ui_send = assert(resolve_ui_send(opts))
   active_ui_send = ui_send
+  active_system_fn = opts and opts.system_fn or nil
   probe_generation = probe_generation + 1
   local gen = probe_generation
   probe_state = "probing"
   probe_reason = nil
   probe_from_eligibility = false
+  local env = (opts and opts.env) or vim.env
   inflight = {
     kitty_ok = false,
     kitty_rejected = nil,
@@ -605,6 +1026,76 @@ function M.probe(callback, opts)
     probe_callbacks[#probe_callbacks + 1] = callback
   end
 
+  -- Inside tmux, in-band Kitty/XTVERSION replies are swallowed by tmux; query
+  -- tmux out-of-band via `tmux display-message -t <pane> -p` instead.
+  if env.TMUX and env.TMUX ~= "" then
+    in_tmux_env = true
+    active_tmux_pane = (env.TMUX_PANE and env.TMUX_PANE ~= "") and env.TMUX_PANE or nil
+    local sys = active_system_fn or vim.system
+    if type(sys) ~= "function" then
+      finish_probe(false, "async `vim.system` is required to probe tmux passthrough")
+      return probe_state, probe_reason
+    end
+    local timeout_ms = (opts and opts.timeout_ms) or PROBE_TIMEOUT_MS
+    local ok_timer, timer = pcall(uv.new_timer)
+    if not ok_timer or not timer then
+      finish_probe(false, "failed to allocate tmux probe timer")
+      return probe_state, probe_reason
+    end
+    probe_timer = timer
+    probe_timer:start(
+      timeout_ms,
+      0,
+      vim.schedule_wrap(function()
+        if gen == probe_generation and probe_state == "probing" then
+          using_tmux = false
+          finish_probe(false, "tmux capability probe timed out")
+        end
+      end)
+    )
+    local ok_sys, proc_or_err = pcall(
+      sys,
+      build_tmux_info_cmd(active_tmux_pane),
+      { text = true, timeout = timeout_ms },
+      function(res)
+        vim.schedule(function()
+          if gen ~= probe_generation or probe_state ~= "probing" then
+            return
+          end
+          if not res or res.code ~= 0 then
+            using_tmux = false
+            finish_probe(false, "failed to query tmux client capabilities")
+            return
+          end
+          local ok_tmux, reason_tmux, px = M.parse_tmux_info(res.stdout, active_tmux_pane)
+          last_tmux_check_ns = uv and uv.hrtime and uv.hrtime() or 0
+          if ok_tmux then
+            using_tmux = true
+            if px and px.width and px.height then
+              cached_cell_px = { width = px.width, height = px.height, source = "tmux" }
+            end
+            finish_probe(true, nil)
+          else
+            using_tmux = false
+            finish_probe(false, reason_tmux)
+          end
+        end)
+      end
+    )
+    if not ok_sys then
+      using_tmux = false
+      finish_probe(false, "failed to spawn tmux probe: " .. tostring(proc_or_err))
+      return probe_state, probe_reason
+    end
+    if type(proc_or_err) == "table" then
+      probe_proc = proc_or_err
+    end
+    return probe_state, nil
+  end
+
+  in_tmux_env = false
+  active_tmux_pane = nil
+  using_tmux = false
   probe_augroup = api.nvim_create_augroup("diffview_connector_ribbons_kitty_probe", {
     clear = true,
   })
@@ -1134,29 +1625,55 @@ function M.rasterize_rgba(ribbons, cols, rows, cell_w, cell_h, palette, sep_colo
   }
 end
 
----Allocate the next unique 24-bit Kitty image ID within Diffview's dedicated
----`"DV"` namespace (`0x445601..0x44FFFE`), recycling released IDs first so
----global highlight groups stay bounded by concurrently live slots.
----@return integer
+---Allocate the next unique 24-bit Kitty image ID within this process's
+---dedicated 64-ID bucket, recycling released IDs first and never returning an
+---ID currently owned by another live slot. Returns `nil` if the bucket is full.
+---@return integer?
 local function alloc_image_id()
-  local recycled = table.remove(free_image_ids)
-  if recycled then
-    return recycled
+  while #free_image_ids > 0 do
+    local recycled = table.remove(free_image_ids)
+    if recycled and not in_use_image_ids[recycled] then
+      in_use_image_ids[recycled] = true
+      return recycled
+    end
   end
-  local id = next_image_id
-  next_image_id = next_image_id + 1
-  if next_image_id > ID_POOL_END then
-    next_image_id = ID_POOL_START
+  for _ = 1, ID_BUCKET_SIZE do
+    local id = next_image_id
+    next_image_id = next_image_id + 1
+    if next_image_id > id_pool_end then
+      next_image_id = id_pool_start
+    end
+    if not in_use_image_ids[id] then
+      in_use_image_ids[id] = true
+      return id
+    end
   end
-  return id
+  return nil
 end
 
 ---Return a released Kitty image ID to the free pool for reuse.
 ---@param id? integer
 local function release_image_id(id)
-  if id then
+  if id and in_use_image_ids[id] then
+    in_use_image_ids[id] = nil
     free_image_ids[#free_image_ids + 1] = id
   end
+end
+
+---Allocate a pair of double-buffered Kitty image IDs for a slot, returning
+---`nil` without leaking if the process's bucket is exhausted.
+---@return integer[]?
+local function alloc_slot_ids()
+  local id1 = alloc_image_id()
+  if not id1 then
+    return nil
+  end
+  local id2 = alloc_image_id()
+  if not id2 then
+    release_image_id(id1)
+    return nil
+  end
+  return { id1, id2 }
 end
 
 ---Get or define the foreground highlight group carrying a 24-bit Kitty image ID.
@@ -1210,27 +1727,115 @@ function M.base64_encode(data)
   return table.concat(out)
 end
 
+---Lazily load system `zlib` via LuaJIT FFI for Kitty `o=z` payload compression.
+---@return any?
+local function load_zlib()
+  if zlib_loaded then
+    return zlib_lib
+  end
+  zlib_loaded = true
+  if not has_ffi then
+    return nil
+  end
+  pcall(ffi_mod.cdef, "unsigned long compressBound(unsigned long sourceLen);")
+  pcall(
+    ffi_mod.cdef,
+    "int compress2(unsigned char *dest, unsigned long *destLen, const unsigned char *source, unsigned long sourceLen, int level);"
+  )
+  local candidates = ffi_mod.os == "Windows" and { "zlib1", "z" } or { "z" }
+  for _, name in ipairs(candidates) do
+    local ok_lib, lib = pcall(ffi_mod.load, name)
+    if ok_lib and lib then
+      local ok_syms = pcall(function()
+        return lib.compressBound and lib.compress2
+      end)
+      if ok_syms then
+        zlib_lib = lib
+        return zlib_lib
+      end
+    end
+  end
+  return nil
+end
+
+---Compress `data` into an RFC 1950 zlib stream (`o=z` format for Kitty
+---graphics) using LuaJIT FFI `libz` when available and strictly smaller than
+---the raw input.
+---@param data string
+---@param level? integer Compression level `1..9` (default `1` for minimal latency).
+---@return string payload
+---@return boolean compressed
+function M.zlib_compress(data, level)
+  if #data == 0 then
+    return data, false
+  end
+  local z = load_zlib()
+  if not z then
+    return data, false
+  end
+  local src_len = #data
+  local ok_bound, bound = pcall(z.compressBound, src_len)
+  if not ok_bound or not bound then
+    return data, false
+  end
+  local bound_num = tonumber(bound)
+  if not bound_num or bound_num <= 0 then
+    return data, false
+  end
+  local dst = ffi_mod.new("unsigned char[?]", bound_num)
+  local dst_len = ffi_mod.new("unsigned long[1]", bound_num)
+  local ok_comp, rc = pcall(z.compress2, dst, dst_len, data, src_len, level or 1)
+  if not ok_comp or rc ~= 0 then
+    return data, false
+  end
+  local out_len = tonumber(dst_len[0])
+  if not out_len or out_len >= src_len then
+    return data, false
+  end
+  return ffi_mod.string(dst, out_len), true
+end
+
 ---Encode a chunked Kitty Graphics Protocol `a=T,f=32,U=1,C=1,q=2` RGBA
----transmission and virtual placement sequence for `id`.
+---transmission and virtual placement sequence for `id`. Uses `zlib` (`o=z`)
+---compression by default when `libz` shrinks the payload, and wraps each chunk
+---individually in tmux DCS passthrough when `opts.tmux` is true.
 ---@param id integer
 ---@param rgba string
 ---@param px_w integer
 ---@param px_h integer
 ---@param cols integer
 ---@param rows integer
+---@param opts? diffview.KittyTransmitOpts
 ---@return string
-function M.encode_transmit(id, rgba, px_w, px_h, cols, rows)
-  local encoded = M.base64_encode(rgba)
+function M.encode_transmit(id, rgba, px_w, px_h, cols, rows, opts)
+  local want_compress = not opts or opts.compress ~= false
+  local wrap_tmux = opts and opts.tmux == true or false
+  local payload = rgba
+  local compressed = false
+  if want_compress then
+    payload, compressed = M.zlib_compress(rgba)
+  end
+
+  local comp_flag = compressed and ",o=z" or ""
+  local encoded = M.base64_encode(payload)
   local total = #encoded
+
+  local function emit(seq)
+    return wrap_tmux and M.wrap_tmux_passthrough(seq) or seq
+  end
+
   if total <= CHUNK_SIZE then
-    return string.format(
-      "\027_Ga=T,f=32,s=%d,v=%d,c=%d,r=%d,U=1,C=1,q=2,i=%d,m=0;%s\027\\",
-      px_w,
-      px_h,
-      cols,
-      rows,
-      id,
-      encoded
+    return emit(
+      string.format(
+        "\027_Ga=T,f=32%s,s=%d,v=%d,c=%d,r=%d,U=1,C=1,q=2,i=%d,m=0;%s\027\\",
+        comp_flag,
+        px_w,
+        px_h,
+        cols,
+        rows,
+        id,
+        encoded
+      )
     )
   end
 
@@ -1242,19 +1847,22 @@ function M.encode_transmit(id, rgba, px_w, px_h, cols, rows)
     local more = stop < total and 1 or 0
     local chunk = encoded:sub(pos, stop)
     if first then
-      parts[#parts + 1] = string.format(
-        "\027_Ga=T,f=32,s=%d,v=%d,c=%d,r=%d,U=1,C=1,q=2,i=%d,m=%d;%s\027\\",
-        px_w,
-        px_h,
-        cols,
-        rows,
-        id,
-        more,
-        chunk
+      parts[#parts + 1] = emit(
+        string.format(
+          "\027_Ga=T,f=32%s,s=%d,v=%d,c=%d,r=%d,U=1,C=1,q=2,i=%d,m=%d;%s\027\\",
+          comp_flag,
+          px_w,
+          px_h,
+          cols,
+          rows,
+          id,
+          more,
+          chunk
+        )
       )
       first = false
     else
-      parts[#parts + 1] = string.format("\027_Gm=%d;%s\027\\", more, chunk)
+      parts[#parts + 1] = emit(string.format("\027_Gm=%d;%s\027\\", more, chunk))
     end
     pos = stop + 1
   end
@@ -1262,11 +1870,16 @@ function M.encode_transmit(id, rgba, px_w, px_h, cols, rows)
 end
 
 ---Encode a Kitty Graphics Protocol image deletion command (`d=I,q=2`) that
----frees stored pixel data for `id`.
+---frees stored pixel data for `id`, optionally wrapped in tmux DCS passthrough.
 ---@param id integer
+---@param opts? diffview.KittyDeleteOpts
 ---@return string
-function M.encode_delete(id)
-  return string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", id)
+function M.encode_delete(id, opts)
+  local seq = string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", id)
+  if opts and opts.tmux then
+    return M.wrap_tmux_passthrough(seq)
+  end
+  return seq
 end
 
 ---Build plain divider lines showing only the optional centre separator.
@@ -1369,26 +1982,38 @@ local function send_ui(data, ui_send)
   end
 end
 
----Free any Kitty image IDs held by `slot.backend_state`.
+---Free any Kitty image IDs held by `slot.backend_state`, using the transport
+---and sender recorded at transmission time so cleanup still reaches the outer
+---terminal after session invalidation clears `using_tmux` / `active_ui_send`.
 ---@param slot diffview.RibbonSlot
 ---@param ui_send? fun(data: string)
-function M.clear_slot_images(slot, ui_send)
+---@param tmux? boolean
+function M.clear_slot_images(slot, ui_send, tmux)
   local st = slot.backend_state
   if not st then
     return
   end
+  local use_tmux = tmux
+  if use_tmux == nil then
+    use_tmux = st.tmux
+  end
+  if use_tmux == nil then
+    use_tmux = using_tmux
+  end
+  local del_opts = { tmux = use_tmux == true }
+  local sender = ui_send or st.ui_send
   if st.ids then
     if st.uploaded then
       for _, id in ipairs(st.ids) do
         if st.uploaded[id] then
-          send_ui(M.encode_delete(id), ui_send)
+          send_ui(M.encode_delete(id, del_opts), sender)
         end
       end
       st.uploaded = {}
     elseif st.active_idx and st.active_idx > 0 then
       local active_id = st.ids[st.active_idx]
       if active_id then
-        send_ui(M.encode_delete(active_id), ui_send)
+        send_ui(M.encode_delete(active_id, del_opts), sender)
       end
     end
   end
@@ -1402,6 +2027,7 @@ end
 ---@field fallback_render_slot? fun(ctx: diffview.RibbonRenderCtx)
 ---@field ui_send? fun(data: string)
 ---@field cell_px_opts? diffview.KittyCellPxOpts
+---@field tmux? boolean
 
 ---Create a `diffview.RibbonRenderer` backed by double-buffered Kitty Graphics
 ---Protocol Unicode placeholders (`U=1`).
@@ -1425,12 +2051,13 @@ function M.create_renderer(deps)
         or ctx.height > MAX_DIACRITIC_INDEX + 1
         or ctx.width > MAX_DIACRITIC_INDEX + 1
       then
-        M.clear_slot_images(slot, deps.ui_send)
+        M.clear_slot_images(slot, deps.ui_send, deps.tmux)
         if deps.fallback_render_slot then
           deps.fallback_render_slot(ctx)
         else
+          local wb_opts = ctx.has_winbar and { width = ctx.width, sep_char = ctx.sep_char } or nil
           local lines, hls = build_blank_grid(ctx.width, ctx.height, ctx.sep_char)
-          deps.write_divider(slot.buf, slot.float_win, lines, hls)
+          deps.write_divider(slot.buf, slot.float_win, lines, hls, wb_opts)
         end
         return
       end
@@ -1442,14 +2069,29 @@ function M.create_renderer(deps)
       local cell_w, cell_h = metrics.width, metrics.height
       local grid_key = string.format("%d:%d:%d:%d", ctx.width, ctx.height, cell_w, cell_h)
       local render_key = deps.build_render_key("kitty:" .. grid_key, ctx)
+      local is_tmux = deps.tmux == true or (deps.tmux == nil and using_tmux)
+      local tx_opts = { tmux = is_tmux }
 
       local st = slot.backend_state
       if not st then
+        local ids = alloc_slot_ids()
+        if not ids then
+          if deps.fallback_render_slot then
+            deps.fallback_render_slot(ctx)
+          else
+            local wb_opts = ctx.has_winbar and { width = ctx.width, sep_char = ctx.sep_char } or nil
+            local lines, hls = build_blank_grid(ctx.width, ctx.height, ctx.sep_char)
+            deps.write_divider(slot.buf, slot.float_win, lines, hls, wb_opts)
+          end
+          return
+        end
         st = {
-          ids = { alloc_image_id(), alloc_image_id() },
+          ids = ids,
           active_idx = 0,
           uploaded = {},
           grid_key = nil,
+          tmux = is_tmux,
+          ui_send = deps.ui_send or active_ui_send,
         }
         slot.backend_state = st
       end
@@ -1459,16 +2101,17 @@ function M.create_renderer(deps)
       end
 
       -- Ghostty requires deleting existing virtual-placement image IDs when
-      -- the `cols x rows` or pixel grid changes before re-transmitting.
-      if st.grid_key ~= nil and st.grid_key ~= grid_key then
-        M.clear_slot_images(slot, deps.ui_send)
+      -- the `cols x rows` or pixel grid changes before re-transmitting. Also
+      -- flush previously uploaded IDs if the tmux transport mode changed.
+      if (st.grid_key ~= nil and st.grid_key ~= grid_key) or st.tmux ~= is_tmux then
+        M.clear_slot_images(slot, deps.ui_send, st.tmux)
       end
       st.grid_key = grid_key
 
       local wb_opts = ctx.has_winbar and { width = ctx.width, sep_char = ctx.sep_char } or nil
 
       if ctx.is_empty or #ctx.ribbons == 0 then
-        M.clear_slot_images(slot, deps.ui_send)
+        M.clear_slot_images(slot, deps.ui_send, deps.tmux)
         slot.render_key = render_key
         local lines, hls = build_blank_grid(ctx.width, ctx.height, ctx.sep_char)
         deps.write_divider(slot.buf, slot.float_win, lines, hls, wb_opts)
@@ -1485,7 +2128,7 @@ function M.create_renderer(deps)
         ctx.sep_char and ctx.sep_color or nil
       )
       if not ras.has_pixels then
-        M.clear_slot_images(slot, deps.ui_send)
+        M.clear_slot_images(slot, deps.ui_send, deps.tmux)
         slot.render_key = render_key
         local lines, hls = build_blank_grid(ctx.width, ctx.height, ctx.sep_char)
         deps.write_divider(slot.buf, slot.float_win, lines, hls, wb_opts)
@@ -1501,18 +2144,24 @@ function M.create_renderer(deps)
       -- same-grid swaps prevents a blank-frame flash. Both IDs are bounded
       -- (two per slot) and deleted together on grid resize, empty frame, or
       -- slot destruction.
-      send_ui(M.encode_transmit(next_id, ras.rgba, ras.px_w, ras.px_h, ctx.width, ctx.height), deps.ui_send)
+      send_ui(
+        M.encode_transmit(next_id, ras.rgba, ras.px_w, ras.px_h, ctx.width, ctx.height, tx_opts),
+        deps.ui_send
+      )
       st.uploaded = st.uploaded or {}
       st.uploaded[next_id] = true
-      local lines, hls = M.build_placeholder_grid(next_id, ctx.width, ctx.height, ras.occupied, ctx.sep_char)
+      local lines, hls =
+        M.build_placeholder_grid(next_id, ctx.width, ctx.height, ras.occupied, ctx.sep_char)
       deps.write_divider(slot.buf, slot.float_win, lines, hls, wb_opts)
 
+      st.tmux = is_tmux
+      st.ui_send = deps.ui_send or active_ui_send
       st.active_idx = next_idx
       slot.render_key = render_key
     end,
     destroy_slot = function(slot)
       local st = slot.backend_state
-      M.clear_slot_images(slot, deps.ui_send)
+      M.clear_slot_images(slot, deps.ui_send, deps.tmux)
       if st and st.ids then
         release_image_id(st.ids[2])
         release_image_id(st.ids[1])
@@ -1526,7 +2175,9 @@ end
 ---Reset all cached probe state, timers, and autocmds (for tests).
 function M.reset()
   probe_generation = probe_generation + 1
+  tmux_refresh_gen = tmux_refresh_gen + 1
   cleanup_probe_handles()
+  cleanup_tmux_refresh_handles()
   if session_augroup then
     pcall(api.nvim_del_augroup_by_id, session_augroup)
     session_augroup = nil
@@ -1538,11 +2189,19 @@ function M.reset()
   probe_from_eligibility = false
   cached_cell_px = nil
   active_ui_send = nil
+  active_system_fn = nil
+  using_tmux = false
+  in_tmux_env = false
+  active_tmux_pane = nil
+  tmux_refresh_inflight = false
+  tmux_refresh_pending = false
+  last_tmux_check_ns = 0
   bezier_lut_cache = {}
   bezier_lut_cache_count = 0
   id_hl_cache = {}
   free_image_ids = {}
-  next_image_id = ID_POOL_START
+  in_use_image_ids = {}
+  next_image_id = id_pool_start
   inflight = {
     kitty_ok = false,
     kitty_rejected = nil,
@@ -1554,7 +2213,7 @@ function M.reset()
 end
 
 M.PROBE_IMAGE_ID = PROBE_IMAGE_ID
-M.ID_POOL_START = ID_POOL_START
+M.ID_POOL_START = id_pool_start
 M.MAX_RASTER_BYTES = MAX_RASTER_BYTES
 M.PLACEHOLDER_CHAR = PLACEHOLDER_CHAR
 M.DIACRITICS = DIACRITICS

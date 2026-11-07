@@ -2631,7 +2631,8 @@ local RENDERERS = {
 }
 
 ---Invalidate and schedule a re-render across active ribbon instances once an
----asynchronous Kitty capability probe resolves or session eligibility changes.
+---asynchronous Kitty capability probe resolves, session eligibility changes, or
+---a tmux `FocusGained` / `VimResized` refresh requires re-transmitting frames.
 local function on_kitty_refresh()
   vim.schedule(function()
     for inst in pairs(active_instances) do
@@ -2647,8 +2648,8 @@ kitty.set_refresh_callback(on_kitty_refresh)
 
 ---Select the renderer backend for `style`. For `"kitty"` and `"auto"`, uses
 ---the probed Kitty Unicode-placeholder backend once confirmed on Neovim 0.12+,
----starting the in-band probe lazily on first render while serving Unicode
----immediately so there is never a blank frame.
+---starting the in-band (or tmux out-of-band) probe lazily on first render
+---while serving Unicode immediately so there is never a blank frame.
 ---@param style DiffviewConnectorRibbonStyle
 ---@return diffview.RibbonRenderer
 local function resolve_renderer(style)

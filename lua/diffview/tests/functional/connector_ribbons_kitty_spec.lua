@@ -52,9 +52,18 @@ describe("diffview.scene.connector_ribbons_kitty", function()
       assert.is_truthy(reason and reason:match("termguicolors"))
     end)
 
-    it("rejects terminal multiplexers (tmux, screen, zellij)", function()
+    it("accepts tmux (for DCS passthrough) and rejects screen and zellij", function()
+      local ok_tmux, reason_tmux = kitty.can_probe({
+        ui_send = noop_send,
+        termguicolors = true,
+        env = { TMUX = "/tmp/tmux-1000/default,1,0" },
+        uis = tty_uis,
+        neovide = false,
+      })
+      assert.is_true(ok_tmux)
+      assert.is_nil(reason_tmux)
+
       for _, env in ipairs({
-        { TMUX = "/tmp/tmux-1000/default,1,0" },
         { STY = "1234.pts-0.host" },
         { ZELLIJ = "0" },
       }) do
@@ -66,7 +75,7 @@ describe("diffview.scene.connector_ribbons_kitty", function()
           neovide = false,
         })
         assert.is_false(ok)
-        assert.is_truthy(reason and reason:match("multiplexer"))
+        assert.is_truthy(reason and reason:match("screen and zellij"))
       end
     end)
 
@@ -146,9 +155,12 @@ describe("diffview.scene.connector_ribbons_kitty", function()
       assert.is_false(kitty.supports_unicode_placeholders("Konsole 24.08.0"))
       assert.is_false(kitty.supports_unicode_placeholders("WezTerm 20240203"))
 
-      -- Missing `XTVERSION` fails closed instead of trusting inherited env vars.
+      -- Missing `XTVERSION` fails closed unless a live multiplexer client TERM
+      -- (e.g., tmux `#{client_termname}`) explicitly identifies Kitty/Ghostty.
       assert.is_false(kitty.supports_unicode_placeholders(nil))
-      assert.is_false(kitty.supports_unicode_placeholders(""))
+      assert.is_true(kitty.supports_unicode_placeholders(nil, "xterm-kitty"))
+      assert.is_true(kitty.supports_unicode_placeholders(nil, "xterm-ghostty"))
+      assert.is_false(kitty.supports_unicode_placeholders(nil, "xterm-256color"))
     end)
   end)
 
@@ -741,14 +753,413 @@ describe("diffview.scene.connector_ribbons_kitty", function()
       assert.is_truthy(small:find("a=T,f=32,s=1,v=1,c=1,r=1,U=1,C=1,q=2,i=4478465,m=0;", 1, true))
       assert.is_truthy(small:find("MTIzNA==\027\\", 1, true))
 
-      -- Payload > 4096 base64 bytes splits into m=1 ... m=0 chunks.
+      -- Raw payload > 4096 base64 bytes splits into m=1 ... m=0 chunks.
       local big_rgba = string.rep("\255", 4000) -- 5336 base64 bytes -> 2 chunks
-      local big = kitty.encode_transmit(0x445602, big_rgba, 20, 50, 2, 2)
+      local big = kitty.encode_transmit(0x445602, big_rgba, 20, 50, 2, 2, { compress = false })
       assert.is_truthy(big:find("m=1;", 1, true))
       assert.is_truthy(big:find("\027_Gm=0;", 1, true))
 
       local del = kitty.encode_delete(0x445601)
       eq("\027_Ga=d,d=I,i=4478465,q=2\027\\", del)
+    end)
+
+    it("compresses repetitive RGBA frames with zlib FFI (`o=z`) when smaller than raw", function()
+      local raw = string.rep("\x30\x60\xc0\xff", 2000) -- 8000 bytes
+      local comp, did_comp = kitty.zlib_compress(raw)
+      if did_comp then
+        assert.is_true(#comp < #raw / 10, "expected strong zlib compression on solid RGBA")
+        local tx = kitty.encode_transmit(0x445603, raw, 20, 100, 2, 5)
+        assert.is_truthy(tx:find("a=T,f=32,o=z,s=20,v=100,c=2,r=5,U=1,C=1,q=2,i=4478467,m=0;", 1, true))
+        assert.is_true(#tx < 500, "expected compressed frame to fit in a single tiny chunk")
+      else
+        -- Graceful raw fallback if system libz is unavailable.
+        eq(raw, comp)
+      end
+    end)
+
+    it("wraps each Kitty chunk in tmux DCS passthrough and probes tmux client metadata", function()
+      local wrapped_del = kitty.encode_delete(0x445601, { tmux = true })
+      eq("\027Ptmux;\027\027_Ga=d,d=I,i=4478465,q=2\027\027\\\027\\", wrapped_del)
+
+      -- Multi-chunk transmit wraps each APC chunk in its own DCS envelope.
+      local big_rgba = string.rep("\255", 4000)
+      local wrapped_tx = kitty.encode_transmit(0x445602, big_rgba, 20, 50, 2, 2, {
+        compress = false,
+        tmux = true,
+      })
+      local dcs_count = 0
+      for _ in wrapped_tx:gmatch("\027Ptmux;") do
+        dcs_count = dcs_count + 1
+      end
+      eq(2, dcs_count)
+
+      -- `parse_tmux_info` validates version, allow-passthrough (including tmux 3.3
+      -- numeric flag `1`), focus-events, single attached client, RGB, and outer terminal.
+      local ok_g, reason_g, px_g = kitty.parse_tmux_info("3.4|on|ghostty 1.1.0|xterm-ghostty|RGB,extkeys|12|26|/dev/pts/3|%0|1|1|0\n")
+      assert.is_true(ok_g)
+      assert.is_nil(reason_g)
+      eq(12, px_g.width)
+      eq(26, px_g.height)
+
+      -- tmux 3.3a reports `allow-passthrough` as numeric `1`.
+      local ok_33, reason_33 = kitty.parse_tmux_info("3.3a|1|kitty(0.35.0)|xterm-kitty|RGB|10|20|/dev/pts/1|%0|1|1|0")
+      assert.is_true(ok_33)
+      assert.is_nil(reason_33)
+
+      local ok_old, r_old = kitty.parse_tmux_info("3.2a|on|kitty(0.35.0)|xterm-kitty|RGB|10|20|/dev/pts/1|%0|1|1|0")
+      assert.is_false(ok_old)
+      assert.is_truthy(r_old and r_old:match("3%.3"))
+
+      local ok_off, r_off = kitty.parse_tmux_info("3.4|off|kitty(0.35.0)|xterm-kitty|RGB|10|20|/dev/pts/1|%0|1|1|0")
+      assert.is_false(ok_off)
+      assert.is_truthy(r_off and r_off:match("allow%-passthrough"))
+
+      local ok_nofocus, r_nofocus = kitty.parse_tmux_info("3.4|on|kitty(0.35.0)|xterm-kitty|RGB|10|20|/dev/pts/1|%0|0|1|0")
+      assert.is_false(ok_nofocus)
+      assert.is_truthy(r_nofocus and r_nofocus:match("focus%-events"))
+
+      local ok_multi, r_multi = kitty.parse_tmux_info("3.4|on|kitty(0.35.0)|xterm-kitty|RGB|10|20|/dev/pts/1|%0|1|2|0")
+      assert.is_false(ok_multi)
+      assert.is_truthy(r_multi and r_multi:match("multiple tmux clients"))
+
+      local ok_noattach, r_noattach = kitty.parse_tmux_info("3.4|on|kitty(0.35.0)|xterm-kitty|RGB|10|20|/dev/pts/1|%0|1||0")
+      assert.is_false(ok_noattach)
+      assert.is_truthy(r_noattach and r_noattach:match("no tmux client"))
+
+      local ok_linked, r_linked = kitty.parse_tmux_info("3.4|on|kitty(0.35.0)|xterm-kitty|RGB|10|20|/dev/pts/1|%0|1|1|1")
+      assert.is_false(ok_linked)
+      assert.is_truthy(r_linked and r_linked:match("linked"))
+
+      local ok_norgb, r_norgb = kitty.parse_tmux_info("3.4|all|kitty(0.35.0)|xterm-kitty|extkeys|10|20|/dev/pts/1|%0|1|1|0")
+      assert.is_false(ok_norgb)
+      assert.is_truthy(r_norgb and r_norgb:match("RGB"))
+
+      local ok_kon, r_kon = kitty.parse_tmux_info("3.4|on|Konsole 24.08|xterm-256color|RGB|10|20|/dev/pts/1|%0|1|1|0")
+      assert.is_false(ok_kon)
+      assert.is_truthy(r_kon and r_kon:match("Konsole"))
+
+      -- Full async tmux probe (targeting `TMUX_PANE` via `-t`) + FocusGained
+      -- full capability re-validation (upgrade & downgrade) + DCS cleanup after
+      -- session invalidation + tmux probe timeout + sibling process ID isolation.
+      local sys_calls = {}
+      local sent = {}
+      local refreshed = 0
+      kitty.set_refresh_callback(function()
+        refreshed = refreshed + 1
+      end)
+
+      local probe_done = false
+      local tmux_reply = "3.4|all|kitty(0.39.0)|xterm-kitty|RGB,hyperlinks|14|28|/dev/pts/2|%7|1|1|0\n"
+      kitty.probe(function(ok)
+        probe_done = ok
+      end, {
+        ui_send = function(data)
+          sent[#sent + 1] = data
+        end,
+        termguicolors = true,
+        env = { TMUX = "/tmp/tmux-1000/default,1,0", TMUX_PANE = "%7" },
+        uis = { { stdout_tty = true } },
+        neovide = false,
+        system_fn = function(cmd, _, on_exit)
+          sys_calls[#sys_calls + 1] = cmd
+          on_exit({ code = 0, stdout = tmux_reply })
+        end,
+      })
+
+      vim.wait(200, function()
+        return kitty.get_probe_state() ~= "probing"
+      end)
+      assert.is_true(probe_done)
+      eq("supported", kitty.get_probe_state())
+      assert.is_true(kitty.is_tmux_passthrough())
+      -- Explicitly targets `-t %7` so focus shifts cannot read another pane's setting.
+      eq("-t", sys_calls[1][3])
+      eq("%7", sys_calls[1][4])
+      local px = kitty.get_cell_px()
+      eq(14, px.width)
+      eq(28, px.height)
+      eq("tmux", px.source)
+
+      -- Rejects metadata from a mismatched pane ID.
+      local ok_mismatch, r_mismatch = kitty.parse_tmux_info(
+        "3.4|all|kitty(0.39.0)|xterm-kitty|RGB|14|28|/dev/pts/2|%9\n",
+        "%7"
+      )
+      assert.is_false(ok_mismatch)
+      assert.is_truthy(r_mismatch and r_mismatch:match("mismatch"))
+
+      -- Render a frame through `create_renderer` and verify DCS wrapping.
+      local renderer = kitty.create_renderer({
+        ui_send = function(data)
+          sent[#sent + 1] = data
+        end,
+        write_divider = function() end,
+        close_slot_float = function() end,
+        build_render_key = function(tag)
+          return tag
+        end,
+      })
+      local slot = { buf = 1, float_win = 1 }
+      renderer.render_slot({
+        slot = slot,
+        ribbons = { { kind = "add", left_top = 0, left_bottom = 1, right_top = 0, right_bottom = 1 } },
+        width = 3,
+        height = 2,
+        palette = { add = { gui = 0x20a040 } },
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      eq(1, #sent)
+      assert.is_truthy(sent[1]:sub(1, 7) == "\027Ptmux;")
+
+      -- Trigger `FocusGained` with updated cell size: re-queries `-t %7` and updates metrics.
+      tmux_reply = "3.4|all|kitty(0.39.0)|xterm-kitty|RGB,hyperlinks|16|32|/dev/pts/2|%7|1|1|0\n"
+      api.nvim_exec_autocmds("FocusGained", {})
+      vim.wait(200, function()
+        return refreshed >= 1
+      end)
+      eq(1, refreshed)
+      eq("-t", sys_calls[2][3])
+      eq("%7", sys_calls[2][4])
+      local px_after = kitty.get_cell_px()
+      eq(16, px_after.width)
+      eq(32, px_after.height)
+      eq("tmux", px_after.source)
+
+      -- Reattaching via an unsupported client (Konsole) downgrades `probe_state` to `unsupported`.
+      tmux_reply = "3.4|all|Konsole 24.08|xterm-256color|RGB|10|20|/dev/pts/2|%7|1|1|0\n"
+      api.nvim_exec_autocmds("FocusGained", {})
+      vim.wait(200, function()
+        return refreshed >= 2
+      end)
+      eq("unsupported", kitty.get_probe_state())
+      assert.is_false(kitty.is_tmux_passthrough())
+
+      -- Destroying the previously transmitted slot STILL emits DCS-wrapped delete
+      -- using its stored `st.tmux` transport even after `using_tmux` became false.
+      renderer.destroy_slot(slot)
+      eq(2, #sent)
+      assert.is_truthy(sent[2]:sub(1, 7) == "\027Ptmux;")
+
+      -- Reattaching back to Kitty retries and recovers `supported` on `FocusGained`.
+      tmux_reply = "3.4|all|kitty(0.39.0)|xterm-kitty|RGB|14|28|/dev/pts/2|%7|1|1|0\n"
+      api.nvim_exec_autocmds("FocusGained", {})
+      vim.wait(200, function()
+        return kitty.get_probe_state() == "supported"
+      end)
+      eq("supported", kitty.get_probe_state())
+      assert.is_true(kitty.is_tmux_passthrough())
+
+      -- Session invalidation (`OptionSet termguicolors`) clears `using_tmux`, yet
+      -- slot cleanup triggered during downgrade still wraps its delete in DCS.
+      local slot_inv = { buf = 1, float_win = 1 }
+      renderer.render_slot({
+        slot = slot_inv,
+        ribbons = { { kind = "add", left_top = 0, left_bottom = 1, right_top = 0, right_bottom = 1 } },
+        width = 3,
+        height = 2,
+        palette = { add = { gui = 0x20a040 } },
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      assert.is_false(kitty.is_tmux_passthrough())
+      renderer.destroy_slot(slot_inv)
+      assert.is_truthy(sent[#sent]:sub(1, 7) == "\027Ptmux;")
+
+      -- Hanging tmux subprocess times out cleanly and kills the handle.
+      kitty.reset()
+      local killed = false
+      local timeout_ok, timeout_reason
+      kitty.probe(function(ok, reason)
+        timeout_ok = ok
+        timeout_reason = reason
+      end, {
+        ui_send = function() end,
+        termguicolors = true,
+        env = { TMUX = "/tmp/tmux-1000/default,1,0", TMUX_PANE = "%7" },
+        uis = { { stdout_tty = true } },
+        neovide = false,
+        timeout_ms = 25,
+        system_fn = function()
+          return {
+            kill = function()
+              killed = true
+            end,
+          }
+        end,
+      })
+      vim.wait(150, function()
+        return kitty.get_probe_state() ~= "probing"
+      end)
+      eq("unsupported", kitty.get_probe_state())
+      assert.is_false(timeout_ok)
+      assert.is_truthy(timeout_reason and timeout_reason:match("timed out"))
+      assert.is_true(killed)
+
+      -- Trigger `FocusGained` while a refresh is already in flight: the second
+      -- event must coalesce into a trailing refresh rather than being dropped.
+      kitty.reset()
+      local pending_cbs = {}
+      local coalesce_refreshed = 0
+      kitty.set_refresh_callback(function()
+        coalesce_refreshed = coalesce_refreshed + 1
+      end)
+      kitty.probe(nil, {
+        ui_send = function() end,
+        termguicolors = true,
+        env = { TMUX = "/tmp/tmux-1000/default,1,0", TMUX_PANE = "%7" },
+        uis = { { stdout_tty = true } },
+        neovide = false,
+        system_fn = function(_, _, on_exit)
+          if #pending_cbs == 0 then
+            pending_cbs[1] = "initial"
+            on_exit({
+              code = 0,
+              stdout = "3.4|all|kitty(0.39.0)|xterm-kitty|RGB|14|28|/dev/pts/2|%7|1|1|0\n",
+            })
+          else
+            pending_cbs[#pending_cbs + 1] = on_exit
+          end
+        end,
+      })
+      vim.wait(100, function()
+        return kitty.get_probe_state() == "supported"
+      end)
+      eq("supported", kitty.get_probe_state())
+      api.nvim_exec_autocmds("FocusGained", {})
+      api.nvim_exec_autocmds("FocusGained", {})
+      eq(2, #pending_cbs) -- first refresh in flight; second queued as trailing
+      -- First refresh reports Konsole; trailing refresh reports Kitty with new cell size.
+      pending_cbs[2]({
+        code = 0,
+        stdout = "3.4|all|Konsole 24.08|xterm-256color|RGB|10|20|/dev/pts/2|%7|1|1|0\n",
+      })
+      vim.wait(100, function()
+        return #pending_cbs == 3
+      end)
+      eq(3, #pending_cbs)
+      pending_cbs[3]({
+        code = 0,
+        stdout = "3.4|all|kitty(0.39.0)|xterm-kitty|RGB|18|36|/dev/pts/2|%7|1|1|0\n",
+      })
+      vim.wait(100, function()
+        return coalesce_refreshed >= 2 and kitty.get_probe_state() == "supported"
+      end)
+      eq("supported", kitty.get_probe_state())
+      eq(18, kitty.get_cell_px().width)
+      eq(36, kitty.get_cell_px().height)
+
+      -- Sibling Neovim processes (distinct PIDs, including `pid` and `pid + 3072`)
+      -- allocate disjoint image IDs across the 24-bit pool.
+      kitty._set_id_pool_seed(1001)
+      local slot_p1 = { buf = 1, float_win = 1 }
+      local r_p1 = kitty.create_renderer({
+        ui_send = function() end,
+        write_divider = function() end,
+        close_slot_float = function() end,
+        build_render_key = function(tag) return tag end,
+        cell_px_opts = { cell_px = { width = 10, height = 20 } },
+      })
+      r_p1.render_slot({
+        slot = slot_p1,
+        ribbons = { { kind = "add", left_top = 0, left_bottom = 1, right_top = 0, right_bottom = 1 } },
+        width = 3,
+        height = 2,
+        palette = { add = { gui = 0x20a040 } },
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      local p1_id1, p1_id2 = slot_p1.backend_state.ids[1], slot_p1.backend_state.ids[2]
+      assert.is_true(p1_id1 >= 0x450000 and p1_id2 <= 0xFFFFFF)
+
+      kitty._set_id_pool_seed(1001 + 3072)
+      local slot_p2 = { buf = 1, float_win = 1 }
+      r_p1.render_slot({
+        slot = slot_p2,
+        ribbons = { { kind = "add", left_top = 0, left_bottom = 1, right_top = 0, right_bottom = 1 } },
+        width = 3,
+        height = 2,
+        palette = { add = { gui = 0x20a040 } },
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      local p2_id1, p2_id2 = slot_p2.backend_state.ids[1], slot_p2.backend_state.ids[2]
+      assert.is_true(p2_id1 >= 0x450000 and p2_id2 <= 0xFFFFFF)
+      assert.are_not.equal(p1_id1, p2_id1)
+      assert.are_not.equal(p1_id1, p2_id2)
+      assert.are_not.equal(p1_id2, p2_id1)
+      assert.are_not.equal(p1_id2, p2_id2)
+
+      -- Retaining > 32 live slots exhausts the 64-ID bucket without reusing any
+      -- live slot's IDs, falling back to Unicode until slots are destroyed.
+      kitty.reset()
+      local fb_exhaust = 0
+      local r_ex = kitty.create_renderer({
+        ui_send = function() end,
+        write_divider = function() end,
+        close_slot_float = function() end,
+        build_render_key = function(tag) return tag end,
+        fallback_render_slot = function()
+          fb_exhaust = fb_exhaust + 1
+        end,
+        cell_px_opts = { cell_px = { width = 10, height = 20 } },
+      })
+      local live_slots = {}
+      local seen_ids = {}
+      for i = 1, 32 do
+        local s = { buf = 1, float_win = 1 }
+        r_ex.render_slot({
+          slot = s,
+          ribbons = { { kind = "add", left_top = 0, left_bottom = 1, right_top = 0, right_bottom = 1 } },
+          width = 3,
+          height = 2,
+          palette = { add = { gui = 0x20a040 } },
+          style = "kitty",
+          sep_char = "│",
+          is_empty = false,
+        })
+        assert.is_not_nil(s.backend_state)
+        for _, id in ipairs(s.backend_state.ids) do
+          assert.is_nil(seen_ids[id], "duplicate live image ID allocated at slot " .. i)
+          seen_ids[id] = true
+        end
+        live_slots[i] = s
+      end
+      -- 33rd live slot cannot collide with any live ID; falls back cleanly to Unicode.
+      local s33 = { buf = 1, float_win = 1 }
+      r_ex.render_slot({
+        slot = s33,
+        ribbons = { { kind = "add", left_top = 0, left_bottom = 1, right_top = 0, right_bottom = 1 } },
+        width = 3,
+        height = 2,
+        palette = { add = { gui = 0x20a040 } },
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      eq(1, fb_exhaust)
+      assert.is_nil(s33.backend_state)
+      -- Destroying one slot frees its IDs so the 33rd slot succeeds on the next render.
+      r_ex.destroy_slot(live_slots[1])
+      r_ex.render_slot({
+        slot = s33,
+        ribbons = { { kind = "add", left_top = 0, left_bottom = 1, right_top = 0, right_bottom = 1 } },
+        width = 3,
+        height = 2,
+        palette = { add = { gui = 0x20a040 } },
+        style = "kitty",
+        sep_char = "│",
+        is_empty = false,
+      })
+      assert.is_not_nil(s33.backend_state)
+      eq(1, fb_exhaust)
+
+      kitty.set_refresh_callback(nil)
     end)
 
     it("builds sparse U+10EEEE placeholder grids preserving WinSeparator on empty cells", function()
@@ -807,17 +1218,19 @@ describe("diffview.scene.connector_ribbons_kitty", function()
         is_empty = false,
       }
 
-      -- Frame 1: transmits first buffered ID (`0x445601`).
+      -- Frame 1: transmits first buffered ID (`kitty.ID_POOL_START`).
+      local id1 = kitty.ID_POOL_START
+      local id2 = id1 + 1
       renderer.render_slot(ctx1)
       eq(1, #sent)
-      assert.is_truthy(sent[1]:find("i=4478465,", 1, true))
+      assert.is_truthy(sent[1]:find("i=" .. id1 .. ",", 1, true))
       assert.is_truthy(written_lines[1][1]:find(kitty.PLACEHOLDER_CHAR, 1, true))
 
       -- Identical frame is a cache hit (zero extra sends).
       renderer.render_slot(ctx1)
       eq(1, #sent)
 
-      -- Frame 2 (same grid, moved ribbon): transmits second ID (`0x445602`) without
+      -- Frame 2 (same grid, moved ribbon): transmits second ID without
       -- synchronously deleting the first ID so the previous frame stays visible
       -- until Neovim's TUI flushes the updated placeholder cells (no flicker).
       local ctx2 = vim.tbl_extend("force", ctx1, {
@@ -825,21 +1238,21 @@ describe("diffview.scene.connector_ribbons_kitty", function()
       })
       renderer.render_slot(ctx2)
       eq(2, #sent)
-      assert.is_truthy(sent[2]:find("i=4478466,", 1, true))
+      assert.is_truthy(sent[2]:find("i=" .. id2 .. ",", 1, true))
 
       -- Frame 3 (resized grid): deletes BOTH uploaded buffered IDs first
       -- (Ghostty requirement), then transmits.
       local ctx3 = vim.tbl_extend("force", ctx2, { height = 4 })
       renderer.render_slot(ctx3)
       eq(5, #sent)
-      eq(kitty.encode_delete(4478465), sent[3])
-      eq(kitty.encode_delete(4478466), sent[4])
+      eq(kitty.encode_delete(id1), sent[3])
+      eq(kitty.encode_delete(id2), sent[4])
       assert.is_truthy(sent[5]:find("r=4,U=1", 1, true))
 
       -- Destroy deletes the uploaded image ID and closes the float.
       renderer.destroy_slot(slot)
       eq(6, #sent)
-      eq(kitty.encode_delete(4478465), sent[6])
+      eq(kitty.encode_delete(id1), sent[6])
       assert.is_true(closed)
     end)
 

@@ -1367,16 +1367,22 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
                   bands).
                 - `"kitty"`: Pixel-accurate anti-aliased cubic Bézier S-curves
                   rendered via Kitty Graphics Protocol Unicode placeholders
-                  (`U=1`). Requires Neovim 0.12+ (`nvim_ui_send`),
-                  `'termguicolors'`, and a direct TTY terminal confirmed by an
-                  in-band capability probe (e.g., Kitty 0.28+ or Ghostty);
-                  warns once and falls back to `"wedge"` or `"halfblock"`
-                  elsewhere.
-                - `"auto"`: Prefers `"kitty"` when Neovim 0.12+ and the
-                  in-band Kitty `U=1` probe succeed, then `"wedge"` on
-                  direct-TTY terminals with native Legacy Computing support,
-                  and `"halfblock"` elsewhere (e.g., `tmux`, `screen`,
-                  `zellij`, GUIs, or unknown terminals).
+                  (`U=1`, with automatic `zlib` FFI `o=z` compression when
+                  available). Requires Neovim 0.12+ (`nvim_ui_send`),
+                  `'termguicolors'`, and either a direct TTY terminal confirmed
+                  by an in-band capability probe (e.g., Kitty 0.28+ or Ghostty)
+                  or `tmux` 3.3+ with `allow-passthrough` (`on`/`all`),
+                  `focus-events` (`on`), `RGB` true-colour support, a single
+                  attached client, and a Kitty/Ghostty outer client (via DCS
+                  passthrough with `FocusGained` re-validation; add
+                  `set -as terminal-features ',*:usstyle'` in `tmux.conf` for
+                  coloured `underdouble` 0-line anchor underlines); warns once
+                  and falls back to `"wedge"` or `"halfblock"` elsewhere.
+                - `"auto"`: Prefers `"kitty"` when Neovim 0.12+ and the Kitty
+                  `U=1` probe (direct TTY or `tmux` passthrough) succeed, then
+                  `"wedge"` on direct-TTY terminals with native Legacy
+                  Computing support, and `"halfblock"` elsewhere (e.g.,
+                  `screen`, `zellij`, GUIs, or unknown terminals).
 
             {width} (integer)
                 Total width in columns of each connector divider between
