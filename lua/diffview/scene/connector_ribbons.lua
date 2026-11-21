@@ -6,9 +6,15 @@
 
 local bit = require("bit")
 local config = require("diffview.config")
-local kitty = require("diffview.scene.connector_ribbons_kitty")
+local lazy = require("diffview.lazy")
 local oop = require("diffview.oop")
 local utils = require("diffview.utils")
+
+-- `connector_ribbons_kitty.lua` pulls in LuaJIT FFI, `zlib`, and tmux probing
+-- state that is only needed when `style` resolves to `"kitty"` (or `"auto"` on
+-- Neovim 0.12+). `lazy.require` defers that load until the first `kitty.*`
+-- access inside `resolve_renderer`, so Unicode-only sessions never pay for it.
+local kitty = lazy.require("diffview.scene.connector_ribbons_kitty") ---@module "diffview.scene.connector_ribbons_kitty"
 
 local api = vim.api
 local uv = vim.uv or vim.loop
@@ -2616,18 +2622,9 @@ local UNICODE_RENDERER = {
   end,
 }
 
----@type diffview.RibbonRenderer
-local KITTY_RENDERER = kitty.create_renderer({
-  write_divider = write_divider,
-  close_slot_float = close_slot_float,
-  build_render_key = build_unicode_render_key,
-  fallback_render_slot = UNICODE_RENDERER.render_slot,
-})
-
 ---@type table<string, diffview.RibbonRenderer>
 local RENDERERS = {
   unicode = UNICODE_RENDERER,
-  kitty = KITTY_RENDERER,
 }
 
 ---Invalidate and schedule a re-render across active ribbon instances once an
@@ -2644,7 +2641,22 @@ local function on_kitty_refresh()
   end)
 end
 
-kitty.set_refresh_callback(on_kitty_refresh)
+-- Deferred construction of the Kitty renderer so the kitty submodule only
+-- loads when a session actually selects `"kitty"` or probes it under `"auto"`.
+local kitty_initialized = false
+local function ensure_kitty_initialized()
+  if kitty_initialized then
+    return
+  end
+  kitty_initialized = true
+  RENDERERS.kitty = kitty.create_renderer({
+    write_divider = write_divider,
+    close_slot_float = close_slot_float,
+    build_render_key = build_unicode_render_key,
+    fallback_render_slot = UNICODE_RENDERER.render_slot,
+  })
+  kitty.set_refresh_callback(on_kitty_refresh)
+end
 
 ---Select the renderer backend for `style`. For `"kitty"` and `"auto"`, uses
 ---the probed Kitty Unicode-placeholder backend once confirmed on Neovim 0.12+,
@@ -2654,6 +2666,7 @@ kitty.set_refresh_callback(on_kitty_refresh)
 ---@return diffview.RibbonRenderer
 local function resolve_renderer(style)
   if style == "kitty" or style == "auto" then
+    ensure_kitty_initialized()
     local state = kitty.get_probe_state()
     if state == "supported" and kitty.placeholder_is_single_width() then
       return RENDERERS.kitty
