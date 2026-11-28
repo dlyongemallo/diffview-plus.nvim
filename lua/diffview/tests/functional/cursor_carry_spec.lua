@@ -398,31 +398,66 @@ describe("diffview.standard_view carry snapshot/restore", function()
     assert.is_true(view:restore_main_view("file.txt"))
     eq(-1, fold_at_cursor(b_win))
   end)
+
+  it("reveals the carried cursor only once across rename aliases", function()
+    local a_win = pool.open(body("body", 20))
+    local b_win = pool.open(body("body", 20))
+    local view = make_view(a_win, b_win)
+
+    cursor_on_closed_fold(b_win)
+    view:snapshot_main_view("new.txt", "old.txt", true)
+
+    assert.is_true(view:restore_main_view("old.txt"))
+    eq(-1, fold_at_cursor(b_win))
+
+    api.nvim_win_call(b_win, function()
+      vim.cmd("normal! zc")
+    end)
+    api.nvim_win_set_cursor(b_win, { 1, 0 })
+
+    assert.is_true(view:restore_main_view("new.txt"))
+    eq(10, api.nvim_win_get_cursor(b_win)[1])
+    eq(5, fold_at_cursor(b_win))
+  end)
 end)
 
 describe("diffview.standard_view _is_revision_step", function()
-  local function entry(path)
-    return { path = path }
+  local function entry(path, hash)
+    return { path = path, commit = { hash = hash } }
   end
 
   it("is a step when the arriving entry shows the same path", function()
-    assert.is_true(StandardView._is_revision_step(entry("a.txt"), entry("a.txt"), nil))
+    assert.is_true(StandardView._is_revision_step(entry("a.txt", "a"), entry("a.txt", "b"), nil))
   end)
 
   it("is a step when a rename links the two paths", function()
-    assert.is_true(StandardView._is_revision_step(entry("old.txt"), entry("new.txt"), "new.txt"))
+    assert.is_true(
+      StandardView._is_revision_step(entry("old.txt", "a"), entry("new.txt", "b"), "new.txt")
+    )
   end)
 
   it("is not a step between two different files", function()
-    assert.is_false(StandardView._is_revision_step(entry("a.txt"), entry("b.txt"), nil))
+    assert.is_false(StandardView._is_revision_step(entry("a.txt", "a"), entry("b.txt", "b"), nil))
+  end)
+
+  it("is not a step when the entry is rebuilt for the same commit", function()
+    assert.is_false(StandardView._is_revision_step(entry("a.txt", "a"), entry("a.txt", "a"), nil))
+  end)
+
+  it("is not a step when the working-tree entry is rebuilt", function()
+    assert.is_false(StandardView._is_revision_step(entry("a.txt"), entry("a.txt"), nil))
+  end)
+
+  it("is a step between the working tree and a commit of the same file", function()
+    assert.is_true(StandardView._is_revision_step(entry("a.txt"), entry("a.txt", "a"), nil))
   end)
 
   it("is not a step when re-opening the entry being left", function()
-    local e = entry("a.txt")
+    local e = entry("a.txt", "a")
     assert.is_false(StandardView._is_revision_step(e, e, nil))
   end)
 
   it("is not a step without an arriving entry", function()
-    assert.is_false(StandardView._is_revision_step(entry("a.txt"), nil, nil))
+    assert.is_false(StandardView._is_revision_step(entry("a.txt", "a"), nil, nil))
   end)
 end)
