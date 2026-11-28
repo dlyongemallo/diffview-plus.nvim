@@ -84,6 +84,10 @@ function StandardView._is_revision_step(from, to, alias)
   if not to or to == from then
     return false
   end
+  -- Refreshes rebuild entries, including the working-tree entry with a `nil` hash.
+  if from.commit and to.commit and from.commit.hash == to.commit.hash then
+    return false
+  end
   return to.path == from.path or alias ~= nil
 end
 
@@ -359,6 +363,8 @@ function StandardView:restore_main_view(path)
 
   if ok then
     if target.reveal then
+      -- Rename aliases share this state and should only reveal the cursor once.
+      target.reveal = nil
       reveal_cursor_line(win.id)
     end
     self.cursor_map[path] = nil
