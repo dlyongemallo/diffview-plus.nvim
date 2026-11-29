@@ -1,5 +1,7 @@
 local async = require("diffview.async")
 local lazy = require("diffview.lazy")
+local file_open = require("diffview.scene.file_open")
+local FileOpen = file_open.FileOpen
 
 local Diff1 = lazy.access("diffview.scene.layouts.diff_1", "Diff1") ---@type Diff1|LazyModule
 local Diff1Raw = lazy.access("diffview.scene.layouts.diff_1_raw", "Diff1Raw") ---@type Diff1Raw|LazyModule
@@ -42,6 +44,9 @@ end
 ---@field package _carry_lnum StandardView.CarryLnum? # A line resolved by a caller that knows it better than a diff between the two revisions can. Consumed once, by the next `restore_main_view`.
 ---@field package _set_file_in_flight Future? # Active `_set_file` worker; queued callers await this so `await(set_file)` returns only after the latest pending file is opened.
 ---@field package _set_file_pending FileEntry? # Newest file queued while `_set_file_in_flight` is set; the worker picks it up before terminating.
+---@field package _file_open FileOpen? # Shared cancellation context for the current file request.
+---@field _close_pending? boolean
+---@field _dispose_pending? boolean
 local StandardView = oop.create_class("StandardView", View.__get())
 
 ---Exposed for the file-history walk, whose reads yield the same way the
@@ -160,6 +165,9 @@ function StandardView:init(opt)
   end)
 
   self.emitter:on("post_layout", utils.bind(self.post_layout, self))
+  self.emitter:on("tab_leave", function()
+    self:_cancel_file_opens()
+  end)
 end
 
 ---@class StandardView.CarryLnum
@@ -447,6 +455,11 @@ end
 ---@override
 ---Ensure both left and right windows exist in the view's tabpage.
 function StandardView:ensure_layout()
+  for _, context in ipairs(self:_file_open_contexts()) do
+    if context.depth > 0 then
+      return
+    end
+  end
   if self.cur_layout then
     self.cur_layout:ensure()
   else
@@ -477,20 +490,31 @@ function StandardView:_stage_layout(layout)
     -- If the panel was the only window before closing, then a temp window was
     -- already created by `Panel:close()`.
     local pivot
-    if not was_only_win then
-      local first_win = utils.tabpage_list_normal_wins(self.tabpage)[1]
-      if first_win then
-        api.nvim_win_call(first_win, function()
-          vim.cmd("aboveleft vsp")
-          pivot = api.nvim_get_current_win()
-        end)
+    local ok, err = pcall(function()
+      if not was_only_win then
+        local first_win = utils.tabpage_list_normal_wins(self.tabpage)[1]
+        if first_win then
+          api.nvim_win_call(first_win, function()
+            vim.cmd("aboveleft vsp")
+            pivot = api.nvim_get_current_win()
+          end)
+        end
+      else
+        pivot = api.nvim_get_current_win()
       end
-    else
-      pivot = api.nvim_get_current_win()
-    end
-
-    if was_open then
-      self.panel:open()
+      if was_open then
+        self.panel:open()
+      end
+    end)
+    if not ok then
+      -- A panel reopen can fail before the pivot reaches `create_wins`.
+      if was_open then
+        pcall(self.panel.open, self.panel)
+      end
+      if pivot and api.nvim_win_is_valid(pivot) then
+        pcall(api.nvim_win_close, pivot, true)
+      end
+      error(err, 0)
     end
 
     return pivot
@@ -533,9 +557,12 @@ function StandardView:restore_focus_after_layout_swap(panel_was_focused)
   end
 end
 
----@param self StandardView
+---Present an entry and restore the prior display after failed installation.
 ---@param entry FileEntry
-StandardView.use_entry = async.void(function(self, entry)
+---@param prepared Layout.PreparedFiles
+---@param context FileOpen
+---@return boolean
+function StandardView:_present_entry(entry, prepared, context)
   local layout_key
 
   -- Check Diff1Raw before Diff1 since it's a subclass.
@@ -559,140 +586,175 @@ StandardView.use_entry = async.void(function(self, entry)
   end
 
   local old_layout = self.cur_layout
-  local old_entry = self.cur_entry
+  local same_class = entry.layout.class == old_layout.class
+  local layout = same_class and old_layout or self:_stage_layout(entry.layout)
+  local previous = old_layout:clone()
+  local previous_emitter = old_layout.emitter
+  local previous_files = old_layout:snapshot_files()
   local panel_was_focused = self.panel:is_focused()
-  self.cur_entry = entry
+  local was_nulled = self.nulled
+  local published = false
+  local ok, result = pcall(function()
+    return context:run(function()
+      if not context:attach(layout) then
+        return false
+      end
+      self:_detach_files_for_next(entry)
+      if not context:is_valid() then
+        return false
+      end
+      old_layout:teardown_render()
+      layout:bind_entry(entry)
+      layout.emitter = entry.layout.emitter
+      layout._prepared_files = prepared
+      layout._presentation_ok = false
+      if same_class then
+        layout._presentation_ok = layout:present_files(context, prepared, false)
+      else
+        local create = layout:create()
+        assert(create:is_done(), "Prepared layout creation must not yield!")
+        await(create)
+      end
+      if not context:is_valid() or not layout._presentation_ok then
+        return false
+      end
 
-  if entry.layout.class == self.cur_layout.class then
-    self.cur_layout.emitter = entry.layout.emitter
-    await(self.cur_layout:use_entry(entry))
+      local retired, retire_err = utils.no_win_event_call(function()
+        self.cur_layout, self.cur_entry = layout, entry
+        self.nulled = false
+        published = true
+        if not same_class then
+          local destroyed, destroy_err = pcall(old_layout.destroy, old_layout)
+          if not destroyed then
+            self.layouts[old_layout.class] = nil
+            DiffviewGlobal.logger:error(destroy_err)
+          end
+          if not vim.o.equalalways then
+            vim.cmd("wincmd =")
+          end
+          self:restore_focus_after_layout_swap(panel_was_focused)
+        end
+        if not same_class then
+          layout:after_publish()
+        end
+      end)
+      if not retired then
+        error(retire_err, 0)
+      end
+      context.committed = true
+      return context:is_valid()
+    end)
+  end)
+  layout._prepared_files = nil
 
-    -- Bail if the view closed or the user navigated to a different
-    -- tabpage while `use_entry` was yielded. The caller (the drain
-    -- loop) also re-checks after this returns; the guard here keeps
-    -- any post-await work in the same-class branch from touching
-    -- editor state that no longer belongs to us.
-    --
-    -- Do NOT revert `cur_entry` here: `Layout.use_entry` binds
-    -- `win.file` for the new entry synchronously (before its yield),
-    -- so `cur_layout` is already showing the new file; keeping
-    -- `cur_entry` advanced preserves consistency.
-    if swap_cancelled(self) then
-      return
-    end
-  else
-    -- Atomic swap: `self.cur_layout` must always expose a valid,
-    -- fully-created layout, since observers can read it at any point
-    -- (notably `update_files_impl`'s debounced `ensure_layout` and any
-    -- autocmd that `Window:close` fires synchronously during teardown).
-    -- So: build the incoming layout off to the side, publish it only
-    -- once `create` has resolved, and destroy the old one only after
-    -- publishing. A concurrent `Layout:ensure` then never sees a
-    -- half-built or half-destroyed layout and cannot trip `recover`
-    -- against one.
-    --
-    -- Destroying the old layout AFTER the new create also lets
-    -- `find_pivot` split one of the old windows for the new layout's
-    -- pivot, anchoring the new windows inside the current diff area
-    -- rather than the null split `Panel:close` fabricates on a
-    -- last-window close.
-    local new_layout = self:_stage_layout(entry.layout)
-    new_layout.emitter = entry.layout.emitter
-
-    -- Guard the staging phase: if `use_entry` or `create` errors
-    -- part-way through, any windows `create_wins` already made would
-    -- linger as orphans and the half-built `new_layout` would stay in
-    -- `self.layouts` for the next swap to reuse. Tear it down and drop
-    -- the cache entry before rethrowing so `_stage_layout` re-clones
-    -- next time.
-    --
-    -- Cancellation cleanup (also below) mirrors the error path:
-    -- destroy the staged layout and drop the cache entry so the next
-    -- real swap re-clones from `entry.layout` instead of inheriting
-    -- whatever partial state the cancelled attempt left behind.
-    -- Deliberately does NOT destroy `old_layout`: if `closing` fired,
-    -- `DiffView:close` is already tearing down the diff tabpage; if
-    -- only `tabpage` flipped, the diff tabpage is still there and its
-    -- outgoing layout should stay intact until the user comes back.
-    -- Also skips the post-swap `wincmd =` / focus restore, which would
-    -- otherwise run against someone else's tabpage.
-    -- Also reverts `self.cur_entry`: neither the cancellation nor the
-    -- error path publishes `new_layout`, so `cur_layout` is still the
-    -- outgoing one and `cur_entry` must follow it, or later actions
-    -- (e.g., `view.cur_entry.layout:files()`) would act on the wrong
-    -- entry.
-    local function stage_cleanup()
-      new_layout:destroy()
+  if not published then
+    layout:teardown_render()
+    if same_class then
+      layout:bind_entry({ layout = previous })
+      layout.emitter = previous_emitter
+    else
+      local cleaned, cleanup_err = utils.no_win_event_call(function()
+        layout:destroy()
+      end)
       self.layouts[entry.layout.class] = nil
-      self.cur_entry = old_entry
+      if not cleaned and ok then
+        ok, result = false, cleanup_err
+      end
     end
-
-    -- Check between `use_entry` and `create`. `Layout.use_entry` on a
-    -- cached layout with still-valid windows takes the
-    -- `await(open_files())` branch and yields; the pre-`create` guard
-    -- catches a close/tabnew that lands during that yield so
-    -- `create()` never runs `pivot_producer` / `create_wins` against
-    -- the wrong tabpage. Cancellation is checked before the error
-    -- path so a close that races with a `pawait` failure is swallowed
-    -- silently (the user asked for the close, not for an error).
-    local ok, err = pawait(new_layout:use_entry(entry))
-    if swap_cancelled(self) then
-      stage_cleanup()
-      return
+    if
+      not context.null_requested
+      and not context.close_requested
+      and not self.closing:check()
+      and old_layout:is_valid()
+    then
+      local restore = FileOpen(function()
+        return old_layout:is_valid() and not self.closing:check()
+      end)
+      restore.silent = true
+      local restored, restore_err = utils.no_win_event_call(function()
+        if was_nulled then
+          old_layout:open_null()
+        else
+          api.nvim_win_call(old_layout:get_main_win().id, function()
+            restore:run(function()
+              return old_layout:present_files(restore, previous_files)
+            end)
+          end)
+        end
+      end)
+      restore:finish()
+      if not restored and ok then
+        ok, result = false, restore_err
+      end
     end
-    if not ok then
-      stage_cleanup()
-      error(err)
-    end
-
-    ok, err = pawait(new_layout:create())
-    if swap_cancelled(self) then
-      stage_cleanup()
-      return
-    end
-    if not ok then
-      stage_cleanup()
-      error(err)
-    end
-
-    self.cur_layout = new_layout
-    old_layout:destroy()
-
-    if not vim.o.equalalways then
-      vim.cmd("wincmd =")
-    end
-
-    self:restore_focus_after_layout_swap(panel_was_focused)
   end
+  if not ok then
+    context:cancel()
+    if published and not self.closing:check() then
+      self:_null_layout()
+    end
+    error(result, 0)
+  end
+  if result and context:is_valid() then
+    layout.emitter:emit("files_opened")
+  end
+  return result and context:is_valid()
+end
+
+---@param self StandardView
+---@param entry FileEntry
+---@param context FileOpen
+---@param callback fun(opened: boolean)
+StandardView._open_entry = async.wrap(function(self, entry, context, callback)
+  local source = entry.layout
+  local prepared
+  repeat
+    local ok
+    ok, prepared = pawait(source:prepare_files(context))
+    await(async.scheduler())
+    if not context:is_valid() then
+      callback(false)
+      return
+    end
+    if not ok then
+      error(prepared)
+    end
+    if not prepared then
+      callback(false)
+      return
+    end
+  until source:prepared_files_valid(prepared)
+  callback(self:_present_entry(entry, prepared, context) == true)
 end)
 
----Set the active file. Coalesces rapid navigation: if a previous
----`_set_file` is still running (e.g., user mashing `<Tab>` faster than
----the async HEAD~ git fetch can complete), only the newest pending file
----is kept; the in-flight worker picks it up after finishing its current
----target. Without this guard, two concurrent `_set_file` coroutines
----share the same windows: the second's `Layout.use_entry` overwrites
----`win.file`, and the first's `open_file` then runs `set_win_buf`
----against the second file's bufnr while its content is still loading,
----placing an empty buffer in the window so `]c` in
----`jump_to_first_change` finds no changes and leaves the cursor at line
----1.
----
----This is a plain (non-async) function so non-awaited callers (rapid
----`next_file`/`prev_file` taps) don't spawn a wrapper task per call;
----they just update the pending slot and reuse the existing worker
----Future. Awaited callers (e.g., `set_file` from conflict resolution)
----can still `await(view:_set_file(item))` and resume only once the view
----has actually switched to the latest pending file.
+---Direct callers share the navigation worker and receive their request's outcome.
+---@param self StandardView
+---@param entry FileEntry
+---@param callback fun(opened: boolean)
+StandardView.use_entry = async.wrap(function(self, entry, callback)
+  await(self:_set_file(entry))
+  callback(self.cur_entry == entry and not self.nulled and not swap_cancelled(self))
+end)
+
+---Coalesce navigation and cancel superseded preparation. Awaited callers share
+---a worker that settles only after the latest queued target has been handled.
 ---@param file FileEntry
 ---@return Future
 function StandardView:_set_file(file)
   self._set_file_pending = file
+  for _, context in ipairs(self:_file_open_contexts()) do
+    if context.depth == 0 and not context.committed then
+      context:cancel()
+    end
+  end
   if self._set_file_in_flight and not self._set_file_in_flight:is_done() then
     return self._set_file_in_flight
   end
-  self._set_file_in_flight = self:_drain_set_file_pending()
-  return self._set_file_in_flight
+  local worker = self:_drain_set_file_pending()
+  if not worker:is_done() then
+    self._set_file_in_flight = worker
+  end
+  return worker
 end
 
 ---The currently-running `_set_file` worker, or `nil` if none is outstanding.
@@ -705,54 +767,164 @@ end
 
 ---@param self StandardView
 StandardView._drain_set_file_pending = async.void(function(self)
-  while self._set_file_pending do
-    -- Bail if the view closed while a previous drain iteration was
-    -- suspended. Supersession itself is already handled by the loop
-    -- re-reading `_set_file_pending` at the top; this predicate only
-    -- covers the close-during-supersession case.
-    if swap_cancelled(self) then
-      break
+  -- Publish the worker before any callback can queue another request.
+  self._set_file_in_flight = assert(async.current())
+  local ok, err = pcall(function()
+    local function presenting()
+      for _, context in ipairs(self:_file_open_contexts()) do
+        if context.depth > 0 then
+          return true
+        end
+      end
+      return false
     end
-
-    local target = self._set_file_pending --[[@as FileEntry]]
-    self._set_file_pending = nil
-
-    self.panel:render()
-    self.panel:redraw()
-    vim.cmd("redraw")
-
-    self:_detach_files_for_next(target)
-    local cur_entry = self.cur_entry
-    self.emitter:emit("file_open_pre", target, cur_entry)
-    self.nulled = false
-
-    await(self:use_entry(target))
-
-    -- NOTE: Do NOT set foldmethod=manual on these diff windows. The
-    -- combination of diff=true and foldmethod=manual triggers a Neovim bug
-    -- where the screen redraw enters an infinite loop for certain buffer
-    -- pairs, permanently freezing the editor. Neovim's built-in
-    -- foldmethod=diff already folds unchanged regions in the diff.
-    -- See: sindrets/diffview.nvim#552
-
-    -- The critical guard: `use_entry` yields on file loads and git
-    -- blob fetches, so the view may have closed or the user may have
-    -- switched tabpages by the time it returns. Skip `file_open_post`
-    -- (listeners assume a live view) and the `file_open_new` emit
-    -- (which would mark a superseded entry as opened) in that case.
-    if swap_cancelled(self) then
-      break
+    while presenting() and not swap_cancelled(self) do
+      await(async.schedule_now())
     end
+    while self._set_file_pending and not swap_cancelled(self) do
+      local target = self._set_file_pending --[[@as FileEntry ]]
+      self._set_file_pending = nil
+      local source = target.layout
+      local context = FileOpen(function()
+        return not swap_cancelled(self) and target.layout == source
+      end)
+      context:attach(self)
+      local cur_entry = self.cur_entry
 
-    self.emitter:emit("file_open_post", target, cur_entry)
+      self.panel:render()
+      self.panel:redraw()
+      vim.cmd("redraw")
+      self.emitter:emit("file_open_pre", target, cur_entry)
 
-    if not self.cur_entry.opened then
-      self.cur_entry.opened = true
-      DiffviewGlobal.emitter:emit("file_open_new", target)
+      local opened = false
+      if context:is_valid() then
+        opened = await(self:_open_entry(target, context)) == true
+      end
+      if opened and context:is_valid() then
+        self.emitter:emit("file_open_post", target, cur_entry)
+        if context:is_valid() and not target.opened then
+          target.opened = true
+          DiffviewGlobal.emitter:emit("file_open_new", target)
+        end
+      end
+      if
+        context.retry_prepare
+        and not context.null_requested
+        and not context.close_requested
+        and not swap_cancelled(self)
+        and not self._set_file_pending
+      then
+        self._set_file_pending = target
+        await(async.schedule_now())
+      end
+      context:finish()
     end
+  end)
+  if self._file_open then
+    self._file_open:cancel()
+    self._file_open:finish()
   end
   self._set_file_in_flight = nil
+  if not ok then
+    error(err, 0)
+  end
 end)
+
+---@return FileOpen[]
+function StandardView:_file_open_contexts()
+  local contexts, seen = {}, {}
+  local function add_context(context)
+    if context and not context.finished and not seen[context] then
+      seen[context] = true
+      contexts[#contexts + 1] = context
+    end
+  end
+  local function add(owner)
+    if not owner then
+      return
+    end
+    add_context(owner._file_open)
+    -- Replaced contexts can still own an outer editor API frame.
+    for context in pairs(FileOpen.running) do
+      if context.owners[owner] then
+        add_context(context)
+      end
+    end
+  end
+  local function add_layout(layout)
+    add(layout)
+    for _, win in ipairs(layout and layout.windows or {}) do
+      add(win)
+    end
+  end
+  add(self)
+  add_layout(self.cur_layout)
+  for _, layout in pairs(self.layouts or {}) do
+    add_layout(layout)
+  end
+  return contexts
+end
+
+---@param reason? "null_requested"|"close_requested"
+---@return FileOpen[]
+function StandardView:_cancel_file_opens(reason)
+  local contexts = self:_file_open_contexts()
+  for _, context in ipairs(contexts) do
+    if reason then
+      context[reason] = true
+    end
+    context:cancel()
+  end
+  return contexts
+end
+
+---Defer a close until all nested editor API calls have unwound.
+---@param close function
+---@return boolean
+function StandardView:_defer_close(close)
+  local contexts = self:_cancel_file_opens("close_requested")
+  local busy = false
+  for _, context in ipairs(contexts) do
+    busy = busy or context.depth > 0
+  end
+  if not busy then
+    return false
+  end
+  self._set_file_pending = nil
+  self._close_pending = true
+  file_open.defer_all(contexts, self, function()
+    local ok, err = pcall(close)
+    self._close_pending = nil
+    if ok and self._dispose_pending then
+      self._dispose_pending = nil
+      require("diffview.lib").dispose_view(self)
+    end
+    if not ok then
+      error(err, 0)
+    end
+  end, 2)
+  return true
+end
+
+---Cancel immediately; null the display after all active API calls return.
+function StandardView:_null_layout()
+  local contexts = self:_cancel_file_opens("null_requested")
+  self._set_file_pending = nil
+  self.nulled = true
+  file_open.defer_all(contexts, self, function()
+    self.cur_entry = nil
+    if
+      self.closing:check()
+      or self._close_pending
+      or not api.nvim_tabpage_is_valid(self.tabpage)
+    then
+      return
+    end
+    self.cur_layout:teardown_render()
+    self.cur_layout:detach_files()
+    self.cur_layout:open_null()
+  end, 1)
+end
 
 ---Detach files from the current layout before switching to `next_file`.
 ---Subclasses override when the swap semantics differ (e.g., pinned

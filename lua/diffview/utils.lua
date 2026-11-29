@@ -91,10 +91,11 @@ end
 ---is the point of the option.
 ---@param winid integer
 ---@param bufnr integer
+---@param valid? fun(): boolean # Whether the caller still owns the operation.
 ---@return boolean success
 ---@return string? err Error string on failure. When `success == true` and `recovered == true`, this contains the first failure message.
 ---@return boolean recovered
-function M.set_win_buf(winid, bufnr)
+function M.set_win_buf(winid, bufnr, valid)
   local had_fixbuf = api.nvim_win_is_valid(winid) and vim.wo[winid].winfixbuf
   if had_fixbuf then
     vim.wo[winid].winfixbuf = false
@@ -110,6 +111,11 @@ function M.set_win_buf(winid, bufnr)
   if ok then
     restore_fixbuf()
     return true, nil, false
+  end
+
+  if valid and not valid() then
+    restore_fixbuf()
+    return false, tostring(err), false
   end
 
   local retry_ok, retry_err = M.no_win_event_call(function()

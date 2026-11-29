@@ -1045,18 +1045,16 @@ function M.cycle_layout()
     local was_focused = view.cur_layout:is_focused()
 
     cur_file.layout.emitter:once("files_opened", function()
-      utils.set_cursor(main.id, unpack(pos))
-      if not was_focused then
+      local opened_main = view.cur_layout:get_main_win()
+      utils.set_cursor(opened_main.id, unpack(pos))
+      if was_focused then
+        opened_main:focus()
+      else
         view.cur_layout:sync_scroll()
       end
     end)
 
     view:set_file(cur_file, false)
-    main = view.cur_layout:get_main_win()
-
-    if was_focused then
-      main:focus()
-    end
   end
 end
 
@@ -1122,18 +1120,16 @@ function M.set_layout(layout_name)
       local was_focused = view.cur_layout:is_focused()
 
       cur_file.layout.emitter:once("files_opened", function()
-        utils.set_cursor(main.id, unpack(pos))
-        if not was_focused then
+        local opened_main = view.cur_layout:get_main_win()
+        utils.set_cursor(opened_main.id, unpack(pos))
+        if was_focused then
+          opened_main:focus()
+        else
           view.cur_layout:sync_scroll()
         end
       end)
 
       view:set_file(cur_file, false)
-      main = view.cur_layout:get_main_win()
-
-      if was_focused then
-        main:focus()
-      end
     end
   end
 end

@@ -41,6 +41,15 @@ function Diff1Raw:clone()
 end
 
 ---@override
+---@param entry { layout: Layout }
+function Diff1Raw:bind_entry(entry)
+  Layout.bind_entry(self, entry)
+  local source = entry.layout --[[@as Diff1Raw ]]
+  self.a_file = source.a_file
+  self._b_substituted = source._b_substituted
+end
+
+---@override
 ---The single `b` window always holds the side with content (either the
 ---natural `b` rev for additions, or the substituted `a` rev for deletions),
 ---so it is never nulled at this layer. The selection logic in

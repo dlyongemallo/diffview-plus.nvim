@@ -1825,7 +1825,14 @@ hooks                                           *diffview-config-hooks*
                           |:DiffviewDiffFiles|).
 
             {diff_buf_win_enter} (`fun(bufnr: integer, winid: integer, ctx: table)`)
-                Emitted after a diff buffer is displayed in a window.
+                Emitted after a diff buffer is displayed in a window. A file
+                change is prepared before replacing the displayed layout.
+                If a refresh empties the view, pending opens are cancelled
+                and cannot restore an outdated file or emit this hook later.
+                Superseded file requests and requests interrupted by leaving
+                the view's tabpage are cancelled as well. A close requested
+                inside a buffer callback waits for that callback to return
+                before destroying windows or disposing of the view.
 
                 This is always called with the new buffer as the current
                 buffer and the correct diff window as the current window such

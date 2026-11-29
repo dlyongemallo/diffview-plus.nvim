@@ -65,6 +65,13 @@ local function current_thread()
   end
 end
 
+---Return the task executing the current coroutine.
+---@return Future?
+function M.current()
+  local thread = current_thread()
+  return thread and M._handles[thread] or nil
+end
+
 ---@class Waitable : diffview.Object
 local Waitable = oop.create_class("Waitable")
 M.Waitable = Waitable

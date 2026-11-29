@@ -423,6 +423,10 @@ end
 
 ---@param view View
 function M.dispose_view(view)
+  if view._close_pending then
+    view._dispose_pending = true
+    return
+  end
   for j, v in ipairs(M.views) do
     if v == view then
       table.remove(M.views, j)

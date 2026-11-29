@@ -120,7 +120,7 @@ describe("`toggle_stage_entry` on a jj working-copy conflict", function()
       -- pipeline) before asserting on them.
       assert.is_true(
         vim.wait(5000, function()
-          return view.ready and #view.files.conflicting > 0
+          return view.ready and #view.files.conflicting > 0 and not view:set_file_in_flight()
         end),
         "view never surfaced conflict entries"
       )
@@ -169,7 +169,7 @@ describe("`toggle_stage_entry` on a jj working-copy conflict", function()
       -- pipeline) before asserting on them.
       assert.is_true(
         vim.wait(5000, function()
-          return view.ready and #view.files.conflicting > 0
+          return view.ready and #view.files.conflicting > 0 and not view:set_file_in_flight()
         end),
         "view never surfaced conflict entries"
       )
@@ -211,7 +211,7 @@ describe("`toggle_stage_entry` on a jj working-copy conflict", function()
       -- pipeline) before asserting on them.
       assert.is_true(
         vim.wait(5000, function()
-          return view.ready and #view.files.conflicting > 0
+          return view.ready and #view.files.conflicting > 0 and not view:set_file_in_flight()
         end),
         "view never surfaced conflict entries"
       )

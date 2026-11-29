@@ -425,6 +425,7 @@ describe("select_change_here across multi-file commits", function()
     assert.is_true(
       vim.wait(20000, function()
         return view.panel.cur_item[1] == view.panel.entries[4]
+          and not view:set_file_in_flight()
           and api.nvim_buf_line_count(api.nvim_win_get_buf(main_win())) == 20
       end),
       "m1 never opened"
@@ -443,6 +444,7 @@ describe("select_change_here across multi-file commits", function()
     assert.is_true(
       vim.wait(20000, function()
         return view.panel.cur_item[1] == view.panel.entries[3]
+          and not view:set_file_in_flight()
           and api.nvim_buf_line_count(api.nvim_win_get_buf(main_win())) == 20
       end),
       "the walk never reached m2"

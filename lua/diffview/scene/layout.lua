@@ -2,6 +2,8 @@ local async = require("diffview.async")
 local lazy = require("diffview.lazy")
 local oop = require("diffview.oop")
 
+local FileOpen = require("diffview.scene.file_open").FileOpen
+
 local EventEmitter = lazy.access("diffview.events", "EventEmitter") ---@type EventEmitter|LazyModule
 local Window = lazy.access("diffview.scene.window", "Window") ---@type Window|LazyModule
 local utils = lazy.require("diffview.utils") ---@module "diffview.utils"
@@ -18,6 +20,9 @@ local M = {}
 ---@field name string
 ---@field state table
 ---@field symbols string[] # Set on subclasses: ordered window-slot keys (e.g. {"a","b"}).
+---@field _file_open FileOpen?
+---@field _prepared_files Layout.PreparedFiles?
+---@field _presentation_ok boolean?
 local Layout = oop.create_class("Layout")
 
 function Layout:init(opt)
@@ -53,18 +58,20 @@ function Layout:set_file_for(sym, file)
   file.symbol = sym
 end
 
----Default use_entry: copy files from the entry's layout using self.symbols.
----Subclasses may override if they need different behaviour.
----@param self Layout
----@param entry FileEntry
-Layout.use_entry = async.void(function(self, entry)
+---Bind an entry without loading buffers or changing windows.
+---@param entry { layout: Layout }
+function Layout:bind_entry(entry)
   local layout = entry.layout
   assert(layout:instanceof(self.class))
-
   for _, sym in ipairs(self.symbols) do
     self:set_file_for(sym, layout[sym].file)
   end
+end
 
+---@param self Layout
+---@param entry FileEntry
+Layout.use_entry = async.void(function(self, entry)
+  self:bind_entry(entry)
   if self:is_valid() then
     await(self:open_files())
   end
@@ -79,8 +86,29 @@ end
 ---@diagnostic enable: unused-local, missing-return
 
 function Layout:destroy()
-  for _, win in ipairs(self.windows) do
-    win:destroy()
+  self:cancel_open()
+  local function destroy()
+    local first_error
+    for _, win in ipairs(self.windows) do
+      local ok, err = pcall(win.destroy, win)
+      if not ok then
+        first_error = first_error or err
+        if win:is_valid() then
+          pcall(api.nvim_win_close, win.id, true)
+        end
+        if not win:is_valid() then
+          win:set_id(nil)
+        end
+      end
+    end
+    if first_error then
+      error(first_error, 0)
+    end
+  end
+  if self._file_open then
+    self._file_open:defer(self, destroy, 2)
+  else
+    destroy()
   end
 end
 
@@ -90,11 +118,11 @@ end
 ---layout and would otherwise retain stale visuals. Default: no-op.
 function Layout:teardown_render() end
 
+---Clone file bindings without borrowing window IDs.
 function Layout:clone()
   local clone = self.class({ emitter = self.emitter }) --[[@as Layout ]]
 
   for i, win in ipairs(self.windows) do
-    clone.windows[i]:set_id(win.id)
     clone.windows[i]:set_file(win.file)
   end
 
@@ -108,11 +136,7 @@ end
 
 ---@param self Layout
 Layout.create_post = async.void(function(self)
-  -- Immediately load null buffers to prevent flashing the pivot buffer content
-  -- while waiting for async file loading (#509).
-  self:open_null()
-  await(self:open_files())
-  vim.opt.equalalways = self.state.save_equalalways
+  self._presentation_ok = self:present_files(self._file_open, self._prepared_files, false)
 end)
 
 ---Common window-creation helper used by concrete layout subclasses.
@@ -121,34 +145,82 @@ end)
 ---@param win_specs { [1]: string, [2]: string }[] Ordered list of { symbol, vim_cmd } pairs describing the windows to create.
 ---@param win_order string[] Symbols in the desired final self.windows order.
 Layout.create_wins = async.void(function(self, pivot, win_specs, win_order)
-  self:create_pre()
-  pivot = pivot or self:find_pivot()
-  assert(api.nvim_win_is_valid(pivot), "Layout creation requires a valid window pivot!")
-
-  for _, win in ipairs(self.windows) do
-    if win.id ~= pivot then
-      win:close(true)
-    end
-  end
-
-  for _, spec in ipairs(win_specs) do
-    local sym, cmd = spec[1], spec[2]
-    api.nvim_win_call(pivot, function()
-      vim.cmd(cmd)
-      local curwin = api.nvim_get_current_win()
-      if self[sym] then
-        self[sym]:set_id(curwin)
-      else
-        self[sym] = Window({ id = curwin })
-      end
+  local owns_context = self._prepared_files == nil
+  local context = self._file_open
+  if owns_context then
+    local tabpage = api.nvim_get_current_tabpage()
+    context = FileOpen(function()
+      return api.nvim_get_current_tabpage() == tabpage
     end)
+    context:attach(self)
   end
-
-  api.nvim_win_close(pivot, true)
-  self.windows = vim.tbl_map(function(s)
-    return self[s]
-  end, win_order)
-  await(self:create_post())
+  context = assert(context)
+  local ok, err = pcall(function()
+    if owns_context then
+      self._prepared_files = await(self:prepare_files(context))
+      await(async.scheduler())
+    end
+    if not self._prepared_files or not context:is_valid() then
+      return
+    end
+    context:run(function()
+      local created, create_err = utils.no_win_event_call(function()
+        self:create_pre()
+        pivot = pivot or self:find_pivot()
+        assert(api.nvim_win_is_valid(pivot), "Layout creation requires a valid window pivot!")
+        for _, win in ipairs(self.windows) do
+          if win.id ~= pivot then
+            win:close(true)
+          end
+        end
+        for _, spec in ipairs(win_specs) do
+          local sym, cmd = spec[1], spec[2]
+          api.nvim_win_call(pivot, function()
+            vim.cmd(cmd)
+            local curwin = api.nvim_get_current_win()
+            if self[sym] then
+              self[sym]:set_id(curwin)
+            else
+              self[sym] = Window({ id = curwin })
+            end
+            if self[sym].file then
+              vim.wo[curwin].winbar = vim.go.winbar
+              vim.wo[curwin].winhl = vim.go.winhl
+            end
+          end)
+        end
+        api.nvim_win_close(pivot, true)
+        self.windows = vim.tbl_map(function(s)
+          return self[s]
+        end, win_order)
+      end)
+      if not created then
+        if pivot and api.nvim_win_is_valid(pivot) then
+          utils.no_win_event_call(function()
+            api.nvim_win_close(pivot, true)
+          end)
+        end
+        error(create_err, 0)
+      end
+      local post = self:create_post()
+      assert(post:is_done(), "Prepared layout presentation must not yield!")
+      await(post)
+      return context:is_valid()
+    end)
+    if owns_context and context:is_valid() and self._presentation_ok then
+      self.emitter:emit("files_opened")
+    end
+  end)
+  if self.state.save_equalalways ~= nil then
+    vim.opt.equalalways = self.state.save_equalalways
+  end
+  if owns_context then
+    self._prepared_files = nil
+    context:finish()
+  end
+  if not ok then
+    error(err, 0)
+  end
 end)
 
 ---Check if any of the windows in the lauout are focused.
@@ -277,38 +349,186 @@ function Layout:is_files_loaded()
   return true
 end
 
----@param self Layout
-Layout.open_files = async.void(function(self)
-  if #self:files() < #self.windows then
-    self:open_null()
-    self.emitter:emit("files_opened")
-    return
+---@class Layout.PreparedFiles
+---@field buffers table<vcs.File, integer|false>
+---@field incomplete boolean
+---@field old_lines? string[]
+
+function Layout:cancel_open()
+  if self._file_open then
+    self._file_open:cancel()
   end
+end
 
-  vim.cmd("diffoff!")
-
-  if not self:is_files_loaded() then
-    self:open_null()
-
-    -- Wait for all files to be loaded before opening
-    for _, win in ipairs(self.windows) do
-      await(win:load_file())
+---@return Layout.PreparedFiles
+function Layout:snapshot_files()
+  local prepared = { buffers = {}, incomplete = #self:files() < #self.windows }
+  for _, win in ipairs(self.windows) do
+    if win.file then
+      prepared.buffers[win.file] = win.file:is_valid() and win.file.bufnr or false
     end
   end
+  return prepared
+end
 
-  await(async.scheduler())
-
-  for _, win in ipairs(self.windows) do
-    await(win:open_file())
+---Load a snapshot without changing live windows or rendering.
+---@param self Layout
+---@param context FileOpen
+---@param callback fun(prepared: Layout.PreparedFiles?)
+Layout.prepare_files = async.wrap(function(self, context, callback)
+  if not context:attach(self) then
+    callback(nil)
+    return
   end
+  for _, sym in ipairs(self.symbols or {}) do
+    if self[sym].file then
+      self[sym].file.symbol = sym
+    end
+  end
+  while context:is_valid() do
+    local prepared = { buffers = {}, incomplete = #self:files() < #self.windows }
+    if prepared.incomplete then
+      callback(prepared)
+      return
+    end
+    for _, win in ipairs(self.windows) do
+      if not context:is_valid() then
+        callback(nil)
+        return
+      end
+      local file = win.file
+      local loaded = file:is_valid()
+      if not loaded then
+        loaded = await(win:load_file())
+      end
+      if not context:is_valid() or win.file ~= file or (not loaded and not file.active) then
+        callback(nil)
+        return
+      end
+      prepared.buffers[file] = loaded and file.bufnr or false
+    end
+    if self:prepared_files_valid(prepared) then
+      callback(prepared)
+      return
+    end
+    await(async.schedule_now())
+  end
+  callback(nil)
+end)
 
+---@param prepared Layout.PreparedFiles
+---@return boolean
+function Layout:prepared_files_valid(prepared)
+  if prepared.incomplete then
+    return #self:files() < #self.windows
+  end
+  for _, win in ipairs(self.windows) do
+    local file = win.file
+    local bufnr = file and prepared.buffers[file]
+    if bufnr == nil or (bufnr == false and file:is_valid()) then
+      return false
+    end
+    if bufnr and (file.bufnr ~= bufnr or not file:is_valid()) then
+      return false
+    end
+  end
+  return true
+end
+
+function Layout:after_publish() end
+
+---@param _prepared Layout.PreparedFiles
+function Layout:prepare_render(_prepared) end
+
+function Layout:finish_render() end
+
+---Present a prepared snapshot inside a `FileOpen:run` phase.
+---@param context FileOpen
+---@param prepared Layout.PreparedFiles
+---@param notify? boolean # Emit `files_opened` after presentation.
+---@return boolean
+function Layout:present_files(context, prepared, notify)
+  if not context:attach(self) or not self:is_valid() then
+    return false
+  end
+  if not self:prepared_files_valid(prepared) then
+    context.retry_prepare = true
+    return false
+  end
+  vim.cmd("diffoff!")
+  if not context:is_valid() then
+    return false
+  end
+  if prepared.incomplete then
+    for _, win in ipairs(self.windows) do
+      if not context:attach(win) or not win:open_fallback(context) then
+        return false
+      end
+    end
+    if notify ~= false and not context.silent then
+      self.emitter:emit("files_opened")
+    end
+    return context:is_valid()
+  end
+  self:prepare_render(prepared)
+  for _, win in ipairs(self.windows) do
+    if not context:is_valid() then
+      return false
+    end
+    if not win:install_file(context, prepared.buffers[win.file] or nil) then
+      return false
+    end
+  end
+  if not context:is_valid() then
+    return false
+  end
   self:sync_scroll()
-  self.emitter:emit("files_opened")
+  if not context:is_valid() then
+    return false
+  end
+  self:finish_render()
+  if notify ~= false and not context.silent then
+    self.emitter:emit("files_opened")
+  end
+  return context:is_valid()
+end
+
+---@param self Layout
+---@param callback fun(opened: boolean)
+Layout.open_files = async.wrap(function(self, callback)
+  local tabpage = api.nvim_get_current_tabpage()
+  local context = FileOpen(function()
+    return api.nvim_get_current_tabpage() == tabpage
+  end)
+  context:attach(self)
+  local ok, opened = pcall(function()
+    local prepared = await(self:prepare_files(context))
+    await(async.scheduler())
+    if not prepared or not context:is_valid() then
+      return false
+    end
+    return context:run(function()
+      return self:present_files(context, prepared)
+    end)
+  end)
+  context:finish()
+  if not ok then
+    error(opened, 0)
+  end
+  callback(opened == true)
 end)
 
 function Layout:open_null()
-  for _, win in ipairs(self.windows) do
-    win:open_null()
+  self:cancel_open()
+  local function open()
+    for _, win in ipairs(self.windows) do
+      win:open_null()
+    end
+  end
+  if self._file_open then
+    self._file_open:defer(self, open, 1)
+  else
+    open()
   end
 end
 
@@ -370,11 +590,7 @@ function Layout:is_nulled()
   return true
 end
 
----Validate the layout and recover if necessary. Recover is only ever
----triggered against the `StandardView.cur_layout`, and `use_entry`
----publishes a new layout to `cur_layout` only AFTER its `create` future
----has fully resolved (and the old layout has been destroyed), so a
----call to `ensure` cannot land on a layout that is still mid-swap.
+---Recover windows closed outside the view.
 function Layout:ensure()
   local state = self:validate()
 
