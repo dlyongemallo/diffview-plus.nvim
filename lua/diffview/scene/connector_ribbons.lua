@@ -666,26 +666,54 @@ local function ensure_kitty_initialized()
   kitty.set_refresh_callback(on_kitty_refresh)
 end
 
----Select the renderer backend for `style`. For `"kitty"` and `"auto"`, uses
----the probed Kitty Unicode-placeholder backend once confirmed on Neovim 0.12+,
----starting the in-band (or tmux out-of-band) probe lazily on first render
----while serving Unicode immediately so there is never a blank frame.
----@param style DiffviewConnectorRibbonStyle
----@return diffview.RibbonRenderer
-local function resolve_renderer(style)
-  if style == "kitty" or style == "auto" then
-    ensure_kitty_initialized()
-    local state = kitty.get_probe_state()
-    if state == "supported" and kitty.placeholder_is_single_width() then
-      return RENDERERS.kitty
-    elseif state == "idle" then
-      if style == "kitty" or kitty.can_probe() then
-        kitty.probe(on_kitty_refresh)
-      end
-    end
-    return UNICODE_RENDERER
+---Select the renderer backend for `style_spec`. Accepts either a single
+---`DiffviewConnectorRibbonStyle` or an ordered fallback list, and returns the
+---renderer paired with the resolved concrete style the renderer will consume.
+---
+---List entries are tried in order: `"kitty"` succeeds only when the probed
+---Kitty Unicode-placeholder backend is confirmed; other entries succeed when
+---`effective_raster_style` reports the font covers them. When no entry
+---matches, the last candidate is returned with the Unicode renderer so
+---`effective_raster_style` can degrade it internally to `"block"` glyphs.
+---@param style_spec DiffviewConnectorRibbonStyleSpec
+---@return diffview.RibbonRenderer, DiffviewConnectorRibbonStyle
+local function resolve_renderer(style_spec)
+  ---@type DiffviewConnectorRibbonStyle[]
+  local candidates
+  if type(style_spec) == "string" then
+    candidates = { style_spec }
+  else
+    candidates = style_spec
   end
-  return RENDERERS[style] or UNICODE_RENDERER
+
+  for _, style in ipairs(candidates) do
+    if style == "kitty" or style == "auto" then
+      ensure_kitty_initialized()
+      local state = kitty.get_probe_state()
+      if state == "supported" and kitty.placeholder_is_single_width() then
+        return RENDERERS.kitty, style
+      elseif state == "idle" then
+        if style == "kitty" or kitty.can_probe() then
+          kitty.probe(on_kitty_refresh)
+        end
+      end
+      -- Kitty unsupported (or still probing): fall through to the next
+      -- candidate in list form, or (for a scalar) drop out of the loop so
+      -- the pre-list behaviour (`UNICODE_RENDERER` with the original style)
+      -- is preserved below.
+    elseif effective_raster_style(style) == style then
+      return RENDERERS[style] or UNICODE_RENDERER, style
+    end
+  end
+
+  -- `last == "kitty"` or `"auto"` fell through because the probe is
+  -- unsupported; return the Unicode renderer rather than `RENDERERS.kitty`
+  -- so the raster sees it and degrades appropriately.
+  local last = candidates[#candidates]
+  if last == "kitty" or last == "auto" then
+    return UNICODE_RENDERER, last
+  end
+  return RENDERERS[last] or UNICODE_RENDERER, last
 end
 
 ---@class ConnectorRibbons : diffview.Object
@@ -1826,8 +1854,7 @@ function ConnectorRibbons:render()
   end
 
   local conf = config.get_config().view.connector_ribbons
-  local style = conf.style
-  local renderer = resolve_renderer(style)
+  local renderer, style = resolve_renderer(conf.style)
   if self._renderer ~= renderer then
     for _, slot in ipairs(self.slots) do
       self._renderer.destroy_slot(slot)

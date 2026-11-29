@@ -455,14 +455,15 @@ M.defaults = {
     },
 
     ---@alias DiffviewConnectorRibbonStyle "halfblock"|"sextant"|"wedge"|"kitty"|"auto"
+    ---@alias DiffviewConnectorRibbonStyleSpec DiffviewConnectorRibbonStyle|DiffviewConnectorRibbonStyle[]
     ---@class DiffviewConnectorRibbonsConfig
     ---@field enabled boolean
-    ---@field style DiffviewConnectorRibbonStyle
+    ---@field style DiffviewConnectorRibbonStyleSpec
     ---@field width integer
 
     ---@class DiffviewConnectorRibbonsConfig.user
     ---@field enabled? boolean Show connector ribbons in a narrow divider window between side-by-side diff panes.
-    ---@field style? DiffviewConnectorRibbonStyle Rendering style for connector ribbons: `"halfblock"` (universal 1x2), `"sextant"` (2x3 Legacy Computing), `"wedge"` (smooth Legacy Computing diagonals), `"kitty"` (anti-aliased cubic Bézier RGBA via Kitty `U=1` placeholders on Neovim 0.12+, falling back to Unicode elsewhere), or `"auto"` (`"kitty"` -> `"wedge"` -> `"halfblock"`).
+    ---@field style? DiffviewConnectorRibbonStyleSpec Rendering style for connector ribbons. Either a single style - `"halfblock"` (universal 1x2), `"sextant"` (2x3 Legacy Computing), `"wedge"` (smooth Legacy Computing diagonals), `"kitty"` (anti-aliased cubic Bézier RGBA via Kitty `U=1` placeholders on Neovim 0.12+, falling back to Unicode elsewhere), or `"auto"` (`"kitty"` -> `"wedge"` -> `"halfblock"`) - or an ordered fallback list like `{"kitty", "wedge"}` whose entries are tried in turn until one is available. Lists may not contain `"auto"`.
     ---@field width? integer Width in columns of each connector divider window (1 to 12).
     -- Options for Unicode sub-cell connector ribbons between side-by-side diff
     -- panes (`diff2_horizontal*`, `diff3_horizontal`, `diff3_mixed`, `diff4_mixed`).
@@ -1748,13 +1749,44 @@ function M.setup(user_config)
     d.view.connector_ribbons.enabled,
     { path = "view.connector_ribbons.enabled" }
   )
-  validate.enum(
+  -- `style` accepts either a single enum or an ordered list of concretes.
+  -- `"auto"` is scalar-only: inside a list it would mask the per-entry
+  -- availability check that gives the list its purpose.
+  validate.any_of(
     view.connector_ribbons,
     "style",
-    { "halfblock", "sextant", "wedge", "kitty", "auto" },
+    { "string", "table" },
     d.view.connector_ribbons.style,
     { path = "view.connector_ribbons.style" }
   )
+  if type(view.connector_ribbons.style) == "string" then
+    validate.enum(
+      view.connector_ribbons,
+      "style",
+      { "halfblock", "sextant", "wedge", "kitty", "auto" },
+      d.view.connector_ribbons.style,
+      { path = "view.connector_ribbons.style" }
+    )
+  else
+    validate.enum_list(
+      view.connector_ribbons,
+      "style",
+      { "halfblock", "sextant", "wedge", "kitty" },
+      d.view.connector_ribbons.style,
+      { path = "view.connector_ribbons.style" }
+    )
+    -- An empty list (user wrote `{}` or filtering dropped every entry) would
+    -- leave `resolve_renderer` with nothing to pick; fall back to the default.
+    -- `d.view.connector_ribbons.style` is a scalar string here, so assign it
+    -- directly rather than through `tbl_deep_clone` (which iterates a table).
+    if #view.connector_ribbons.style == 0 then
+      utils.warn(
+        "Invalid value for 'view.connector_ribbons.style'. "
+          .. 'List form must be non-empty and may not contain `"auto"`.'
+      )
+      view.connector_ribbons.style = d.view.connector_ribbons.style
+    end
+  end
   validate.integer(view.connector_ribbons, "width", d.view.connector_ribbons.width, {
     min = 1,
     max = 12,

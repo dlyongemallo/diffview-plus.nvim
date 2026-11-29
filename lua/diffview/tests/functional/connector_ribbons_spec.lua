@@ -103,6 +103,72 @@ describe("diffview.scene.connector_ribbons", function()
       end
     end)
 
+    it("accepts style as an ordered fallback list of concrete styles", function()
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = { "kitty", "wedge" } },
+        },
+      })
+      assert.are.same({ "kitty", "wedge" }, config.get_config().view.connector_ribbons.style)
+
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = { "sextant", "halfblock" } },
+        },
+      })
+      assert.are.same({ "sextant", "halfblock" }, config.get_config().view.connector_ribbons.style)
+    end)
+
+    it("filters invalid elements from a style list and warns per element", function()
+      local warnings = {}
+      local orig_notify = vim.notify
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+      local ok, err = pcall(function()
+        -- `"auto"` is scalar-only; a bogus element is dropped too; the rest survives.
+        config.setup({
+          view = {
+            connector_ribbons = {
+              enabled = true,
+              style = { "kitty", "auto", "braille", "wedge" },
+            },
+          },
+        })
+        assert.are.same({ "kitty", "wedge" }, config.get_config().view.connector_ribbons.style)
+        assert.is_true(#warnings >= 2)
+      end)
+      vim.notify = orig_notify
+      assert.is_true(ok, err)
+    end)
+
+    it("restores the default when a style list is empty or drained by filtering", function()
+      local warnings = {}
+      local orig_notify = vim.notify
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+      local ok, err = pcall(function()
+        config.setup({
+          view = { connector_ribbons = { enabled = true, style = {} } },
+        })
+        eq("halfblock", config.get_config().view.connector_ribbons.style)
+
+        config.setup({
+          view = {
+            connector_ribbons = { enabled = true, style = { "auto", "braille" } },
+          },
+        })
+        eq("halfblock", config.get_config().view.connector_ribbons.style)
+      end)
+      vim.notify = orig_notify
+      assert.is_true(ok, err)
+    end)
+
     it("falls back to defaults on invalid style, out-of-range width, or non-table", function()
       local orig_notify = vim.notify
       vim.notify = function() end
@@ -149,6 +215,30 @@ describe("diffview.scene.connector_ribbons", function()
       assert.is_true(ok, err)
       eq(1, #warnings)
       assert.is_truthy(warnings[1]:find("filler", 1, true))
+    end)
+  end)
+
+  describe("resolve_renderer", function()
+    it("accepts a single style string and returns (renderer, resolved_style)", function()
+      local renderer, resolved = rt.resolve_renderer("halfblock")
+      eq("unicode", renderer.name)
+      eq("halfblock", resolved)
+    end)
+
+    it("walks a list in order and returns the first available", function()
+      -- Kitty is unavailable in this headless session, so `{"kitty","wedge"}`
+      -- should fall through to `"wedge"` with the Unicode renderer.
+      local renderer, resolved = rt.resolve_renderer({ "kitty", "wedge" })
+      eq("unicode", renderer.name)
+      eq("wedge", resolved)
+    end)
+
+    it("returns the last candidate when none of the list resolves cleanly", function()
+      -- Every non-kitty entry passes `effective_raster_style` on a typical
+      -- headless font, so pick an all-kitty list to force the exhaustion path.
+      local renderer, resolved = rt.resolve_renderer({ "kitty" })
+      eq("unicode", renderer.name)
+      eq("kitty", resolved)
     end)
   end)
 
