@@ -36,6 +36,7 @@ end
 ---@field cur_layout Layout
 ---@field cur_entry FileEntry
 ---@field layouts table<Layout, Layout>
+---@field private _resize_pending? boolean
 ---@field no_panel? boolean # Per-view `--no-panel` override. When set, takes precedence over the panel's `show` config (`nil` means defer to config).
 ---@field cursor_map table<string, StandardView.CarryState> # Repo-relative path → the cursor and viewport last seen for that path. Consumed the next time the path opens.
 ---@field steps_through_revisions? boolean # Whether the view lists one file across revisions, so that opening an entry can be a step to another revision of the file just left. See `_is_revision_step`.
@@ -160,6 +161,44 @@ function StandardView:init(opt)
   end)
 
   self.emitter:on("post_layout", utils.bind(self.post_layout, self))
+  for _, event in ipairs({ "tab_enter", "post_layout", "file_open_post" }) do
+    self.emitter:on(event, function()
+      self:_flush_resize()
+    end)
+  end
+end
+
+---Record a terminal resize and apply it when this view's layout is available.
+function StandardView:request_resize()
+  if config.get_config().view.auto_resize and not self.closing:check() then
+    self._resize_pending = true
+    self:_flush_resize()
+  end
+end
+
+---Apply a pending terminal resize to the current view's valid layout.
+---@private
+function StandardView:_flush_resize()
+  if not config.get_config().view.auto_resize then
+    self._resize_pending = nil
+    return
+  end
+
+  -- Defer inactive views and layouts whose windows are still being created.
+  if
+    not self._resize_pending
+    or self.closing:check()
+    or not self:is_cur_tabpage()
+    or not self.cur_layout
+    or not self.cur_layout:is_valid()
+  then
+    return
+  end
+
+  self._resize_pending = nil
+  if #self.cur_layout.windows > 1 then
+    vim.cmd("wincmd =")
+  end
 end
 
 ---@class StandardView.CarryLnum
@@ -452,6 +491,7 @@ function StandardView:ensure_layout()
   else
     self:init_layout()
   end
+  self:_flush_resize()
 end
 
 ---Clone `layout`, cache the clone in `self.layouts`, and attach a

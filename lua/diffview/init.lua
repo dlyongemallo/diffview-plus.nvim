@@ -5,6 +5,7 @@ end
 local hl = require("diffview.hl")
 local lazy = require("diffview.lazy")
 
+local StandardView = lazy.access("diffview.scene.views.standard.standard_view", "StandardView") ---@type StandardView|LazyModule
 local arg_parser = lazy.require("diffview.arg_parser") ---@module "diffview.arg_parser"
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local debounce = lazy.require("diffview.debounce") ---@module "diffview.debounce"
@@ -38,6 +39,17 @@ function M.init()
 
   -- Set up autocommands
   M.augroup = api.nvim_create_augroup("diffview_nvim", {})
+  au("VimResized", {
+    group = M.augroup,
+    callback = function()
+      for _, view in ipairs(lib.views) do
+        if view:instanceof(StandardView.__get()) then
+          ---@cast view StandardView
+          view:request_resize()
+        end
+      end
+    end,
+  })
   au("TabEnter", {
     group = M.augroup,
     pattern = "*",

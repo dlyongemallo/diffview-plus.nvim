@@ -107,6 +107,7 @@ DEFAULT CONFIG                                  *diffview.defaults*
       },
       foldlevel = 0,                  -- See |diffview-config-view.foldlevel|
       winfixbuf = false,              -- See |diffview-config-view.winfixbuf|
+      auto_resize = true,             -- See |diffview-config-view.auto_resize|.
       -- See |diffview-config-view.one_sided_layout|. When set to "raw",
       -- one-sided diffs (status A/?/D) open in a single non-diff window
       -- (diff1_raw) instead of the configured Diff2 or diff1_plain layout.
