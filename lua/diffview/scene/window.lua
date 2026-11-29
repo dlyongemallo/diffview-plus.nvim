@@ -2,6 +2,8 @@ local async = require("diffview.async")
 local lazy = require("diffview.lazy")
 local oop = require("diffview.oop")
 
+local FileOpen = require("diffview.scene.file_open").FileOpen
+
 local EventEmitter = lazy.access("diffview.events", "EventEmitter") ---@type EventEmitter|LazyModule
 local File = lazy.access("diffview.vcs.file", "File") ---@type vcs.File|LazyModule
 local FileHistoryView =
@@ -23,6 +25,7 @@ local M = {}
 ---@field file vcs.File
 ---@field parent Layout
 ---@field emitter EventEmitter
+---@field _file_open FileOpen?
 local Window = oop.create_class("Window")
 
 Window.winopt_store = {}
@@ -44,8 +47,19 @@ function Window:init(opt)
 end
 
 function Window:destroy()
-  self:_restore_winopts()
-  self:close(true)
+  self:cancel_open()
+  local function destroy()
+    local ok, err = pcall(self._restore_winopts, self)
+    local closed, close_err = pcall(self.close, self, true)
+    if not ok or not closed then
+      error(err or close_err, 0)
+    end
+  end
+  if self._file_open then
+    self._file_open:defer(self, destroy, 2)
+  else
+    destroy()
+  end
 end
 
 function Window:clone()
@@ -88,22 +102,23 @@ function Window:post_open() end
 ---@param self Window
 ---@param callback fun(ok: boolean)
 Window.load_file = async.wrap(function(self, callback)
-  assert(self.file)
+  local file = self.file
+  assert(file)
 
-  if self.file:is_valid() then
+  if file:is_valid() then
     return callback(true)
   end
 
   -- Skip loading if the file has been deactivated (e.g. user navigated
   -- away). This avoids queueing unnecessary git jobs during rapid
   -- navigation.
-  if not self.file.active then
+  if not file.active then
     return callback(false)
   end
 
-  local ok, err = pawait(self.file.create_buffer, self.file)
+  local ok, err = pawait(file.create_buffer, file)
 
-  if ok and not self.file:is_valid() then
+  if ok and not file:is_valid() then
     -- The buffer may have been destroyed during the await
     ok = false
     err = "The file buffer is invalid!"
@@ -113,21 +128,35 @@ Window.load_file = async.wrap(function(self, callback)
     -- Suppress error messages for cancelled buffer creation (e.g. user
     -- navigated away during async loading).
     if err and type(err) == "string" and err:find(File.CANCELLED, 1, true) then
-      logger:debug("Buffer creation cancelled for: " .. self.file.path)
+      logger:debug("Buffer creation cancelled for: " .. file.path)
     else
       logger:error(err)
-      utils.err(fmt("Failed to create diff buffer: '%s:%s'", self.file.rev, self.file.path), true)
+      utils.err(fmt("Failed to create diff buffer: '%s:%s'", file.rev, file.path), true)
     end
   end
 
   callback(ok)
 end)
 
----@private
-function Window:open_fallback()
-  self.emitter:emit("pre_open")
+function Window:cancel_open()
+  if self._file_open then
+    self._file_open:cancel()
+  end
+end
 
+---@param context FileOpen
+---@return boolean
+function Window:open_fallback(context)
+  if not context.silent then
+    self.emitter:emit("pre_open")
+  end
+  if not context:is_valid() or not self:is_valid() then
+    return false
+  end
   File.load_null_buffer(self.id)
+  if not context:is_valid() or not self:is_valid() then
+    return false
+  end
   self:apply_null_winopts()
   vim.wo[self.id].winfixbuf = config.get_config().view.winfixbuf
 
@@ -135,55 +164,78 @@ function Window:open_fallback()
     vim.wo[self.id].winbar = self.file.winbar
   end
 
-  self.emitter:emit("post_open")
+  if not context.silent then
+    self.emitter:emit("post_open")
+  end
+  return context:is_valid()
 end
 
 ---@param self Window
-Window.open_file = async.void(function(self)
-  ---@diagnostic disable: invisible
+---@param callback fun(opened: boolean)
+Window.open_file = async.wrap(function(self, callback)
   assert(self.file)
+  local tabpage = api.nvim_get_current_tabpage()
+  local context = FileOpen(function()
+    return api.nvim_get_current_tabpage() == tabpage
+  end)
+  context:attach(self)
+  local ok, opened = pcall(function()
+    local file = self.file
+    local loaded = file:is_valid()
+    if not loaded then
+      loaded = await(self:load_file())
+      await(async.scheduler())
+    end
+    if not context:is_valid() or self.file ~= file then
+      return false
+    end
+    return context:run(function()
+      return self:install_file(context, loaded and file.bufnr or nil)
+    end)
+  end)
+  context:finish()
+  if not ok then
+    error(opened, 0)
+  end
+  callback(opened == true)
+end)
 
-  if not self:is_valid() then
-    return
+---Install a prepared buffer inside a `FileOpen:run` phase.
+---@param context FileOpen
+---@param bufnr integer?
+---@return boolean
+function Window:install_file(context, bufnr)
+  ---@diagnostic disable: invisible
+  if not context:attach(self) then
+    return false
+  end
+  local file, winid = self.file, self.id
+  local installed = false
+  local function valid()
+    if bufnr and (file.bufnr ~= bufnr or not file:is_valid()) then
+      context.retry_prepare = true
+      return false
+    end
+    return context:is_valid()
+      and self.id == winid
+      and self.file == file
+      and self:is_valid()
+      and (not bufnr or (file.bufnr == bufnr and file:is_valid()))
+      and (not installed or api.nvim_win_get_buf(winid) == bufnr)
+  end
+  if not valid() then
+    return false
+  end
+  if not bufnr then
+    return self:open_fallback(context)
   end
 
-  if not self.file:is_valid() then
-    -- Skip the load entirely if the file was already deactivated by the
-    -- time we got here -- the user has navigated past this target, so a
-    -- fresh `git show` would be wasted work. Once the load is in flight,
-    -- `create_buffer` raises `CANCELLED` on its own active checks, which
-    -- surfaces as `ok = false` below.
-    if not self.file.active then
-      return
-    end
-    local ok = await(self:load_file())
-    await(async.scheduler())
-
-    -- Ensure validity after await
-    if not self:is_valid() then
-      return
-    end
-
-    if not ok then
-      self:open_fallback()
-      return
-    end
+  if not context.silent then
+    self.emitter:emit("pre_open")
   end
-
-  -- The file is loaded; display it regardless of `self.file.active`.
-  -- `Layout.open_files` yields on `async.scheduler()` between its load
-  -- loop and its open loop, and a rapid navigation in that gap can
-  -- deactivate the file. Bailing here on `active=false` used to leave
-  -- the window holding the prior `open_null` placeholder while
-  -- `file.loaded=true` claimed the buffer was ready -- a stale state
-  -- that trips `jump_to_first_change` (silent `]c` on an empty buffer
-  -- in the default branch; `Cursor position outside buffer` in
-  -- `diff1_inline`, which looks up hunks on `file.bufnr` and writes the
-  -- cursor in `main.id`'s current buffer). The buffer is already
-  -- populated, so setting it in the window is cheap; the next worker
-  -- iteration replaces it with the user's actual target.
-
-  self.emitter:emit("pre_open")
+  if not valid() then
+    return false
+  end
 
   -- Disable context plugins BEFORE the buffer enters the window.
   -- This must happen before BufWinEnter fires, when context plugins decide to show.
@@ -197,7 +249,11 @@ Window.open_file = async.void(function(self)
   vim.b[self.file.bufnr].context_enabled = false -- context.vim
 
   local conf = config.get_config()
-  local set_buf_ok, set_buf_err, recovered = utils.set_win_buf(self.id, self.file.bufnr)
+  local set_buf_ok, set_buf_err, recovered = utils.set_win_buf(winid, bufnr, valid)
+  installed = set_buf_ok
+  if not valid() then
+    return false
+  end
   if recovered and not Window._set_buf_warned then
     Window._set_buf_warned = true
     utils.warn(
@@ -213,8 +269,7 @@ Window.open_file = async.void(function(self)
 
   if not set_buf_ok then
     logger:error(set_buf_err)
-    self:open_fallback()
-    return
+    return self:open_fallback(context)
   end
 
   -- On the content side of an added/deleted file `foldmethod=diff`
@@ -241,6 +296,10 @@ Window.open_file = async.void(function(self)
     self:apply_file_winopts({ skip_fold = solo_content_side })
   end
 
+  if not valid() then
+    return false
+  end
+
   -- `winfixbuf` is a policy on the diff window, not part of the buffer's
   -- restored winopts, so apply it after `apply_*_winopts` and let the
   -- window's teardown carry it off. Internal buffer swaps go through
@@ -264,17 +323,31 @@ Window.open_file = async.void(function(self)
     saved_keymaps = {},
   })
 
+  if not valid() then
+    return false
+  end
   if self:show_winbar_info() then
     vim.wo[self.id].winbar = self.file.winbar
   end
 
+  if not valid() then
+    return false
+  end
+  if context.silent then
+    return true
+  end
   self.emitter:emit("post_open")
-
-  api.nvim_win_call(self.id, function()
-    DiffviewGlobal.emitter:emit("diff_buf_win_enter", self.file.bufnr, self.id, self:diff_buf_ctx())
+  if not valid() then
+    return false
+  end
+  api.nvim_win_call(winid, function()
+    if valid() then
+      DiffviewGlobal.emitter:emit("diff_buf_win_enter", bufnr, winid, self:diff_buf_ctx())
+    end
   end)
+  return valid()
   ---@diagnostic enable: invisible
-end)
+end
 
 ---@return boolean
 function Window:show_winbar_info()
@@ -326,9 +399,19 @@ function Window:is_nulled()
 end
 
 function Window:open_null()
-  if self:is_valid() then
-    self.emitter:emit("pre_open")
-    File.load_null_buffer(self.id)
+  self:cancel_open()
+  local function open()
+    if self:is_valid() then
+      self.emitter:emit("pre_open")
+      if self:is_valid() then
+        File.load_null_buffer(self.id)
+      end
+    end
+  end
+  if self._file_open then
+    self._file_open:defer(self, open, 1)
+  else
+    open()
   end
 end
 
@@ -476,10 +559,16 @@ function Window:use_winopts(opts)
 end
 
 function Window:set_id(id)
+  if self.id ~= id then
+    self:cancel_open()
+  end
   self.id = id
 end
 
 function Window:set_file(file)
+  if self.file ~= file then
+    self:cancel_open()
+  end
   self.file = file
 end
 

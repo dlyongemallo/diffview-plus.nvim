@@ -55,6 +55,40 @@ describe("diffview.api.CDiffView", function()
     config.setup(original_config)
   end)
 
+  it(
+    "passes the correct side to custom producers before presentation",
+    test_utils.async_test(function()
+      local repo = make_repo()
+      local view
+      local sides = {}
+      local ok, err = pcall(function()
+        view = CDiffView({
+          git_root = repo,
+          left = Rev(RevType.STAGE, 0),
+          right = Rev(RevType.COMMIT, "HEAD"),
+          files = make_files({ make_file_data("init.txt") }),
+          update_files = function()
+            return make_files({ make_file_data("init.txt") })
+          end,
+          get_file_data = function(_, _, side)
+            sides[side] = true
+            return { side == "left" and "LEFT_LINE" or "RIGHT_LINE" }
+          end,
+        })
+        view:open()
+        async.await(view:set_file(view.files.working[1], false, false))
+        eq({ "LEFT_LINE" }, api.nvim_buf_get_lines(view.cur_layout.a.file.bufnr, 0, -1, false))
+        eq({ "RIGHT_LINE" }, api.nvim_buf_get_lines(view.cur_layout.b.file.bufnr, 0, -1, false))
+        eq({ left = true, right = true }, sides)
+      end)
+      close_view(view)
+      cleanup_repo(repo)
+      if not ok then
+        error(err)
+      end
+    end)
+  )
+
   -- -----------------------------------------------------------------------
   -- API module exports
   -- -----------------------------------------------------------------------

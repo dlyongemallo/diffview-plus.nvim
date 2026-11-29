@@ -12,6 +12,7 @@ local inline_diff = lazy.require("diffview.scene.inline_diff") ---@module "diffv
 
 local api = vim.api
 local M = {}
+local render_opts
 
 ---Parse the currently-effective `vim.opt.diffopt` (after Diffview's
 ---`apply_diffopt` has merged any `view.diffopt` overrides) into the subset of
@@ -143,98 +144,76 @@ end
 ---@param self Diff1Inline
 ---@param pivot integer?
 Diff1Inline.create = async.void(function(self, pivot)
-  -- Bump and capture so a previous lifecycle's straggler (`StandardView`
-  -- keeps one layout per class and re-runs `create` on the same instance
-  -- after `destroy`) bails on its post-yield guard via a generation
-  -- mismatch. Capturing AFTER the bump means this lifecycle's own awaits
-  -- compare equal as long as nothing intervenes.
   self._render_generation = self._render_generation + 1
-  local generation = self._render_generation
-  -- See `_prerender` for rationale.
-  await(self:_prerender())
-  -- `_prerender` yields on the b-side load and on the a-side `produce_data`
-  -- fetch. If the view was closed or the layout swapped in the meantime,
-  -- `destroy` / `use_entry` will have bumped `_render_generation`; calling
-  -- `create_wins` against a disposed layout would build orphaned windows.
-  if not self:_is_active_render(generation) then
-    return
-  end
   await(self:create_wins(pivot, {
     { "b", "aboveleft vsp" },
   }, { "b" }))
-  if not self:_is_active_render(generation) then
-    return
-  end
-  -- `_prerender` already laid down the extmarks; only the window-scoped
-  -- state remains.
-  self:_install_window_hooks()
 end)
 
+Diff1Inline.create_post = Layout.create_post
+Diff1Inline.use_entry = Layout.use_entry
+
 ---@override
----Scope the inline namespace to the b window before `open_files` yields,
----closing the redraw window that would otherwise leak `_prerender`'s
----extmarks into other windows showing the same buffer (issue #156).
----
----For `full_width` deletions, follow up with a `_repaint` after the buffer
----is on screen: the create-path `_prerender` ran before `self.b.id` existed,
----so the pad target wasn't sized to the window. Gated on `full_width` to
----keep the render-once invariant for other styles.
----@param self Diff1Inline
-Diff1Inline.create_post = async.void(function(self)
-  self:open_null()
-  -- `self.b:is_valid()` covers both `self.b.id` being set and the underlying
-  -- window still existing; without it, a torn-down layout would feed `nil`
-  -- into `nvim_win_is_valid` inside `attach_to_window` and throw.
-  if
-    self.b
-    and self.b:is_valid()
-    and self.b.file
-    and self.b.file.bufnr
-    and api.nvim_buf_is_valid(self.b.file.bufnr)
-    and not self.b.file.binary
-  then
-    inline_diff.attach_to_window(self.b.file.bufnr --[[@as integer ]], self.b.id)
-  end
-  await(self:open_files())
-  vim.opt.equalalways = self.state.save_equalalways
-  local inline_opt = config.get_config().view.inline or {}
-  if inline_opt.deletion_highlight == "full_width" then
+function Diff1Inline:after_publish()
+  if (config.get_config().view.inline or {}).deletion_highlight == "full_width" then
     self:_repaint()
   end
-end)
+end
+
+---@override
+---@param entry { layout: Layout }
+function Diff1Inline:bind_entry(entry)
+  Layout.bind_entry(self, entry)
+  local source = entry.layout --[[@as Diff1Inline ]]
+  self:_set_a_file(source.a_file)
+  self._cached_old_lines = nil
+  self._render_generation = self._render_generation + 1
+end
+
+---@override
+---@return Layout.PreparedFiles
+function Diff1Inline:snapshot_files()
+  local prepared = Layout.snapshot_files(self)
+  prepared.old_lines = self._cached_old_lines
+  return prepared
+end
 
 ---@override
 ---@param self Diff1Inline
----@param entry FileEntry
-Diff1Inline.use_entry = async.void(function(self, entry)
-  local src = entry.layout
-  assert(src:instanceof(self.class))
-  ---@cast src Diff1Inline
-
-  self:set_file_for("b", src.b.file)
-  self:_set_a_file(src.a_file)
-  -- File swap: invalidate cached old content so the next render re-fetches,
-  -- and bump the render generation so a still-in-flight `_prerender` from
-  -- a previous swap bails when its `_load_old_lines` callback finally fires
-  -- (would otherwise overwrite `_cached_old_lines` with stale content for
-  -- a file the user has already navigated past).
-  self._cached_old_lines = nil
-  self._render_generation = self._render_generation + 1
-  local generation = self._render_generation
-
-  if self:is_valid() then
-    -- See `_prerender` for rationale.
-    await(self:_prerender())
-    if not self:_is_active_render(generation) or not self:is_valid() then
-      return
-    end
-    await(self:open_files())
-    if not self:_is_active_render(generation) then
-      return
-    end
-    self:_install_window_hooks()
+---@param context FileOpen
+---@param callback fun(prepared: Layout.PreparedFiles?)
+Diff1Inline.prepare_files = async.wrap(function(self, context, callback)
+  local prepared = await(Layout.prepare_files(self, context))
+  if not prepared or not context:is_valid() then
+    callback(nil)
+    return
   end
+  if self.b.file and prepared.buffers[self.b.file] and not self.b.file.binary then
+    prepared.old_lines = await(self:_load_old_lines())
+    await(async.scheduler())
+  end
+  callback(context:is_valid() and prepared or nil)
 end)
+
+---@override
+---@param prepared Layout.PreparedFiles
+function Diff1Inline:prepare_render(prepared)
+  self._cached_old_lines = prepared.old_lines
+  if not prepared.old_lines or not self.b.file:is_valid() or self.b.file.binary then
+    return
+  end
+  local bufnr = self.b.file.bufnr --[[@as integer ]]
+  local new_lines = self.b.file.nulled and {} or api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  inline_diff.render(bufnr, prepared.old_lines, new_lines, render_opts(self.b.id))
+  if self.b:is_valid() then
+    inline_diff.attach_to_window(bufnr, self.b.id)
+  end
+end
+
+---@override
+function Diff1Inline:finish_render()
+  self:_install_window_hooks()
+end
 
 ---Fetch the raw lines of the old-side file for diff computation.
 ---@param self Diff1Inline
@@ -280,7 +259,7 @@ end)
 ---can size deletion padding before the b buffer is displayed.
 ---@param winid integer?
 ---@return InlineDiffOpts
-local function render_opts(winid)
+render_opts = function(winid)
   local opts = effective_diffopt()
   local inline_opt = config.get_config().view.inline or {}
   opts.style = inline_opt.style

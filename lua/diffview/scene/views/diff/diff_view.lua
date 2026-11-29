@@ -488,15 +488,16 @@ end
 ---@override
 ---@param opts? diffview.View.CloseOpts # `force = true` (default) bypasses the
 ---unsaved-stage-edit check, mirroring the `:DiffviewClose!` semantics.
----@return boolean closed # `false` if the close was aborted.
+---@return boolean accepted # Accepted closes defer teardown until active callbacks return.
 function DiffView:close(opts)
   if not self:can_close(opts) then
     return false
   end
-
-  if not self.closing:check() then
-    self.closing:send()
-
+  if self.closing:check() then
+    return true
+  end
+  self.closing:send()
+  local function close()
     -- Final save and clean up the debounced handle.
     if self._save_selections then
       self:_save_selections_now()
@@ -541,6 +542,9 @@ function DiffView:close(opts)
 
     self.commit_log_panel:destroy()
     DiffView.super_class.close(self)
+  end
+  if not self:_defer_close(close) then
+    close()
   end
   return true
 end
@@ -618,8 +622,8 @@ DiffView.set_file = async.void(function(self, file, focus, highlight)
 
       await(self:_set_file(file))
 
-      if focus then
-        api.nvim_set_current_win(self.cur_layout:get_main_win().id)
+      if focus and not self.nulled and not self.closing:check() and self:is_cur_tabpage() then
+        self.cur_layout:get_main_win():focus()
       end
     end
   end
@@ -1039,6 +1043,8 @@ local update_files_impl = debounce.debounce_trailing(
     -- first init, cur_file identity changed, or buffers were invalidated.
     local needs_reopen = not self.initialized
       or next_file ~= prev_cur_file
+      or next_file ~= self.cur_entry
+      or self.nulled
       or not (self.cur_layout and self.cur_layout:is_valid() and self.cur_layout:is_files_loaded())
 
     if needs_reopen then
@@ -1091,8 +1097,7 @@ function DiffView:file_safeguard()
       cur.layout:detach_files()
     end
 
-    self.cur_layout:open_null()
-    self.nulled = true
+    self:_null_layout()
 
     return true
   end

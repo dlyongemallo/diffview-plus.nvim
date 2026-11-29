@@ -424,16 +424,19 @@ describe("diffview.standard_view _set_file serialization", function()
         nulled = false,
         _set_file_in_flight = done_future,
         _set_file_pending = nil,
-        use_entry = async.wrap(function(_, target, cb)
+        _open_entry = async.wrap(function(_, target, _, cb)
           table.insert(opened, target)
           table.insert(cbs, cb)
-        end, 3),
+        end, 4),
       }, alive_view_stubs()),
       { __index = StandardView }
     )
 
     local ok, err = pcall(function()
       StandardView._set_file(view, "file_A")
+      assert.True(vim.wait(1000, function()
+        return #cbs > 0
+      end))
       -- The recovery branch must have replaced the stale done future
       -- with a fresh worker. Check before draining since draining clears
       -- the slot back to nil.
@@ -452,26 +455,17 @@ describe("diffview.standard_view _set_file serialization", function()
   end)
 
   it("does not queue when no _set_file is in-flight", function()
-    ---@diagnostic disable-next-line: missing-fields
-    local view = setmetatable(
-      vim.tbl_extend("error", {
-        _set_file_in_flight = nil,
-        _set_file_pending = nil,
-      }, alive_view_stubs()),
-      { __index = StandardView }
-    )
-
-    -- Without an in-flight worker `_set_file` must proceed past the
-    -- queuing branch and start a worker. We don't care about the
-    -- failure mode here -- only that it tried (panel is nil, so the
-    -- worker errors on its first method call). The pending slot must
-    -- end up clean: the worker clears `pending` at the top of each
-    -- iteration, so a subsequent call doesn't replay file_X.
-    pcall(function()
-      StandardView._set_file(view, "file_X")
-    end)
-
-    eq(nil, view._set_file_pending)
+    local started = false
+    local view = setmetatable({
+      _drain_set_file_pending = function()
+        started = true
+        return async.void(function() end)()
+      end,
+    }, { __index = StandardView })
+    local worker = view:_set_file("file_X")
+    assert.True(started)
+    assert.True(worker:is_done())
+    assert.is_nil(view:set_file_in_flight())
   end)
 
   -- The core contract for awaited callers (e.g. conflict resolution's
@@ -494,10 +488,10 @@ describe("diffview.standard_view _set_file serialization", function()
         nulled = false,
         -- Controllable use_entry: record the target and stash its
         -- callback so the test resumes the worker on demand.
-        use_entry = async.wrap(function(_, target, cb)
+        _open_entry = async.wrap(function(_, target, _, cb)
           table.insert(opened, target)
           table.insert(cbs, cb)
-        end, 3),
+        end, 4),
       }, alive_view_stubs()),
       { __index = StandardView }
     )
@@ -508,6 +502,9 @@ describe("diffview.standard_view _set_file serialization", function()
     local ok, err = pcall(function()
       -- First caller starts the worker; it stalls inside use_entry for file_A.
       local call_a = StandardView._set_file(view, "file_A")
+      assert.True(vim.wait(1000, function()
+        return #cbs > 0
+      end))
       eq({ "file_A" }, opened)
       assert.is_false(call_a:is_done())
 
@@ -544,43 +541,6 @@ end)
 -- still hits the correct layout method so a future refactor can't
 -- silently swap variants.
 describe("diffview.standard_view _detach_files_for_next", function()
-  ---Drive the worker once, capturing which layout method gets invoked.
-  ---@param view table # Stubbed view with __index set to the class under test.
-  ---@param target string # Sentinel passed as the next-file argument.
-  ---@return table opened # The list of files passed to `use_entry`.
-  local function drive_worker_once(view, target)
-    local opened = {}
-    local cbs = {}
-    view.panel = { render = function() end, redraw = function() end }
-    view.emitter = { emit = function() end }
-    view.cur_entry = { opened = true }
-    view.nulled = false
-    view._set_file_in_flight = nil
-    view._set_file_pending = nil
-    for k, v in pairs(alive_view_stubs()) do
-      view[k] = v
-    end
-    view.use_entry = async.wrap(function(_, t, cb)
-      table.insert(opened, t)
-      table.insert(cbs, cb)
-    end, 3)
-
-    local saved_vim_cmd = vim.cmd
-    vim.cmd = function() end
-    local ok, err = pcall(function()
-      StandardView._set_file(view, target)
-      -- Let the worker open the requested file so we can inspect the
-      -- captured layout method calls, then resolve to drain the loop.
-      table.remove(cbs, 1)()
-    end)
-    drain_remaining_cbs(cbs)
-    vim.cmd = saved_vim_cmd
-    if not ok then
-      error(err)
-    end
-    return opened
-  end
-
   it("DiffView calls cur_layout:detach_files() (default)", function()
     local detach_calls = {}
     ---@diagnostic disable-next-line: missing-fields
@@ -595,9 +555,8 @@ describe("diffview.standard_view _detach_files_for_next", function()
       },
     }, { __index = DiffView })
 
-    local opened = drive_worker_once(view, "file_A")
+    view:_detach_files_for_next("file_A")
 
-    eq({ "file_A" }, opened)
     eq({ { method = "detach_files" } }, detach_calls)
   end)
 
@@ -615,9 +574,8 @@ describe("diffview.standard_view _detach_files_for_next", function()
       },
     }, { __index = FileHistoryView })
 
-    local opened = drive_worker_once(view, "file_A")
+    view:_detach_files_for_next("file_A")
 
-    eq({ "file_A" }, opened)
     -- The swap variant must receive the upcoming entry so pinned
     -- layouts can keep the (b) window bound when the path matches.
     eq({ { method = "detach_files_for_swap", file = "file_A" } }, detach_calls)

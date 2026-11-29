@@ -1296,7 +1296,9 @@ describe("diffview.vcs.adapters.jj", function()
               if ctx then
                 ctx.base = nil
               end
-              callback(err, ctx)
+              if callback then
+                callback(err, ctx)
+              end
             end)
           end
 

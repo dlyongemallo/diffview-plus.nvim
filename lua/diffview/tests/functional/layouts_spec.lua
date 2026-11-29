@@ -954,25 +954,22 @@ describe("diffview.layout symbols", function()
         end
 
         async.await(inst:create())
-        eq(1, steps.prerender)
+        eq(0, steps.prerender)
         eq(1, steps.wins)
-        eq(1, steps.hooks)
+        eq(0, steps.hooks)
 
         inst:destroy()
 
         async.await(inst:create())
-        eq(2, steps.prerender)
+        eq(0, steps.prerender)
         eq(2, steps.wins)
-        eq(2, steps.hooks)
+        eq(0, steps.hooks)
       end)
     )
   end)
 
-  -- `create_post` runs between `create_wins` (which created `self.b.id`)
-  -- and `open_files` (which yields, allowing a redraw). `_prerender`
-  -- already wrote the extmarks, so the override must scope the
-  -- namespace before the yield to prevent leakage (#156).
-  describe("Diff1Inline.create_post", function()
+  -- Prepared rendering scopes extmarks before installing the buffer.
+  describe("Diff1Inline prepared rendering", function()
     local Diff1Inline = require("diffview.scene.layouts.diff_1_inline").Diff1Inline
     local inline_diff = require("diffview.scene.inline_diff")
     local api = vim.api
@@ -983,7 +980,7 @@ describe("diffview.layout symbols", function()
       or api["nvim__ns_set"] ~= nil
 
     it(
-      "scopes the inline namespace to self.b.id before open_files runs",
+      "scopes the inline namespace before installing the buffer",
       helpers.async_test(function()
         local bufnr = api.nvim_create_buf(false, true)
         local winid = api.nvim_get_current_win()
@@ -992,7 +989,13 @@ describe("diffview.layout symbols", function()
         local scope_at_open_files
         local inst = setmetatable({}, { __index = Diff1Inline })
         inst.b = {
-          file = { bufnr = bufnr, binary = false },
+          file = {
+            bufnr = bufnr,
+            binary = false,
+            is_valid = function()
+              return true
+            end,
+          },
           id = winid,
           is_valid = function()
             return true
@@ -1005,7 +1008,9 @@ describe("diffview.layout symbols", function()
           scope_at_open_files = set ~= nil and set[winid] == true
         end)
 
-        async.await(inst:create_post())
+        inst:prepare_render({ old_lines = { "" } })
+        local set = inline_diff._scoped_wins_by_buf[bufnr]
+        scope_at_open_files = set ~= nil and set[winid] == true
 
         if scope_supported then
           assert.is_true(
@@ -1035,7 +1040,13 @@ describe("diffview.layout symbols", function()
 
         local inst = setmetatable({}, { __index = Diff1Inline })
         inst.b = {
-          file = { bufnr = bufnr, binary = true },
+          file = {
+            bufnr = bufnr,
+            binary = true,
+            is_valid = function()
+              return true
+            end,
+          },
           id = winid,
           is_valid = function()
             return true
@@ -1045,7 +1056,7 @@ describe("diffview.layout symbols", function()
         inst.open_null = function() end
         inst.open_files = async.void(function() end)
 
-        async.await(inst:create_post())
+        inst:prepare_render({ old_lines = { "" } })
 
         assert.is_nil(inline_diff._scoped_wins_by_buf[bufnr])
 
@@ -1072,7 +1083,13 @@ describe("diffview.layout symbols", function()
         local repaint_count = 0
         local inst = setmetatable({}, { __index = Diff1Inline })
         inst.b = {
-          file = { bufnr = bufnr, binary = false },
+          file = {
+            bufnr = bufnr,
+            binary = false,
+            is_valid = function()
+              return true
+            end,
+          },
           id = winid,
           is_valid = function()
             return true
@@ -1086,7 +1103,7 @@ describe("diffview.layout symbols", function()
         end
 
         local ok, err = pcall(function()
-          async.await(inst:create_post())
+          inst:after_publish()
           eq(1, repaint_count)
         end)
 
@@ -1118,7 +1135,13 @@ describe("diffview.layout symbols", function()
         local repaint_count = 0
         local inst = setmetatable({}, { __index = Diff1Inline })
         inst.b = {
-          file = { bufnr = bufnr, binary = false },
+          file = {
+            bufnr = bufnr,
+            binary = false,
+            is_valid = function()
+              return true
+            end,
+          },
           id = winid,
           is_valid = function()
             return true
@@ -1132,7 +1155,7 @@ describe("diffview.layout symbols", function()
         end
 
         local ok, err = pcall(function()
-          async.await(inst:create_post())
+          inst:after_publish()
           eq(0, repaint_count)
         end)
 
@@ -1232,13 +1255,9 @@ describe("diffview.layout symbols", function()
   end)
 
   it(
-    "Diff1Inline.use_entry renders extmarks before open_files displays the buffer",
+    "Diff1Inline.use_entry renders extmarks before installing the buffer",
     helpers.async_test(function()
-      -- The fix guarantees that by the time `open_files` (which displays
-      -- the b buffer) starts running, the inline-diff extmarks are already
-      -- on the b buffer. Drive `use_entry` against a real `Diff1Inline`
-      -- instance whose `open_files` records the extmark count at entry,
-      -- then assert it is greater than zero.
+      -- Observe the installation boundary after asynchronous preparation.
       local Diff1Inline = require("diffview.scene.layouts.diff_1_inline").Diff1Inline
       local inline_diff = require("diffview.scene.inline_diff")
       local api = vim.api
@@ -1268,9 +1287,12 @@ describe("diffview.layout symbols", function()
       inst._load_old_lines = async.wrap(function(_, callback)
         callback({ "one", "two", "three" })
       end, 2)
-      inst.open_files = async.void(function()
+      inst.b.id = api.nvim_get_current_win()
+      inst.b.install_file = function()
         marks_at_open_files = #api.nvim_buf_get_extmarks(bufnr, inline_diff.ns, 0, -1, {})
-      end)
+        return true
+      end
+      inst.sync_scroll = function() end
       inst._install_window_hooks = function() end
 
       local entry = { layout = Diff1Inline({ b = b_file, a = a_file }) }

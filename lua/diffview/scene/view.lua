@@ -125,6 +125,8 @@ local LayoutMode = oop.enum({
 ---@field default_layout Layout (class)
 ---@field ready boolean
 ---@field closing Signal
+---@field _close_pending? boolean
+---@field _dispose_pending? boolean
 ---@field _saved_diffopt string[]? Per-view saved diffopt value before overrides.
 ---@field _global_callbacks table<any, function> # Callbacks registered on the global emitter, keyed by event.
 local View = oop.create_class("View")

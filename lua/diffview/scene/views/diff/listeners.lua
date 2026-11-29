@@ -1011,8 +1011,8 @@ return function(view)
       view.panel:render()
       view.panel:redraw()
 
-      if view.cur_entry == item and view.cur_layout then
-        await(view.cur_layout:use_entry(item))
+      if view.cur_entry == item and view.panel.cur_file == item and view.cur_layout then
+        await(view:_set_file(item))
       end
     end),
     toggle_untracked = function()
