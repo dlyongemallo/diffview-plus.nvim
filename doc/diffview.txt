@@ -1124,6 +1124,21 @@ view.winfixbuf                                  *diffview-config-view.winfixbuf*
         Off by default. When enabled it also applies to the null
         placeholder window shown for files whose buffer failed to load.
 
+view.auto_resize                              *diffview-config-view.auto_resize*
+        Type: `boolean`, Default: `true`
+
+        Equalise diff splits after the terminal is resized (|VimResized|),
+        regardless of whether the file panel or a diff window is focused.
+        Applies to diff views, merge layouts, and file history views. Views
+        in inactive tabs are equalised when next entered. Single-pane
+        layouts are unaffected.
+
+        Uses |CTRL-W_=|, which respects 'winfixwidth' and 'winfixheight'
+        on panels when space permits. Other eligible splits in the view's
+        tab are also equalised. Set to `false` to keep manually chosen pane
+        proportions from being reset on terminal resize. Manually resizing
+        a split does not trigger this behaviour.
+
                                                 *diffview-config-view.one_sided_layout*
 view.one_sided_layout
         Type: `"default"|"raw"`, Default: `"default"`
