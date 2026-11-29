@@ -169,18 +169,20 @@ end)
 -- `--follow` keeps one file's history across a rename, so two neighbouring
 -- entries list the same code under two different paths:
 --
---   n1  keep.txt   body 1..20
---   n2  keep.txt   body 5 rewritten
---   n3  moved.txt  the rename, no content change
---   n4  moved.txt  head 1..10 prepended
+--   n1  keep.txt, other.txt  body 1..20
+--   n2  keep.txt, other.txt  body 5 rewritten
+--   n3  moved.txt            the rename, no content change
+--   n4  moved.txt            head 1..10 prepended
 local function make_rename_repo()
   local repo = helpers.init_repo()
   local lines = body("body", 20)
   write(repo, "keep.txt", lines)
+  write(repo, "other.txt", lines)
   commit(repo, "n1")
 
   lines[5] = "body 5 rewritten"
   write(repo, "keep.txt", lines)
+  write(repo, "other.txt", lines)
   commit(repo, "n2")
 
   helpers.run({ "git", "mv", "keep.txt", "moved.txt" }, repo)
@@ -194,10 +196,11 @@ local function make_rename_repo()
 end
 
 describe("file history cursor carry across a rename", function()
-  local repo, cwd, view, original_config
+  local repo, cwd, view, original_config, original_session, session_path
 
   before_each(function()
     original_config = vim.deepcopy(config.get_config())
+    original_session = vim.v.this_session
     config.get_config().use_icons = false
     repo = make_rename_repo()
     cwd = vim.fn.getcwd()
@@ -205,6 +208,11 @@ describe("file history cursor carry across a rename", function()
   end)
 
   after_each(function()
+    vim.v.this_session = original_session
+    if session_path then
+      vim.fn.delete(session_path .. ".diffview.json")
+      session_path = nil
+    end
     vim.cmd("cd " .. vim.fn.fnameescape(cwd))
     helpers.close_view(view)
     view = nil
@@ -216,15 +224,18 @@ describe("file history cursor carry across a rename", function()
     return view.cur_layout:get_main_win().id
   end
 
-  ---Open the followed history of `moved.txt` and wait for n4's 30 lines.
-  local function open_history()
-    view = lib.file_history(nil, { "--follow", "moved.txt" })
+  ---Open the history and wait for n4's 30 lines.
+  local function open_history(args)
+    view = lib.file_history(nil, args or { "--follow", "moved.txt" })
     assert.is_not_nil(view)
     view:open()
 
     assert.is_true(
       vim.wait(10000, function()
-        return view.ready and #view.panel.entries >= 4 and view.cur_layout ~= nil
+        return view.ready
+          and not view.panel.updating
+          and #view.panel.entries >= 4
+          and view.cur_layout ~= nil
       end),
       "view never became ready"
     )
@@ -260,6 +271,23 @@ describe("file history cursor carry across a rename", function()
     vim.wait(200)
   end
 
+  local function select_file(idx, path)
+    local file
+    for _, candidate in ipairs(view.panel.entries[idx].files) do
+      if candidate.path == path then
+        file = candidate
+        break
+      end
+    end
+    assert.is_not_nil(file)
+
+    view:set_file(file)
+    assert.is_true(vim.wait(10000, function()
+      local worker = view:set_file_in_flight()
+      return view.cur_entry == file and file.opened and (not worker or worker:is_done())
+    end))
+  end
+
   it("carries the cursor from the new name onto the old one", function()
     open_history()
     api.nvim_win_set_cursor(main_win(), { 22, 0 })
@@ -287,5 +315,66 @@ describe("file history cursor carry across a rename", function()
     step("select_prev_commit", 2, "moved.txt", 20)
     eq("body 12", line_at(main_win()))
     eq(12, api.nvim_win_get_cursor(main_win())[1])
+  end)
+
+  it("restores the renamed path after visiting an unrelated file", function()
+    open_history({})
+
+    select_file(2, "moved.txt")
+    api.nvim_win_set_cursor(main_win(), { 12, 0 })
+    eq("body 12", line_at(main_win()))
+
+    select_file(3, "keep.txt")
+    eq("body 12", line_at(main_win()))
+
+    select_file(3, "other.txt")
+    select_file(1, "moved.txt")
+
+    eq("body 12", line_at(main_win()))
+    eq(22, api.nvim_win_get_cursor(main_win())[1])
+  end)
+
+  it("reveals only the first restored file before switching to an unrelated saved path", function()
+    local session = require("diffview.session")
+    session_path = vim.fn.tempname()
+    vim.v.this_session = session_path
+    open_history({})
+
+    select_file(3, "keep.txt")
+    api.nvim_win_set_cursor(main_win(), { 12, 0 })
+    select_file(3, "other.txt")
+    api.nvim_win_set_cursor(main_win(), { 12, 0 })
+    select_file(1, "moved.txt")
+    api.nvim_win_set_cursor(main_win(), { 22, 0 })
+    session.save()
+    helpers.close_view(view)
+    view = nil
+
+    session.restore()
+    view = lib.views[#lib.views]
+    assert.is_not_nil(view)
+    assert.is_true(vim.wait(10000, function()
+      local worker = view:set_file_in_flight()
+      return view.ready
+        and not view.panel.updating
+        and view.cur_entry
+        and view.cur_entry.opened
+        and (not worker or worker:is_done())
+    end))
+
+    local function fold_at_cursor()
+      return api.nvim_win_call(main_win(), function()
+        return vim.fn.foldclosed(".")
+      end)
+    end
+
+    eq("body 12", line_at(main_win()))
+    eq(-1, fold_at_cursor())
+    select_file(3, "keep.txt")
+    eq("body 12", line_at(main_win()))
+    assert.is_true(fold_at_cursor() > 0)
+    select_file(3, "other.txt")
+    eq("body 12", line_at(main_win()))
+    assert.is_true(fold_at_cursor() > 0)
   end)
 end)

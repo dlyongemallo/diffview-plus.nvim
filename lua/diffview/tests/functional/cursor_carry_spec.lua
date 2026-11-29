@@ -419,6 +419,67 @@ describe("diffview.standard_view carry snapshot/restore", function()
     eq(10, api.nvim_win_get_cursor(b_win)[1])
     eq(5, fold_at_cursor(b_win))
   end)
+
+  it("preserves the alias cursor without reveal when the primary key is consumed", function()
+    local a_win = pool.open(body("body", 20))
+    local b_win = pool.open(body("body", 20))
+    local view = make_view(a_win, b_win)
+
+    view:snapshot_main_view("new.txt", "old.txt", true)
+    local state = view.cursor_map["old.txt"]
+    assert.is_true(view:restore_main_view("new.txt"))
+    eq(nil, view.cursor_map["new.txt"])
+    eq(state, view.cursor_map["old.txt"])
+    eq(nil, state.reveal)
+  end)
+
+  it("preserves the primary cursor without reveal when the alias is consumed", function()
+    local a_win = pool.open(body("body", 20))
+    local b_win = pool.open(body("body", 20))
+    local view = make_view(a_win, b_win)
+
+    view:snapshot_main_view("new.txt", "old.txt", true)
+    local state = view.cursor_map["new.txt"]
+    assert.is_true(view:restore_main_view("old.txt"))
+    eq(nil, view.cursor_map["old.txt"])
+    eq(state, view.cursor_map["new.txt"])
+    eq(nil, state.reveal)
+  end)
+
+  it("preserves an old alias without reveal when the same path is re-snapshotted", function()
+    local a_win = pool.open(body("body", 20))
+    local b_win = pool.open(body("body", 20))
+    local view = make_view(a_win, b_win)
+
+    cursor_on_closed_fold(b_win)
+    view:snapshot_main_view("new.txt", "old.txt", true)
+    api.nvim_win_set_cursor(b_win, { 12, 0 })
+    view:snapshot_main_view("new.txt", nil, false)
+
+    assert.is_true(view:restore_main_view("old.txt"))
+    eq(10, api.nvim_win_get_cursor(b_win)[1])
+    eq(5, fold_at_cursor(b_win))
+    assert.is_true(view:restore_main_view("new.txt"))
+    eq(12, api.nvim_win_get_cursor(b_win)[1])
+  end)
+
+  it("expires reveal on an overwritten alias while preserving its other cursor", function()
+    local a_win = pool.open(body("body", 20))
+    local b_win = pool.open(body("body", 20))
+    local view = make_view(a_win, b_win)
+
+    cursor_on_closed_fold(b_win)
+    view:snapshot_main_view("middle.txt", "old.txt", true)
+    api.nvim_win_set_cursor(b_win, { 12, 0 })
+    view:snapshot_main_view("new.txt", "middle.txt", true)
+
+    assert.is_true(view:restore_main_view("old.txt"))
+    eq(10, api.nvim_win_get_cursor(b_win)[1])
+    eq(5, fold_at_cursor(b_win))
+    assert.is_true(view:restore_main_view("middle.txt"))
+    eq(12, api.nvim_win_get_cursor(b_win)[1])
+    eq(-1, fold_at_cursor(b_win))
+  end)
 end)
 
 describe("diffview.standard_view _is_revision_step", function()

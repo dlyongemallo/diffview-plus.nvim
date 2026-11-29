@@ -297,8 +297,17 @@ function StandardView:snapshot_main_view(path, alias, reveal)
   local entry = capture_winview(main.id)
   if entry then
     entry.reveal = reveal or nil
+    -- Replacing either key expires `reveal` on its aliases without losing their cursors.
+    local prev = self.cursor_map[path]
+    if prev then
+      prev.reveal = nil
+    end
     self.cursor_map[path] = entry
     if alias and alias ~= path then
+      prev = self.cursor_map[alias]
+      if prev then
+        prev.reveal = nil
+      end
       self.cursor_map[alias] = entry
     end
   end

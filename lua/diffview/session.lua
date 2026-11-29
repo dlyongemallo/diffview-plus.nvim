@@ -486,6 +486,15 @@ local function restore_file_history_entry(lib, entry)
   local cursor_map = sanitize_cursor_map(entry.cursor_map)
   if cursor_map then
     view.cursor_map = cursor_map
+    if view.emitter then
+      -- Only the first completed open resumes the browse; later file switches keep folds closed.
+      view.emitter:once("file_open_post", function(_, file)
+        local state = file and view.cursor_map[file.path]
+        if state then
+          state.reveal = true
+        end
+      end)
+    end
   end
   local open_ok, open_err = pcall(view.open, view)
   if not open_ok then
