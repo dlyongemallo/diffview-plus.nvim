@@ -540,7 +540,12 @@ function M.update_diff_hl()
   --   * "overleaf" leaves the row unpainted and overlays
   --     `DiffviewDiffAddInline`, derived from `DiffAdd` -- the natural
   --     "added" colour read against the normal background.
+  -- "unified" also marks the removed or replaced chars on the old line it
+  -- echoes above each modification with `DiffviewDiffUnifiedDeleteInline`,
+  -- derived from `DiffDelete`. Like the add group, its default matches the
+  -- line it sits on.
   derive_inline_hl("DiffviewDiffAdd", "DiffviewDiffUnifiedAddInline")
+  derive_inline_hl("DiffviewDiffDelete", "DiffviewDiffUnifiedDeleteInline")
   derive_inline_hl("DiffviewDiffAdd", "DiffviewDiffAddInline")
 end
 

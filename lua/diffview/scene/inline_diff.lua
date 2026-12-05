@@ -663,26 +663,40 @@ end
 ---@param add_hl string Highlight group for changed/added char ranges.
 ---@return "ok"|"noop"|"skipped" result `ok`: rendered; `noop`: identical (nothing to do); `skipped`: fragmented, caller may want to fall back.
 ---@return integer[][] ranges Each `{start_col, end_col}` covers a char-overlay extmark this call emitted. Empty unless `result == "ok"`; the caller uses it to lay the row backdrop with gaps so the priority-200 overlay's `bg` is not overpainted by the priority-99 backdrop. Ranges may overlap when a paired line refines through `render_hunk`'s defensive byte-map fallback path; the merging in `lay_backdrop_with_gaps` collapses them.
+---@return integer[][] old_ranges Each `{start_col, end_col}` (0-indexed, end-exclusive) covers bytes of `old_line` that the diff removed or replaced. Empty unless `result == "ok"`. Nothing is drawn for these here; the unified style passes them to `render_deleted_block` to highlight the changed chars on the echoed old line.
 local function render_char_highlights(bufnr, new_row, old_line, new_line, inline_del, add_hl)
-  local ranges = {}
+  local ranges, old_ranges = {}, {}
   if old_line == new_line then
-    return "noop", ranges
+    return "noop", ranges, old_ranges
   end
   -- Blank-to-nonblank (or vice versa) has no meaningful char-level diff, but
   -- the lines differ: signal `skipped` so the caller's fallback path still
   -- renders a line highlight / echoes the old line in overleaf style.
   if old_line == "" or new_line == "" then
-    return "skipped", ranges
+    return "skipped", ranges, old_ranges
   end
 
-  local old_tokens = tokenize(old_line)
+  local old_tokens, old_map = tokenize(old_line)
   local new_tokens, new_map = tokenize(new_line)
   local hunks = diff_units(old_tokens, new_tokens)
   if #hunks == 0 then
-    return "noop", ranges
+    return "noop", ranges, old_ranges
   end
   if #hunks > INTRALINE_MAX_HUNKS then
-    return "skipped", ranges
+    return "skipped", ranges, old_ranges
+  end
+
+  -- Record the old-side byte span of `count` units starting at `start` in
+  -- `map`, offset by `base`. Tokens and chars cover the line contiguously,
+  -- so the first and last unit bound the span.
+  local function add_old_range(base, map, start, count)
+    if count <= 0 then
+      return
+    end
+    local first, last = map[start], map[start + count - 1]
+    if first and last then
+      old_ranges[#old_ranges + 1] = { base + first.byte, base + last.byte + last.byte_len }
+    end
   end
 
   local new_line_len = #new_line
@@ -716,7 +730,7 @@ local function render_char_highlights(bufnr, new_row, old_line, new_line, inline
       local new_concat = table.concat(new_parts)
 
       if old_concat ~= "" and new_concat ~= "" and old_concat ~= new_concat then
-        local old_chars = split_chars(old_concat)
+        local old_chars, old_char_map = split_chars(old_concat)
         local new_chars, new_char_map = split_chars(new_concat)
         local sub_hunks = diff_units(old_chars, new_chars)
 
@@ -726,9 +740,11 @@ local function render_char_highlights(bufnr, new_row, old_line, new_line, inline
           local region_end = new_map[new_start + new_count - 1]
           local region_base = region_start.byte
           local region_len = (region_end.byte + region_end.byte_len) - region_base
+          local old_region_base = old_map[old_start].byte
 
           for _, sh in ipairs(sub_hunks) do
             local sos, soc, sns, snc = sh[1], sh[2], sh[3], sh[4]
+            add_old_range(old_region_base, old_char_map, sos, soc)
             local del_text = ""
             if inline_del and soc > 0 then
               local parts = {}
@@ -756,6 +772,7 @@ local function render_char_highlights(bufnr, new_row, old_line, new_line, inline
     end
 
     if not refined then
+      add_old_range(0, old_map, old_start, old_count)
       local del_text = ""
       if inline_del and old_count > 0 then
         local parts = {}
@@ -780,7 +797,7 @@ local function render_char_highlights(bufnr, new_row, old_line, new_line, inline
     end
   end
 
-  return "ok", ranges
+  return "ok", ranges, old_ranges
 end
 
 -- Paint a row-wide backdrop in segments around the char-overlay ranges
@@ -1083,12 +1100,18 @@ end
 --                     highlight spans the row (matching
 --                     `diff2_horizontal`'s native `DiffDelete` look). Pad
 --                     target is `full_width_target(bufnr)`.
---   • `"hanging"`:    leading whitespace is emitted unhighlighted; the
+--   • `"hanging"`:    leading whitespace is emitted unhighlighted (so
+--                     `changed_ranges` inside it are not drawn); the
 --                     remainder of the line carries `del_hl`.
 -- When `line_captures` is supplied, foreground tree-sitter highlights are
 -- layered on each line's chunks so the deleted text reads with syntax
 -- colour even though the lines themselves are virtual (and so unparsable
 -- by the buffer's own TS attachment).
+-- When `changed_ranges` has an entry for a line, those byte ranges also
+-- carry `changed_hl`, layered above `del_hl` (so its `bg` wins) and below
+-- the TS captures (so syntax `fg` still shows). Both layers go through
+-- `captured_chunks`, so lines over `CAPTURED_CHUNKS_MAX_LEN` render as a
+-- single `del_hl` chunk without either.
 ---@param bufnr integer
 ---@param old_lines string[]
 ---@param old_from integer 1-based start index into `old_lines`.
@@ -1100,6 +1123,8 @@ end
 ---@param extent? "text"|"full_width"|"hanging" Default: `"text"`.
 ---@param fw_target? integer Pad target for `extent == "full_width"`. Default: 0 (no padding).
 ---@param line_captures? table<integer, InlineDiff.LineCapture[]> Per-`old_lines` index TS captures from `compute_old_line_captures`.
+---@param changed_ranges? table<integer, integer[][]> Per-`old_lines` index `{start_col, end_col}` byte ranges of changed chars.
+---@param changed_hl? string Highlight group for `changed_ranges`. Default: `DiffviewDiffUnifiedDeleteInline`.
 local function render_deleted_block(
   bufnr,
   old_lines,
@@ -1111,11 +1136,14 @@ local function render_deleted_block(
   del_hl,
   extent,
   fw_target,
-  line_captures
+  line_captures,
+  changed_ranges,
+  changed_hl
 )
   del_hl = del_hl or "DiffviewDiffDelete"
   extent = extent or "text"
   fw_target = fw_target or 0
+  changed_hl = changed_hl or "DiffviewDiffUnifiedDeleteInline"
   local virt_lines = {}
   -- `strdisplaywidth` reads `tabstop` from the current buffer; evaluate
   -- widths against `bufnr` so tab-bearing deletions pad correctly when
@@ -1124,6 +1152,19 @@ local function render_deleted_block(
     for k = old_from, old_to do
       local text = old_lines[k] or ""
       local caps = line_captures and line_captures[k] or nil
+      local changed = changed_ranges and changed_ranges[k] or nil
+      if changed and #changed > 0 then
+        -- Put the changed ranges first so each byte's stack in
+        -- `captured_chunks` reads `{del_hl, changed_hl, ts...}`.
+        local merged = {}
+        for _, r in ipairs(changed) do
+          merged[#merged + 1] = { r[1], r[2], changed_hl }
+        end
+        for _, c in ipairs(caps or {}) do
+          merged[#merged + 1] = c
+        end
+        caps = merged
+      end
       local chunks
       if extent == "full_width" then
         chunks = captured_chunks(text, caps, del_hl)
@@ -1754,6 +1795,7 @@ end
 ---@field echo_paired_old boolean Emit full old content as virt_lines above paired modifications.
 ---@field change_line_hl? string Line highlight on paired modified rows, or `nil` to skip.
 ---@field add_inline_hl string Highlight group for changed/added char ranges on paired rows.
+---@field del_inline_hl? string Highlight group for changed/removed char ranges on echoed old lines, or `nil` to skip. Only used when `echo_paired_old` is set.
 
 ---@type table<string, InlineDiffStyle>
 local STYLES = {
@@ -1767,6 +1809,8 @@ local STYLES = {
     change_line_hl = "DiffviewDiffAdd",
     -- Changed chars on the `DiffviewDiffAdd` paired row.
     add_inline_hl = "DiffviewDiffUnifiedAddInline",
+    -- The removed or replaced chars on the echoed old line.
+    del_inline_hl = "DiffviewDiffUnifiedDeleteInline",
   },
   -- Overleaf style: deletions rendered inline as strikethrough virt_text so
   -- the reader sees the change in flow. No block echo, no line hl — the
@@ -1932,22 +1976,12 @@ function M.render(bufnr, old_lines, new_lines, opts)
       -- strikethrough on the paired new rows and only uses virt_lines for
       -- overflow old lines that don't pair with any new line.
       local paired = math.min(old_count, new_count)
+      -- Changed-char byte ranges per `old_lines` index, filled by the
+      -- paired loop below. The unified echo is emitted after that loop so
+      -- it can use them.
+      local old_changed = {}
 
-      if style.echo_paired_old then
-        render_deleted_block(
-          bufnr,
-          old_lines,
-          old_start,
-          old_start + old_count - 1,
-          new_start,
-          new_start - 1,
-          true,
-          style.del_hl,
-          extent,
-          fw_target,
-          get_line_captures()
-        )
-      elseif old_count > paired then
+      if not style.echo_paired_old and old_count > paired then
         -- Overleaf: overflow old lines still get a virt_line above.
         local anchor = new_start - 1 + paired - 1
         render_deleted_block(
@@ -1969,8 +2003,11 @@ function M.render(bufnr, old_lines, new_lines, opts)
         local row = new_start - 1 + k
         local ol = old_lines[old_start + k] or ""
         local nl = new_lines[new_start + k] or ""
-        local char_result, char_ranges =
+        local char_result, char_ranges, old_ranges =
           render_char_highlights(bufnr, row, ol, nl, style.inline_del, style.add_inline_hl)
+        if char_result == "ok" and #old_ranges > 0 then
+          old_changed[old_start + k] = old_ranges
+        end
 
         -- `"skipped"` draws no char-level overlay. Treat it as a pure
         -- addition so overleaf, which has no row backdrop, still marks the
@@ -2016,6 +2053,27 @@ function M.render(bufnr, old_lines, new_lines, opts)
             get_line_captures()
           )
         end
+      end
+
+      -- Unified: echo the full old block above the new one. This is the
+      -- only virt_line this hunk anchors at `new_start - 1`, so emitting it
+      -- after the paired loop doesn't change virt_line order on that row.
+      if style.echo_paired_old then
+        render_deleted_block(
+          bufnr,
+          old_lines,
+          old_start,
+          old_start + old_count - 1,
+          new_start,
+          new_start - 1,
+          true,
+          style.del_hl,
+          extent,
+          fw_target,
+          get_line_captures(),
+          style.del_inline_hl and old_changed or nil,
+          style.del_inline_hl
+        )
       end
 
       if new_count > paired then

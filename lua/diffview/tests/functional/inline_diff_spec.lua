@@ -442,7 +442,7 @@ describe("diffview.scene.inline_diff", function()
           groups[name] = api.nvim_get_hl(0, { name = name, link = true })
         end
       end
-      for _, name in ipairs({ "DiffAdd", "DiffChange", "DiffText" }) do
+      for _, name in ipairs({ "DiffAdd", "DiffChange", "DiffText", "DiffDelete" }) do
         groups[name] = api.nvim_get_hl(0, { name = name, link = true })
       end
       return groups
@@ -469,6 +469,7 @@ describe("diffview.scene.inline_diff", function()
       api.nvim_set_hl(0, "DiffviewDiffAdd", { link = "DiffAdd" })
       api.nvim_set_hl(0, "DiffviewDiffAddInline", {})
       api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", {})
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedDeleteInline", {})
       hl.setup()
     end)
 
@@ -483,6 +484,16 @@ describe("diffview.scene.inline_diff", function()
       -- priority-200 extmark (otherwise it would stomp the syntax fg).
       assert.is_nil(got.fg)
       assert.are.equal(0x2a4556, got.bg)
+    end)
+
+    it("derives DiffviewDiffUnifiedDeleteInline from DiffviewDiffDelete and omits fg", function()
+      api.nvim_set_hl(0, "DiffDelete", { fg = "#ff8080", bg = "#3f2d3d" })
+      api.nvim_set_hl(0, "DiffviewDiffDelete", { link = "DiffDelete" })
+      hl.setup()
+
+      local got = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedDeleteInline", link = false })
+      assert.is_nil(got.fg)
+      assert.are.equal(0x3f2d3d, got.bg)
     end)
 
     it("refreshes on re-setup instead of pinning the first colourscheme's value", function()
@@ -605,6 +616,231 @@ describe("diffview.scene.inline_diff", function()
           )
         end
       end
+    end)
+  end)
+
+  describe("changed chars on echoed old lines", function()
+    local DEL = "DiffviewDiffDelete"
+    local lua_parser_available = pcall(vim.treesitter.get_string_parser, "local x = 1\n", "lua")
+    local DEL_INLINE = "DiffviewDiffUnifiedDeleteInline"
+
+    -- Flatten a virt_line into `{ text, hls }` pairs where `hls` is always
+    -- a list, so plain and stacked chunks compare the same way.
+    local function normalize(line)
+      local out = {}
+      for _, ch in ipairs(line) do
+        local hls = type(ch[2]) == "table" and ch[2] or { ch[2] }
+        out[#out + 1] = { ch[1], hls }
+      end
+      return out
+    end
+
+    it("highlights a replaced word on the echoed old line", function()
+      local bufnr = fresh_buf({ "local bar = 1" })
+      inline_diff.render(bufnr, { "local foo = 1" }, { "local bar = 1" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "local ", { DEL } },
+        { "foo", { DEL, DEL_INLINE } },
+        { " = 1", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("narrows a typo fix to the changed chars", function()
+      local bufnr = fresh_buf({ "x receive y" })
+      inline_diff.render(bufnr, { "x recieve y" }, { "x receive y" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      local marked = {}
+      for _, ch in ipairs(normalize(lines[1])) do
+        if ch[2][2] == DEL_INLINE then
+          marked[#marked + 1] = ch[1]
+        end
+      end
+      -- The char refinement marks only the moved `i`, never the whole word.
+      assert.are.same({ "i" }, marked)
+    end)
+
+    it("marks a pure in-line deletion on the old line", function()
+      local bufnr = fresh_buf({ "foo(a)" })
+      inline_diff.render(bufnr, { "foo(a, b)" }, { "foo(a)" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "foo(a", { DEL } },
+        { ", b", { DEL, DEL_INLINE } },
+        { ")", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("leaves dissimilar (skipped) and unpaired old lines unmarked", function()
+      local bufnr = fresh_buf({ "completely different text here" })
+      inline_diff.render(
+        bufnr,
+        { "alpha beta gamma delta epsilon", "extra old line" },
+        { "completely different text here" },
+        { deletion_treesitter = false }
+      )
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(2, #lines)
+      for _, line in ipairs(lines) do
+        assert.are.same({ { line[1][1], { DEL } } }, normalize(line))
+      end
+    end)
+
+    it("does not mark old lines in overleaf style", function()
+      local bufnr = fresh_buf({ "local bar = 1" })
+      inline_diff.render(bufnr, { "local foo = 1" }, { "local bar = 1" }, {
+        style = "overleaf",
+        deletion_treesitter = false,
+      })
+
+      for _, line in ipairs(virt_line_chunks(extmarks(bufnr))) do
+        for _, ch in ipairs(normalize(line)) do
+          assert.is_false(vim.tbl_contains(ch[2], DEL_INLINE))
+        end
+      end
+    end)
+
+    it("keeps the full_width pad under del_hl only", function()
+      local bufnr = fresh_buf({ "local bar = 1" })
+      inline_diff.render(bufnr, { "local foo = 1" }, { "local bar = 1" }, {
+        deletion_treesitter = false,
+        deletion_highlight = "full_width",
+        winid = api.nvim_get_current_win(),
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      local chunks = normalize(lines[1])
+      assert.are.same({ "foo", { DEL, DEL_INLINE } }, chunks[2])
+      local last = chunks[#chunks]
+      assert.is_truthy(last[1]:match("^ +$"))
+      assert.are.same({ DEL }, last[2])
+    end)
+
+    if lua_parser_available then
+      it("stacks the changed group between del_hl and TS captures", function()
+        local bufnr = fresh_buf({ "local bar = 1" })
+        api.nvim_set_option_value("filetype", "lua", { buf = bufnr })
+        inline_diff.render(bufnr, { "local foo = 1" }, { "local bar = 1" })
+
+        local lines = virt_line_chunks(extmarks(bufnr))
+        assert.are.equal(1, #lines)
+        local saw = false
+        for _, ch in ipairs(normalize(lines[1])) do
+          if ch[1] == "foo" then
+            saw = true
+            assert.are.equal(DEL, ch[2][1])
+            assert.are.equal(DEL_INLINE, ch[2][2])
+            assert.is_true(#ch[2] > 2, "expected TS captures above the changed group")
+          else
+            assert.is_false(vim.tbl_contains(ch[2], DEL_INLINE))
+          end
+        end
+        assert.is_true(saw)
+      end)
+    end
+
+    it("leaves a changed indent unmarked under the hanging extent", function()
+      local bufnr = fresh_buf({ "  foo(b)" })
+      inline_diff.render(bufnr, { "    foo(a)" }, { "  foo(b)" }, {
+        deletion_treesitter = false,
+        deletion_highlight = "hanging",
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "    ", {} },
+        { "foo(", { DEL } },
+        { "a", { DEL, DEL_INLINE } },
+        { ")", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("leaves an all-whitespace line unmarked under the hanging extent", function()
+      local bufnr = fresh_buf({ "  " })
+      inline_diff.render(bufnr, { "    " }, { "  " }, {
+        deletion_treesitter = false,
+        deletion_highlight = "hanging",
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({ { "    ", { DEL } } }, normalize(lines[1]))
+    end)
+
+    it("marks whole multibyte chars", function()
+      local bufnr = fresh_buf({ "cafe u x" })
+      inline_diff.render(bufnr, { "café ü x" }, { "cafe u x" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "caf", { DEL } },
+        { "é", { DEL, DEL_INLINE } },
+        { " ", { DEL } },
+        { "ü", { DEL, DEL_INLINE } },
+        { " x", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("narrows a change inside a coalesced hex run", function()
+      local bufnr = fresh_buf({ "x = 'abc1234ef5f7890'" })
+      inline_diff.render(bufnr, { "x = 'abc1234ef567890'" }, { "x = 'abc1234ef5f7890'" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "x = 'abc1234ef5", { DEL } },
+        { "6", { DEL, DEL_INLINE } },
+        { "7890'", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("offsets refinements in later hunks by their own start", function()
+      local bufnr = fresh_buf({ "call(receive, separate)", "a = bar.receive()" })
+      inline_diff.render(
+        bufnr,
+        { "call(recieve, seperate)", "a = foo.recieve()" },
+        { "call(receive, separate)", "a = bar.receive()" },
+        { deletion_treesitter = false }
+      )
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(2, #lines)
+      -- Two refined hunks on one line.
+      assert.are.same({
+        { "call(rec", { DEL } },
+        { "i", { DEL, DEL_INLINE } },
+        { "eve, sep", { DEL } },
+        { "e", { DEL, DEL_INLINE } },
+        { "rate)", { DEL } },
+      }, normalize(lines[1]))
+      -- A whole-word hunk followed by a refined one.
+      assert.are.same({
+        { "a = ", { DEL } },
+        { "foo", { DEL, DEL_INLINE } },
+        { ".rec", { DEL } },
+        { "i", { DEL, DEL_INLINE } },
+        { "eve()", { DEL } },
+      }, normalize(lines[2]))
     end)
   end)
 

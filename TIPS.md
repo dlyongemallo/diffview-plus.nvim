@@ -103,13 +103,15 @@ Common questions, useful patterns, and known compatibility issues.
 - **Customise inline char-level highlights:**
   - In the `diff1_inline` layout, changed characters use these groups:
     the unified style highlights them with
-    `DiffviewDiffUnifiedAddInline`, while the "overleaf" style uses
-    `DiffviewDiffAddInline` for added chars and
-    `DiffviewDiffDeleteInline` for the strikethrough deletions. The
-    first two take their background from `DiffviewDiffAdd` and the last
-    from `DiffviewDiffDelete`. The unified group therefore matches its
-    `DiffviewDiffAdd` row by default; give it a stronger colour to make
-    changed chars stand out.
+    `DiffviewDiffUnifiedAddInline` on the new line and
+    `DiffviewDiffUnifiedDeleteInline` on the old line echoed above it,
+    while the "overleaf" style uses `DiffviewDiffAddInline` for added
+    chars and `DiffviewDiffDeleteInline` for the strikethrough
+    deletions. The unified groups take their background from
+    `DiffviewDiffAdd` and `DiffviewDiffDelete`, the same as the lines
+    they sit on, so give them stronger colours to make changed chars
+    stand out. The overleaf groups also derive from `DiffviewDiffAdd`
+    and `DiffviewDiffDelete`.
   - These groups are re-derived on every colourscheme change, so set
     overrides from a `ColorScheme` autocmd rather than once at startup
     (a plain `:hi` is overwritten on the next change). Register the
@@ -120,6 +122,7 @@ Common questions, useful patterns, and known compatibility issues.
     vim.api.nvim_create_autocmd("ColorScheme", {
       callback = function()
         vim.api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#3a4a3a" })
+        vim.api.nvim_set_hl(0, "DiffviewDiffUnifiedDeleteInline", { bg = "#6a2a32" })
         vim.api.nvim_set_hl(0, "DiffviewDiffAddInline", { bg = "#2e4326" })
         vim.api.nvim_set_hl(0, "DiffviewDiffDeleteInline", {
           bg = "#552020",

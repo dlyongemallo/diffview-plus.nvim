@@ -1213,7 +1213,9 @@ view.inline                                     *diffview-config-view.inline*
                   old lines for each hunk (pure deletion or modification)
                   shown above as virtual lines; modified new lines get a
                   |hl-DiffAdd| line background with changed chars
-                  highlighted via `DiffviewDiffUnifiedAddInline`.
+                  highlighted via `DiffviewDiffUnifiedAddInline`. The
+                  removed or replaced chars on the echoed old lines are
+                  highlighted via `DiffviewDiffUnifiedDeleteInline`.
                 • `"overleaf"`: Overleaf-editor style. Deleted chars on
                   modified lines are rendered inline as strikethrough
                   virtual text where they used to be; added chars get
@@ -1238,15 +1240,25 @@ view.inline                                     *diffview-config-view.inline*
                       `DiffviewDiffAdd`'s `bg` with no `fg`, the same as
                       the row, so the changed chars only stand out once
                       you give this group a stronger colour.
+                    • `DiffviewDiffUnifiedDeleteInline` for the removed or
+                      replaced char ranges on the old lines that
+                      "unified" style echoes above a modification, layered
+                      over `DiffviewDiffDelete` and under tree-sitter
+                      syntax. Default: `DiffviewDiffDelete`'s `bg` with no
+                      `fg`, the same as the line, so the changed chars
+                      only stand out once you give this group a stronger
+                      colour. Skipped (too dissimilar) and unpaired old
+                      lines stay plain.
                     • `DiffviewDiffAddInline` for the added char ranges in
                       "overleaf" style. Default: `DiffviewDiffAdd`'s `bg`.
-                      Both inline groups drop `fg` so tree-sitter syntax
+                      These three groups drop `fg` so tree-sitter syntax
                       foreground composes through the char-level extmark
-                      instead of being overridden. Override either with a
-                      |ColorScheme| autocmd (a plain |:hi| is overwritten
-                      on the next colourscheme change); register the
-                      autocmd after `require("diffview").setup({...})` so
-                      it runs after diffview's own rebuild.
+                      instead of being overridden. Override any of them
+                      with a |ColorScheme| autocmd (a plain |:hi| is
+                      overwritten on the next colourscheme change);
+                      register the autocmd after
+                      `require("diffview").setup({...})` so it runs after
+                      diffview's own rebuild.
                     • `DiffviewDiffDeleteInline` for overleaf-mode
                       deletions (default: `DiffDelete` colours +
                       `strikethrough`; override as above).
