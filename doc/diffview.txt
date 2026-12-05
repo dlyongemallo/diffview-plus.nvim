@@ -1212,7 +1212,7 @@ view.inline                                     *diffview-config-view.inline*
                 • `"unified"`: proper unified diff (git/GitHub style) —
                   old lines for each hunk (pure deletion or modification)
                   shown above as virtual lines; modified new lines get a
-                  |hl-DiffChange| line background with changed chars
+                  |hl-DiffAdd| line background with changed chars
                   highlighted via `DiffviewDiffTextInline`.
                 • `"overleaf"`: Overleaf-editor style. Deleted chars on
                   modified lines are rendered inline as strikethrough
@@ -1224,21 +1224,22 @@ view.inline                                     *diffview-config-view.inline*
                   strikethrough).
 
                 Highlight groups used: ~
-                    • |hl-DiffAdd|, |hl-DiffChange|, |hl-DiffDelete| via
-                      their `Diffview*` variants, used as line-level
-                      backgrounds. A wholly added line (and the surplus
-                      new lines of an uneven modification) gets a
-                      full-line `DiffviewDiffAdd` with no char-level
-                      overlay; the inline groups below apply only to the
-                      differing characters on a paired/modified row.
+                    • |hl-DiffAdd| and |hl-DiffDelete| via their
+                      `Diffview*` variants, used as line-level
+                      backgrounds. In "unified" style every new line in a
+                      hunk gets a full-line `DiffviewDiffAdd`. In both
+                      styles a wholly added line (and the surplus new
+                      lines of an uneven modification) gets it with no
+                      char-level overlay. The inline groups below apply
+                      only to the differing characters on a
+                      paired/modified row.
                     • `DiffviewDiffTextInline` for the changed char ranges
                       on paired ("unified") modifications. Default:
                       `DiffText`'s `bg` with no `fg`, matching the
                       side-by-side diff so the change contrasts with the
-                      |hl-DiffChange| backdrop even when a colourscheme
-                      gives `DiffAdd` and `DiffChange` similar backgrounds.
-                      Falls back to `DiffAdd`'s `bg` when the colourscheme
-                      leaves `DiffText` unset.
+                      |hl-DiffAdd| row backdrop. Falls back to
+                      `DiffAdd`'s `bg` when the colourscheme leaves
+                      `DiffText` unset.
                     • `DiffviewDiffAddInline` for the added char ranges in
                       "overleaf" style. Default: `DiffviewDiffAdd`'s `bg`.
                       Both inline groups drop `fg` so tree-sitter syntax

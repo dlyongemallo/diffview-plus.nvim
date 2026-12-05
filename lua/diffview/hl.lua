@@ -542,14 +542,13 @@ function M.update_diff_hl()
   -- `diff1_inline` overlays for changed/added char ranges (priority 200,
   -- layered on the paired row). The two inline styles need different
   -- backdrops, so each derives from a different source group:
-  --   * "unified" paints the paired row with `DiffviewDiffChange` and
+  --   * "unified" paints the paired row with `DiffviewDiffAdd` and
   --     overlays `DiffviewDiffTextInline`, derived from `DiffText` -- the
   --     same group the built-in side-by-side diff uses for intra-line
   --     changes. Deriving from `DiffText` (not `DiffAdd`) keeps the overlay
-  --     visible against the `DiffChange` backdrop even when a colourscheme
-  --     gives `DiffAdd` and `DiffChange` near-identical backgrounds (e.g.
-  --     tokyonight), which would otherwise hide the change. Falls back to
-  --     `DiffAdd` for the rare colourscheme that leaves `DiffText` unset.
+  --     visible against the `DiffAdd` backdrop, which an overlay derived
+  --     from `DiffAdd` would match exactly. Falls back to `DiffAdd` for the
+  --     rare colourscheme that leaves `DiffText` unset.
   --   * "overleaf" leaves the row unpainted and overlays
   --     `DiffviewDiffAddInline`, derived from `DiffAdd` -- the natural
   --     "added" colour read against the normal background.

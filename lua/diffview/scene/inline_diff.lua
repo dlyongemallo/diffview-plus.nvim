@@ -1762,8 +1762,10 @@ local STYLES = {
     del_hl = "DiffviewDiffDelete",
     inline_del = false,
     echo_paired_old = true,
-    change_line_hl = "DiffviewDiffChange",
-    -- Changed chars sit on the `DiffviewDiffChange` paired row, so use the
+    -- Paired modified rows read as additions (GitHub style); the old line
+    -- echoed above shows what they replaced.
+    change_line_hl = "DiffviewDiffAdd",
+    -- Changed chars sit on the `DiffviewDiffAdd` paired row, so use the
     -- `DiffText`-derived overlay (as the built-in side-by-side diff does) to
     -- stay legible against that backdrop.
     add_inline_hl = "DiffviewDiffTextInline",
@@ -1972,10 +1974,11 @@ function M.render(bufnr, old_lines, new_lines, opts)
         local char_result, char_ranges =
           render_char_highlights(bufnr, row, ol, nl, style.inline_del, style.add_inline_hl)
 
-        -- `"skipped"` draws no char-level overlay, so the subtle
-        -- `DiffviewDiffChange` backdrop alone would be a bare smudge. Treat
-        -- as a pure addition — the deletion is still echoed above (unified
-        -- unconditionally; overleaf via the fallback below).
+        -- `"skipped"` draws no char-level overlay. Treat it as a pure
+        -- addition so overleaf, which has no row backdrop, still marks the
+        -- row; unified already paints paired rows `DiffviewDiffAdd`. The
+        -- deletion is still echoed above (unified unconditionally; overleaf
+        -- via the fallback below).
         local line_hl = style.change_line_hl
         if char_result == "skipped" then
           line_hl = "DiffviewDiffAdd"
@@ -1987,8 +1990,8 @@ function M.render(bufnr, old_lines, new_lines, opts)
           -- overlay (otherwise the compositor lets the lower-priority `bg`
           -- overpaint the overlay's on the changed cells -- a quirk that
           -- previously hid bg overrides on `DiffviewDiffTextInline` under
-          -- colourschemes whose `DiffviewDiffChange` and `DiffText` differ
-          -- in bg, e.g. tokyonight). Priority 99 keeps the backdrop one
+          -- colourschemes whose row backdrop and `DiffText` differ in bg,
+          -- e.g. tokyonight). Priority 99 keeps the backdrop one
           -- below tree-sitter's default 100, so syntax `fg` still wins
           -- ties on the row (the priority-200 char overlay still wins on
           -- changed cells).

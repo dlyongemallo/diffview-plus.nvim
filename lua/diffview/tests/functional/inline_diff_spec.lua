@@ -213,17 +213,17 @@ describe("diffview.scene.inline_diff", function()
       assert.are.same({}, virt_line_counts(extmarks(bufnr)))
     end)
 
-    it("marks modified lines with DiffChange and char-level DiffviewDiffTextInline", function()
+    it("marks modified lines with DiffAdd and char-level DiffviewDiffTextInline", function()
       local bufnr = fresh_buf({ "hello wonderful world" })
       inline_diff.render(bufnr, { "hello world" }, { "hello wonderful world" })
 
       local hls = line_hls(extmarks(bufnr))
-      assert.are.same({ { row = 0, hl = "DiffviewDiffChange" } }, hls)
+      assert.are.same({ { row = 0, hl = "DiffviewDiffAdd" } }, hls)
 
       -- Expect at least one char-level DiffviewDiffTextInline range covering
       -- "wonderful ". The unified style overlays the `DiffText`-derived group
       -- (not `DiffviewDiffAddInline`) so the change contrasts with the
-      -- `DiffviewDiffChange` backdrop, matching the side-by-side diff.
+      -- `DiffviewDiffAdd` backdrop, matching the side-by-side diff.
       local ranges = char_ranges(extmarks(bufnr), "DiffviewDiffTextInline")
       assert.is_true(#ranges > 0, "expected DiffviewDiffTextInline extmarks")
 
@@ -241,7 +241,7 @@ describe("diffview.scene.inline_diff", function()
       local hls = line_hls(extmarks(bufnr))
       local vls = virt_line_counts(extmarks(bufnr))
 
-      assert.are.same({ { row = 0, hl = "DiffviewDiffChange" } }, hls)
+      assert.are.same({ { row = 0, hl = "DiffviewDiffAdd" } }, hls)
       -- Old line "first" appears above the first paired row.
       assert.are.same({ { row = 0, count = 1, above = true } }, vls)
     end)
@@ -252,7 +252,7 @@ describe("diffview.scene.inline_diff", function()
 
       local hls = line_hls(extmarks(bufnr))
       assert.are.same({
-        { row = 0, hl = "DiffviewDiffChange" },
+        { row = 0, hl = "DiffviewDiffAdd" },
         { row = 1, hl = "DiffviewDiffAdd" },
       }, hls)
     end)
@@ -463,8 +463,10 @@ describe("diffview.scene.inline_diff", function()
 
     -- Configure a "tokyonight-like" palette: `DiffAdd` and `DiffChange` share
     -- a near-identical dark background while `DiffText` is distinct. This is
-    -- the exact shape that hid char-level changes when the unified overlay
-    -- derived from `DiffAdd` over the `DiffChange` paired row.
+    -- the shape that hid char-level changes when the unified overlay derived
+    -- from `DiffAdd` over a `DiffChange` paired row (issue #205); the row is
+    -- now `DiffAdd` itself, so a `DiffAdd`-derived overlay would match it
+    -- exactly.
     before_each(function()
       saved = snapshot()
       api.nvim_set_hl(0, "DiffAdd", { bg = "#2a4556" })
@@ -496,17 +498,15 @@ describe("diffview.scene.inline_diff", function()
       assert.are.equal(diff_text.bg, got.bg)
     end)
 
-    it("contrasts with the DiffChange backdrop when DiffAdd matches DiffChange", function()
-      -- Regression for issue #205: with a colourscheme whose `DiffAdd` and
-      -- `DiffChange` backgrounds are near-identical (tokyonight), deriving
-      -- the unified char overlay from `DiffAdd` made it blend into the
-      -- paired `DiffviewDiffChange` row. Deriving from `DiffText` restores
-      -- the contrast the built-in side-by-side diff has.
+    it("contrasts with the DiffAdd row backdrop", function()
+      -- Regression for issue #205: deriving the unified char overlay from
+      -- `DiffAdd` made it blend into the paired row. Deriving from
+      -- `DiffText` keeps the contrast the built-in side-by-side diff has.
       local text_inline = api.nvim_get_hl(0, { name = "DiffviewDiffTextInline", link = false })
-      local change = api.nvim_get_hl(0, { name = "DiffviewDiffChange", link = false })
+      local row = api.nvim_get_hl(0, { name = "DiffviewDiffAdd", link = false })
 
       assert.is_not_nil(text_inline.bg)
-      assert.are_not.equal(change.bg, text_inline.bg)
+      assert.are_not.equal(row.bg, text_inline.bg)
       assert.are.equal(0x394b70, text_inline.bg)
     end)
 
@@ -550,11 +550,11 @@ describe("diffview.scene.inline_diff", function()
     it("renders the unified char overlay with a bg distinct from the modified row", function()
       -- End-to-end: a modified line in the unified style overlays
       -- `DiffviewDiffTextInline` on the changed chars, and its resolved
-      -- background must differ from the `DiffviewDiffChange` paired row.
+      -- background must differ from the `DiffviewDiffAdd` paired row.
       local bufnr = fresh_buf({ "hello wonderful world" })
       inline_diff.render(bufnr, { "hello world" }, { "hello wonderful world" })
 
-      local row_bg = api.nvim_get_hl(0, { name = "DiffviewDiffChange", link = false }).bg
+      local row_bg = api.nvim_get_hl(0, { name = "DiffviewDiffAdd", link = false }).bg
       local overlay_bg
       for _, m in ipairs(extmarks(bufnr)) do
         if m[4] and m[4].hl_group == "DiffviewDiffTextInline" then
@@ -582,7 +582,7 @@ describe("diffview.scene.inline_diff", function()
         local d = m[4] or {}
         if d.hl_group == "DiffviewDiffTextInline" and not d.hl_eol then
           overlay = { row = m[2], start = m[3], finish = d.end_col }
-        elseif d.hl_group == "DiffviewDiffChange" then
+        elseif d.hl_group == "DiffviewDiffAdd" then
           backdrops[#backdrops + 1] = {
             row = m[2],
             start = m[3],
@@ -594,7 +594,7 @@ describe("diffview.scene.inline_diff", function()
       end
 
       assert.is_not_nil(overlay, "expected a DiffviewDiffTextInline overlay")
-      assert.is_true(#backdrops > 0, "expected DiffviewDiffChange backdrop segments")
+      assert.is_true(#backdrops > 0, "expected DiffviewDiffAdd backdrop segments")
 
       -- No backdrop segment may overlap the overlay range; that overlap is
       -- the exact configuration that lets the compositor's row-bg quirk
@@ -662,7 +662,7 @@ describe("diffview.scene.inline_diff", function()
 
       for _, m in ipairs(marks) do
         local d = m[4] or {}
-        if d.hl_group == "DiffviewDiffChange" and m[2] == overlay.row then
+        if d.hl_group == "DiffviewDiffAdd" and m[2] == overlay.row then
           assert.is_true(
             d.end_col <= overlay.start or m[3] >= overlay.finish,
             "backdrop must not overlap the overlay carrying the user bg"

@@ -109,9 +109,8 @@ Common questions, useful patterns, and known compatibility issues.
     `DiffviewDiffAdd`, and `DiffviewDiffDelete` respectively. The
     unified group tracks `DiffText` (as the built-in side-by-side diff
     does), so changes stay visible against the paired-row
-    `DiffviewDiffChange` backdrop even when your colourscheme gives
-    `DiffAdd` and `DiffChange` similar tints (e.g. tokyonight); it falls
-    back to `DiffAdd` for schemes that leave `DiffText` unset.
+    `DiffviewDiffAdd` backdrop; it falls back to `DiffAdd` for schemes
+    that leave `DiffText` unset.
   - These groups are re-derived on every colourscheme change, so set
     overrides from a `ColorScheme` autocmd rather than once at startup
     (a plain `:hi` is overwritten on the next change). Register the
