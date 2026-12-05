@@ -483,10 +483,6 @@ end
 -- and `standout` are stripped for the same reason (they swap fg/bg at render
 -- time, which would let the `source` bg paint over the syntax `fg`).
 --
--- When `source` yields no usable background (e.g. a colourscheme that defines
--- `DiffAdd`/`DiffChange` but leaves `DiffText` unset), derive from `fallback`
--- instead so the overlay never regresses to invisible.
---
 -- Set with `explicit` rather than `default`: a `default` highlight is a no-op
 -- once the group exists, which would pin whatever value was derived at the
 -- first `setup()` (e.g. from a built-in `DiffAdd` active before the user's
@@ -495,12 +491,8 @@ end
 -- the active colourscheme.
 ---@param source string Source highlight group to derive from.
 ---@param target string Target highlight group to (re)define.
----@param fallback? string Source used when `source` has no usable background.
-local function derive_inline_hl(source, target, fallback)
+local function derive_inline_hl(source, target)
   local bg, style = inline_bg_and_style(source)
-  if bg == "NONE" and fallback then
-    bg, style = inline_bg_and_style(fallback)
-  end
 
   M.hi(target, {
     bg = bg,
@@ -540,19 +532,15 @@ function M.update_diff_hl()
   })
 
   -- `diff1_inline` overlays for changed/added char ranges (priority 200,
-  -- layered on the paired row). The two inline styles need different
-  -- backdrops, so each derives from a different source group:
+  -- layered on the paired row):
   --   * "unified" paints the paired row with `DiffviewDiffAdd` and
-  --     overlays `DiffviewDiffTextInline`, derived from `DiffText` -- the
-  --     same group the built-in side-by-side diff uses for intra-line
-  --     changes. Deriving from `DiffText` (not `DiffAdd`) keeps the overlay
-  --     visible against the `DiffAdd` backdrop, which an overlay derived
-  --     from `DiffAdd` would match exactly. Falls back to `DiffAdd` for the
-  --     rare colourscheme that leaves `DiffText` unset.
+  --     overlays `DiffviewDiffUnifiedAddInline`, derived from `DiffAdd`.
+  --     The default matches the row, so the overlay only stands out once
+  --     the user gives it a stronger colour.
   --   * "overleaf" leaves the row unpainted and overlays
   --     `DiffviewDiffAddInline`, derived from `DiffAdd` -- the natural
   --     "added" colour read against the normal background.
-  derive_inline_hl("DiffviewDiffText", "DiffviewDiffTextInline", "DiffviewDiffAdd")
+  derive_inline_hl("DiffviewDiffAdd", "DiffviewDiffUnifiedAddInline")
   derive_inline_hl("DiffviewDiffAdd", "DiffviewDiffAddInline")
 end
 

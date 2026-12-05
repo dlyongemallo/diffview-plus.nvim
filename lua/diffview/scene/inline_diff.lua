@@ -1765,10 +1765,8 @@ local STYLES = {
     -- Paired modified rows read as additions (GitHub style); the old line
     -- echoed above shows what they replaced.
     change_line_hl = "DiffviewDiffAdd",
-    -- Changed chars sit on the `DiffviewDiffAdd` paired row, so use the
-    -- `DiffText`-derived overlay (as the built-in side-by-side diff does) to
-    -- stay legible against that backdrop.
-    add_inline_hl = "DiffviewDiffTextInline",
+    -- Changed chars on the `DiffviewDiffAdd` paired row.
+    add_inline_hl = "DiffviewDiffUnifiedAddInline",
   },
   -- Overleaf style: deletions rendered inline as strikethrough virt_text so
   -- the reader sees the change in flow. No block echo, no line hl — the
@@ -1989,9 +1987,8 @@ function M.render(bufnr, old_lines, new_lines, opts)
           -- priority-99 backdrop's `bg` is never laid under the priority-200
           -- overlay (otherwise the compositor lets the lower-priority `bg`
           -- overpaint the overlay's on the changed cells -- a quirk that
-          -- previously hid bg overrides on `DiffviewDiffTextInline` under
-          -- colourschemes whose row backdrop and `DiffText` differ in bg,
-          -- e.g. tokyonight). Priority 99 keeps the backdrop one
+          -- previously hid bg overrides on the unified char overlay, e.g.
+          -- under tokyonight). Priority 99 keeps the backdrop one
           -- below tree-sitter's default 100, so syntax `fg` still wins
           -- ties on the row (the priority-200 char overlay still wins on
           -- changed cells).

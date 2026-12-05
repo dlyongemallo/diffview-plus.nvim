@@ -1213,7 +1213,7 @@ view.inline                                     *diffview-config-view.inline*
                   old lines for each hunk (pure deletion or modification)
                   shown above as virtual lines; modified new lines get a
                   |hl-DiffAdd| line background with changed chars
-                  highlighted via `DiffviewDiffTextInline`.
+                  highlighted via `DiffviewDiffUnifiedAddInline`.
                 • `"overleaf"`: Overleaf-editor style. Deleted chars on
                   modified lines are rendered inline as strikethrough
                   virtual text where they used to be; added chars get
@@ -1233,13 +1233,11 @@ view.inline                                     *diffview-config-view.inline*
                       char-level overlay. The inline groups below apply
                       only to the differing characters on a
                       paired/modified row.
-                    • `DiffviewDiffTextInline` for the changed char ranges
-                      on paired ("unified") modifications. Default:
-                      `DiffText`'s `bg` with no `fg`, matching the
-                      side-by-side diff so the change contrasts with the
-                      |hl-DiffAdd| row backdrop. Falls back to
-                      `DiffAdd`'s `bg` when the colourscheme leaves
-                      `DiffText` unset.
+                    • `DiffviewDiffUnifiedAddInline` for the changed char
+                      ranges on paired ("unified") modifications. Default:
+                      `DiffviewDiffAdd`'s `bg` with no `fg`, the same as
+                      the row, so the changed chars only stand out once
+                      you give this group a stronger colour.
                     • `DiffviewDiffAddInline` for the added char ranges in
                       "overleaf" style. Default: `DiffviewDiffAdd`'s `bg`.
                       Both inline groups drop `fg` so tree-sitter syntax
@@ -1252,11 +1250,11 @@ view.inline                                     *diffview-config-view.inline*
                     • `DiffviewDiffDeleteInline` for overleaf-mode
                       deletions (default: `DiffDelete` colours +
                       `strikethrough`; override as above).
-                    `DiffviewDiffTextInline` does not track later overrides
-                    to |hl-DiffText|: its bg is derived only at `setup()`
-                    and on each |ColorScheme|, and Neovim emits no event
-                    for a standalone `DiffText` change. Override
-                    `DiffviewDiffTextInline` directly instead.
+                    The inline groups do not track later overrides to the
+                    groups they derive from: their bg is derived only at
+                    `setup()` and on each |ColorScheme|, and Neovim emits
+                    no event for a standalone highlight change. Override
+                    the inline groups directly instead.
 
             {deletion_highlight} ("text"|"full_width"|"hanging")
                 How far the |hl-DiffDelete| background extends on the
