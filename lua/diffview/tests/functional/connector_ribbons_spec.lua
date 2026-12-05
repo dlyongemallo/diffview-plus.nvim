@@ -2589,6 +2589,11 @@ describe("diffview.scene.connector_ribbons", function()
 
         mlayout.ribbons:invalidate()
         mlayout.ribbons:render()
+        -- Headless Neovim needs a second `redraw!` after a ribbon render that
+        -- opens or repositions float overlays before `screenpos`/`screenattr`
+        -- reflect the composited frame; a single `redraw!` paints the pre-float
+        -- layout and leaves the overlay cells unread.
+        vim.cmd("redraw!")
         vim.cmd("redraw!")
 
         -- Pane `a` (width 20 -> 5 rows, final row starts at byte 80) keeps col 61 plain and col 81 underlined.
