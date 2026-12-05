@@ -2794,11 +2794,6 @@ describe("diffview.scene.connector_ribbons", function()
       local orig_cwd = vim.fn.getcwd()
       local orig_notify = vim.notify
       local warnings = {}
-      vim.notify = function(msg, level)
-        if level == vim.log.levels.WARN then
-          warnings[#warnings + 1] = msg
-        end
-      end
 
       local ok, err = pcall(function()
         vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " init -q")
@@ -2814,9 +2809,20 @@ describe("diffview.scene.connector_ribbons", function()
         )
         vim.fn.writefile({ "a", "B", "x", "y", "c", "d" }, tmp .. "/foo.txt")
 
+        -- Set `'diffopt'` and `cd` BEFORE monkey-patching `vim.notify` so any
+        -- warnings a leaked ribbon from an earlier failing test might emit in
+        -- response to the `OptionSet` do not land in `warnings` and spuriously
+        -- fail this assertion. Drain the scheduler to flush those callbacks.
         vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:40" }
         config.setup({ view = { connector_ribbons = { enabled = true } } })
         vim.cmd("cd " .. vim.fn.fnameescape(tmp))
+        vim.wait(50)
+
+        vim.notify = function(msg, level)
+          if level == vim.log.levels.WARN then
+            warnings[#warnings + 1] = msg
+          end
+        end
 
         local diffview = require("diffview")
         diffview.open()
