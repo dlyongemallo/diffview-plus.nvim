@@ -513,6 +513,90 @@ describe("diffview.scene.inline_diff", function()
       )
     end)
 
+    it("keeps a user value across setup() and a source change", function()
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#3a4a3a" })
+      api.nvim_set_hl(0, "DiffAdd", { bg = "#88ccff" })
+      api.nvim_set_hl(0, "DiffviewDiffAdd", { link = "DiffAdd" })
+      hl.setup()
+
+      assert.are.same(
+        { bg = 0x3a4a3a },
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = true })
+      )
+    end)
+
+    it("keeps a user link", function()
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { link = "Search" })
+      hl.setup()
+
+      assert.are.same(
+        { link = "Search" },
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = true })
+      )
+    end)
+
+    it("re-derives a group that was cleared", function()
+      -- `:hi clear` on a colourscheme change empties every group, user
+      -- overrides included; diffview then rebuilds its default.
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#3a4a3a" })
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", {})
+      hl.setup()
+
+      assert.are.equal(
+        0x2a4556,
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false }).bg
+      )
+    end)
+
+    it("keeps a value set before the first setup() and from any ColorScheme autocmd", function()
+      -- Run in a fresh Neovim so the first `setup()` really is the first,
+      -- and so `:colorscheme` doesn't touch this process's groups. The user
+      -- autocmd is registered before diffview's, so it runs first.
+      local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h:h:h")
+      local script = table.concat({
+        "vim.opt.rtp:prepend(" .. vim.inspect(root) .. ")",
+        "local name = 'DiffviewDiffUnifiedAddInline'",
+        "local function bg() return vim.api.nvim_get_hl(0, { name = name }).bg end",
+        "vim.api.nvim_set_hl(0, name, { bg = '#3a4a3a' })",
+        "local hl = require('diffview.hl')",
+        "hl.setup()",
+        "local first = bg()",
+        "vim.api.nvim_create_autocmd('ColorScheme', { callback = function()",
+        "  vim.api.nvim_set_hl(0, name, { bg = '#4a3a4a' })",
+        "end })",
+        "vim.api.nvim_create_autocmd('ColorScheme', { callback = hl.setup })",
+        "vim.cmd.colorscheme('habamax')",
+        "io.stdout:write(string.format('%06x %06x', first, bg()))",
+      }, "\n")
+      local cmd = { vim.v.progpath, "--clean", "--headless", "-l", "-" }
+      local res = vim.system(cmd, { stdin = script, text = true }):wait()
+      assert.are.equal(0, res.code, res.stderr)
+      assert.are.equal("3a4a3a 4a3a4a", res.stdout)
+    end)
+
+    it("keeps tracking the colourscheme after the module is reloaded", function()
+      -- Regression: the record of what diffview last wrote lived in a
+      -- module-local table, so reloading `diffview.hl` emptied it and every
+      -- derived group then looked like a user override and stopped updating.
+      -- Run in a fresh Neovim so dropping the module from `package.loaded`
+      -- doesn't leave this process holding two copies of it.
+      local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h:h:h")
+      local script = table.concat({
+        "vim.opt.rtp:prepend(" .. vim.inspect(root) .. ")",
+        "local name = 'DiffviewDiffUnifiedAddInline'",
+        "vim.api.nvim_set_hl(0, 'DiffAdd', { bg = '#2a4556' })",
+        "require('diffview.hl').setup()",
+        "package.loaded['diffview.hl'] = nil",
+        "vim.api.nvim_set_hl(0, 'DiffAdd', { bg = '#88ccff' })",
+        "require('diffview.hl').setup()",
+        "io.stdout:write(string.format('%06x', vim.api.nvim_get_hl(0, { name = name }).bg))",
+      }, "\n")
+      local cmd = { vim.v.progpath, "--clean", "--headless", "-l", "-" }
+      local res = vim.system(cmd, { stdin = script, text = true }):wait()
+      assert.are.equal(0, res.code, res.stderr)
+      assert.are.equal("88ccff", res.stdout)
+    end)
+
     -- Regression: a single `hl_group + hl_eol` backdrop spanning the whole
     -- row let Neovim's compositor overpaint the priority-200 char overlay's
     -- `bg` on the changed-char cells. The renderer now lays the backdrop

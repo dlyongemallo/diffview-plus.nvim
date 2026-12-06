@@ -1,3 +1,5 @@
+require("diffview.bootstrap")
+
 local lazy = require("diffview.lazy")
 
 local config = lazy.require("diffview.config") ---@module "diffview.config"
@@ -476,6 +478,37 @@ local function inline_bg_and_style(group)
   return bg, #kept_attrs > 0 and table.concat(kept_attrs, ",") or "NONE"
 end
 
+-- Last value `set_derived_hl` wrote to each group, keyed by group name. Kept
+-- on `DiffviewGlobal` rather than in this module so it survives a reload of
+-- the module; an empty record would make every derived group look like a
+-- user override and stop it tracking the colourscheme.
+DiffviewGlobal.state.derived_hl = DiffviewGlobal.state.derived_hl or {}
+local derived_hl = DiffviewGlobal.state.derived_hl
+
+-- Define a group diffview derives from the active colourscheme, unless the
+-- user or the colourscheme has set it. A group that is empty (never set, or
+-- wiped by the `:hi clear` a colourscheme change runs) or that still holds
+-- the value written here last time is rebuilt from `spec`, so it tracks the
+-- active colourscheme. Anything else was set by the user or the colourscheme,
+-- before or after `setup()`, and is left alone.
+--
+-- When it does write, it uses `explicit` rather than `default`: a `default`
+-- highlight is a no-op once the group exists, which would pin whatever value
+-- was derived at the first `setup()` (e.g. from a built-in `DiffAdd` active
+-- before the user's colourscheme loaded) and never refresh it on later
+-- `ColorScheme` events.
+---@param group string
+---@param spec hl.HiSpec
+local function set_derived_hl(group, spec)
+  local cur = api.nvim_get_hl(0, { name = group, link = true })
+  if next(cur) ~= nil and not vim.deep_equal(cur, derived_hl[group]) then
+    return
+  end
+
+  M.hi(group, vim.tbl_extend("force", spec, { explicit = true }))
+  derived_hl[group] = api.nvim_get_hl(0, { name = group, link = true })
+end
+
 -- Derive an inline char-range highlight `target` from `source`'s colours,
 -- used by the `diff1_inline` layout to paint changed/added characters on top
 -- of a paired row (priority-200 extmark). `fg` is dropped so tree-sitter
@@ -483,21 +516,15 @@ end
 -- and `standout` are stripped for the same reason (they swap fg/bg at render
 -- time, which would let the `source` bg paint over the syntax `fg`).
 --
--- Set with `explicit` rather than `default`: a `default` highlight is a no-op
--- once the group exists, which would pin whatever value was derived at the
--- first `setup()` (e.g. from a built-in `DiffAdd` active before the user's
--- colourscheme loaded) and never refresh it on later `ColorScheme` events.
--- `explicit` rebuilds the group from scratch each call so it always tracks
--- the active colourscheme.
+-- Written through `set_derived_hl`, so a user override is kept; see there.
 ---@param source string Source highlight group to derive from.
 ---@param target string Target highlight group to (re)define.
 local function derive_inline_hl(source, target)
   local bg, style = inline_bg_and_style(source)
 
-  M.hi(target, {
+  set_derived_hl(target, {
     bg = bg,
     style = style,
-    explicit = true,
   })
 end
 
@@ -521,14 +548,12 @@ function M.update_diff_hl()
   -- is honoured. Runs AFTER the relink above so the final state is read.
   local del_fg = M.get_fg("DiffviewDiffDelete") or "NONE"
   local del_bg = M.get_bg("DiffviewDiffDelete") or "NONE"
-  -- `explicit` (not `default`) so the group is rebuilt on every `ColorScheme`
-  -- rather than pinned to the value derived at the first `setup()`; see
-  -- `derive_inline_hl` for the full rationale.
-  M.hi("DiffviewDiffDeleteInline", {
+  -- Rebuilt on every `ColorScheme` unless the user has set it; see
+  -- `set_derived_hl`.
+  set_derived_hl("DiffviewDiffDeleteInline", {
     fg = del_fg,
     bg = del_bg,
     style = "strikethrough",
-    explicit = true,
   })
 
   -- `diff1_inline` overlays for changed/added char ranges (priority 200,

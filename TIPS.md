@@ -112,25 +112,24 @@ Common questions, useful patterns, and known compatibility issues.
     they sit on, so give them stronger colours to make changed chars
     stand out. The overleaf groups also derive from `DiffviewDiffAdd`
     and `DiffviewDiffDelete`.
-  - These groups are re-derived on every colourscheme change, so set
-    overrides from a `ColorScheme` autocmd rather than once at startup
-    (a plain `:hi` is overwritten on the next change). Register the
-    autocmd *after* `require("diffview").setup({...})` so it runs
-    after diffview's own rebuild and has the final say:
+  - diffview keeps a value you or your colourscheme set on these
+    groups, before or after `setup()`, and only rebuilds a group that is
+    empty or still holds the value it derived. `:colorscheme` empties
+    every highlight group, though, so also set your overrides from a
+    `ColorScheme` autocmd to keep them across colourscheme changes:
     ```lua
-    require("diffview").setup({...})
-    vim.api.nvim_create_autocmd("ColorScheme", {
-      callback = function()
-        vim.api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#3a4a3a" })
-        vim.api.nvim_set_hl(0, "DiffviewDiffUnifiedDeleteInline", { bg = "#6a2a32" })
-        vim.api.nvim_set_hl(0, "DiffviewDiffAddInline", { bg = "#2e4326" })
-        vim.api.nvim_set_hl(0, "DiffviewDiffDeleteInline", {
-          bg = "#552020",
-          fg = "#ff8080",
-          strikethrough = true,
-        })
-      end,
-    })
+    local function inline_colours()
+      vim.api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#3a4a3a" })
+      vim.api.nvim_set_hl(0, "DiffviewDiffUnifiedDeleteInline", { bg = "#6a2a32" })
+      vim.api.nvim_set_hl(0, "DiffviewDiffAddInline", { bg = "#2e4326" })
+      vim.api.nvim_set_hl(0, "DiffviewDiffDeleteInline", {
+        bg = "#552020",
+        fg = "#ff8080",
+        strikethrough = true,
+      })
+    end
+    inline_colours()
+    vim.api.nvim_create_autocmd("ColorScheme", { callback = inline_colours })
     ```
   - The inline groups do not track later overrides to the groups they
     derive from: their bg is derived only at `setup()` and on each

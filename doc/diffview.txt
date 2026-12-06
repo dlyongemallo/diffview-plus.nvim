@@ -1253,12 +1253,13 @@ view.inline                                     *diffview-config-view.inline*
                       "overleaf" style. Default: `DiffviewDiffAdd`'s `bg`.
                       These three groups drop `fg` so tree-sitter syntax
                       foreground composes through the char-level extmark
-                      instead of being overridden. Override any of them
-                      with a |ColorScheme| autocmd (a plain |:hi| is
-                      overwritten on the next colourscheme change);
-                      register the autocmd after
-                      `require("diffview").setup({...})` so it runs after
-                      diffview's own rebuild.
+                      instead of being overridden. A value you or your
+                      colourscheme set on any of them, before or after
+                      `setup()`, is kept: diffview only rebuilds a group
+                      that is empty or still holds the value it derived.
+                      A colourscheme change still empties every group
+                      (|:hi-clear|), so set overrides from a |ColorScheme|
+                      autocmd to keep them across `:colorscheme`.
                     • `DiffviewDiffDeleteInline` for overleaf-mode
                       deletions (default: `DiffDelete` colours +
                       `strikethrough`; override as above).
