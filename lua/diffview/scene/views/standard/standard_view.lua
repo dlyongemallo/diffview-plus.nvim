@@ -43,6 +43,8 @@ end
 ---@field package _carry_lnum StandardView.CarryLnum? # A line resolved by a caller that knows it better than a diff between the two revisions can. Consumed once, by the next `restore_main_view`.
 ---@field package _set_file_in_flight Future? # Active `_set_file` worker; queued callers await this so `await(set_file)` returns only after the latest pending file is opened.
 ---@field package _set_file_pending FileEntry? # Newest file queued while `_set_file_in_flight` is set; the worker picks it up before terminating.
+---@field package _open_gen? integer # Monotonic generation bumped by `_null_layout` to cancel in-flight opens.
+---@field package _staged_layout? Layout # Incoming layout staged during a cross-class swap so `_null_layout` can cancel it.
 local StandardView = oop.create_class("StandardView", View.__get())
 
 ---Exposed for the file-history walk, whose reads yield the same way the
@@ -575,7 +577,15 @@ end
 
 ---@param self StandardView
 ---@param entry FileEntry
-StandardView.use_entry = async.void(function(self, entry)
+---@param is_cancelled? fun(): boolean
+StandardView.use_entry = async.void(function(self, entry, is_cancelled)
+  local gen = self._open_gen or 0
+  local function entry_cancelled()
+    return swap_cancelled(self)
+      or (self._open_gen or 0) ~= gen
+      or (is_cancelled ~= nil and is_cancelled())
+  end
+
   local layout_key
 
   -- Check Diff1Raw before Diff1 since it's a subclass.
@@ -605,19 +615,13 @@ StandardView.use_entry = async.void(function(self, entry)
 
   if entry.layout.class == self.cur_layout.class then
     self.cur_layout.emitter = entry.layout.emitter
-    await(self.cur_layout:use_entry(entry))
+    await(self.cur_layout:use_entry(entry, entry_cancelled))
 
-    -- Bail if the view closed or the user navigated to a different
-    -- tabpage while `use_entry` was yielded. The caller (the drain
-    -- loop) also re-checks after this returns; the guard here keeps
-    -- any post-await work in the same-class branch from touching
-    -- editor state that no longer belongs to us.
-    --
-    -- Do NOT revert `cur_entry` here: `Layout.use_entry` binds
-    -- `win.file` for the new entry synchronously (before its yield),
-    -- so `cur_layout` is already showing the new file; keeping
-    -- `cur_entry` advanced preserves consistency.
-    if swap_cancelled(self) then
+    -- Bail if the view closed, switched tabpages, or was nulled while
+    -- `use_entry` was yielded. The drain loop also re-checks after this
+    -- returns; the guard here keeps post-await work from touching editor
+    -- state that no longer belongs to this open.
+    if entry_cancelled() then
       return
     end
   else
@@ -638,6 +642,7 @@ StandardView.use_entry = async.void(function(self, entry)
     -- last-window close.
     local new_layout = self:_stage_layout(entry.layout)
     new_layout.emitter = entry.layout.emitter
+    self._staged_layout = new_layout
 
     -- Guard the staging phase: if `use_entry` or `create` errors
     -- part-way through, any windows `create_wins` already made would
@@ -656,37 +661,64 @@ StandardView.use_entry = async.void(function(self, entry)
     -- outgoing layout should stay intact until the user comes back.
     -- Also skips the post-swap `wincmd =` / focus restore, which would
     -- otherwise run against someone else's tabpage.
-    -- Also reverts `self.cur_entry`: neither the cancellation nor the
-    -- error path publishes `new_layout`, so `cur_layout` is still the
-    -- outgoing one and `cur_entry` must follow it, or later actions
-    -- (e.g., `view.cur_entry.layout:files()`) would act on the wrong
-    -- entry.
+    -- Also reverts `self.cur_entry` unless `_null_layout` cleared it:
+    -- neither the cancellation nor the error path publishes `new_layout`,
+    -- so `cur_layout` is still the outgoing one and `cur_entry` must
+    -- follow it, or later actions (e.g., `view.cur_entry.layout:files()`)
+    -- would act on the wrong entry.
     local function stage_cleanup()
+      if self._staged_layout == new_layout then
+        self._staged_layout = nil
+      end
       new_layout:destroy()
       self.layouts[entry.layout.class] = nil
-      self.cur_entry = old_entry
+      if not self.nulled then
+        self.cur_entry = old_entry
+      end
     end
 
     -- Check between `use_entry` and `create`. `Layout.use_entry` on a
     -- cached layout with still-valid windows takes the
     -- `await(open_files())` branch and yields; the pre-`create` guard
-    -- catches a close/tabnew that lands during that yield so
+    -- catches a close/tabnew/null that lands during that yield so
     -- `create()` never runs `pivot_producer` / `create_wins` against
     -- the wrong tabpage. Cancellation is checked before the error
     -- path so a close that races with a `pawait` failure is swallowed
     -- silently (the user asked for the close, not for an error).
-    local ok, err = pawait(new_layout:use_entry(entry))
-    if swap_cancelled(self) then
+    local ok, err = pawait(new_layout:use_entry(entry, entry_cancelled))
+    if entry_cancelled() then
       stage_cleanup()
       return
     end
     if not ok then
       stage_cleanup()
       error(err)
+    end
+
+    -- Load files before creating staged windows so a cancelled swap never
+    -- flashes extra splits while waiting on async VCS fetches.
+    for _, win in ipairs(new_layout.windows) do
+      if win.file and not win.file:is_valid() then
+        local load_ok, load_err = pawait(win.load_file, win)
+        if entry_cancelled() then
+          stage_cleanup()
+          return
+        end
+        if not load_ok then
+          stage_cleanup()
+          error(load_err)
+        end
+      end
+    end
+
+    await(async.scheduler())
+    if entry_cancelled() then
+      stage_cleanup()
+      return
     end
 
     ok, err = pawait(new_layout:create())
-    if swap_cancelled(self) then
+    if entry_cancelled() then
       stage_cleanup()
       return
     end
@@ -695,6 +727,9 @@ StandardView.use_entry = async.void(function(self, entry)
       error(err)
     end
 
+    if self._staged_layout == new_layout then
+      self._staged_layout = nil
+    end
     self.cur_layout = new_layout
     old_layout:destroy()
 
@@ -756,6 +791,10 @@ StandardView._drain_set_file_pending = async.void(function(self)
 
     local target = self._set_file_pending --[[@as FileEntry]]
     self._set_file_pending = nil
+    local gen = self._open_gen or 0
+    local function entry_cancelled()
+      return swap_cancelled(self) or (self._open_gen or 0) ~= gen
+    end
 
     self.panel:render()
     self.panel:redraw()
@@ -764,9 +803,10 @@ StandardView._drain_set_file_pending = async.void(function(self)
     self:_detach_files_for_next(target)
     local cur_entry = self.cur_entry
     self.emitter:emit("file_open_pre", target, cur_entry)
-    self.nulled = false
-
-    await(self:use_entry(target))
+    if not entry_cancelled() then
+      self.nulled = false
+      await(self:use_entry(target, entry_cancelled))
+    end
 
     -- NOTE: Do NOT set foldmethod=manual on these diff windows. The
     -- combination of diff=true and foldmethod=manual triggers a Neovim bug
@@ -784,15 +824,36 @@ StandardView._drain_set_file_pending = async.void(function(self)
       break
     end
 
-    self.emitter:emit("file_open_post", target, cur_entry)
+    -- If `_null_layout` cancelled this target, suppress stale post-open
+    -- hooks without exiting the worker so any target queued afterwards
+    -- is still drained on the next iteration.
+    if not entry_cancelled() then
+      self.emitter:emit("file_open_post", target, cur_entry)
 
-    if not self.cur_entry.opened then
-      self.cur_entry.opened = true
-      DiffviewGlobal.emitter:emit("file_open_new", target)
+      if not entry_cancelled() and self.cur_entry and not self.cur_entry.opened then
+        self.cur_entry.opened = true
+        DiffviewGlobal.emitter:emit("file_open_new", target)
+      end
     end
   end
   self._set_file_in_flight = nil
 end)
+
+---Cancel any in-flight file opens and switch the current layout to the null buffer.
+function StandardView:_null_layout()
+  self._open_gen = (self._open_gen or 0) + 1
+  self._set_file_pending = nil
+  self.nulled = true
+  self.cur_entry = nil
+  if self._staged_layout then
+    self._staged_layout:cancel_open()
+  end
+  if self.cur_layout then
+    self.cur_layout:teardown_render()
+    self.cur_layout:detach_files()
+    self.cur_layout:open_null()
+  end
+end
 
 ---Detach files from the current layout before switching to `next_file`.
 ---Subclasses override when the swap semantics differ (e.g., pinned

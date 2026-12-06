@@ -618,8 +618,8 @@ DiffView.set_file = async.void(function(self, file, focus, highlight)
 
       await(self:_set_file(file))
 
-      if focus then
-        api.nvim_set_current_win(self.cur_layout:get_main_win().id)
+      if focus and not self.nulled and not self.closing:check() and self:is_cur_tabpage() then
+        self.cur_layout:get_main_win():focus()
       end
     end
   end
@@ -1039,6 +1039,8 @@ local update_files_impl = debounce.debounce_trailing(
     -- first init, cur_file identity changed, or buffers were invalidated.
     local needs_reopen = not self.initialized
       or next_file ~= prev_cur_file
+      or next_file ~= self.cur_entry
+      or self.nulled
       or not (self.cur_layout and self.cur_layout:is_valid() and self.cur_layout:is_files_loaded())
 
     if needs_reopen then
@@ -1091,8 +1093,7 @@ function DiffView:file_safeguard()
       cur.layout:detach_files()
     end
 
-    self.cur_layout:open_null()
-    self.nulled = true
+    self:_null_layout()
 
     return true
   end

@@ -140,6 +140,12 @@ function Diff1Inline:_is_active_render(generation)
 end
 
 ---@override
+function Diff1Inline:cancel_open()
+  self._render_generation = (self._render_generation or 0) + 1
+  Layout.cancel_open(self)
+end
+
+---@override
 ---@param self Diff1Inline
 ---@param pivot integer?
 Diff1Inline.create = async.void(function(self, pivot)
@@ -195,8 +201,12 @@ Diff1Inline.create_post = async.void(function(self)
   then
     inline_diff.attach_to_window(self.b.file.bufnr --[[@as integer ]], self.b.id)
   end
+  local generation = self._render_generation
   await(self:open_files())
   vim.opt.equalalways = self.state.save_equalalways
+  if not self:_is_active_render(generation) then
+    return
+  end
   local inline_opt = config.get_config().view.inline or {}
   if inline_opt.deletion_highlight == "full_width" then
     self:_repaint()
@@ -206,7 +216,8 @@ end)
 ---@override
 ---@param self Diff1Inline
 ---@param entry FileEntry
-Diff1Inline.use_entry = async.void(function(self, entry)
+---@param is_cancelled? fun(): boolean
+Diff1Inline.use_entry = async.void(function(self, entry, is_cancelled)
   local src = entry.layout
   assert(src:instanceof(self.class))
   ---@cast src Diff1Inline
@@ -225,11 +236,15 @@ Diff1Inline.use_entry = async.void(function(self, entry)
   if self:is_valid() then
     -- See `_prerender` for rationale.
     await(self:_prerender())
-    if not self:_is_active_render(generation) or not self:is_valid() then
+    if
+      not self:_is_active_render(generation)
+      or (is_cancelled ~= nil and is_cancelled())
+      or not self:is_valid()
+    then
       return
     end
-    await(self:open_files())
-    if not self:_is_active_render(generation) then
+    await(self:open_files(is_cancelled))
+    if not self:_is_active_render(generation) or (is_cancelled ~= nil and is_cancelled()) then
       return
     end
     self:_install_window_hooks()
