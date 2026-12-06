@@ -796,7 +796,8 @@ function GitAdapter:prepare_fh_options(log_options, single_file)
       o.author and { "-E", "--author=" .. o.author } or nil,
       o.grep and { "-E", "--grep=" .. o.grep } or nil,
       o.G and { "-E", "-G" .. o.G } or nil,
-      o.S and { "-S" .. o.S, "--pickaxe-regex" } or nil,
+      o.S and { "-S" .. o.S } or nil,
+      (o.S and o.pickaxe_regex) and { "--pickaxe-regex" } or nil,
       o.after and { "--after=" .. o.after } or nil,
       o.before and { "--before=" .. o.before } or nil
     ),
@@ -1169,6 +1170,7 @@ function GitAdapter:file_history_options(range, paths, argo)
     { "base" },
     { "G" },
     { "S" },
+    { "pickaxe-regex" },
     { "after", "since" },
     { "before", "until" },
   }
@@ -2898,6 +2900,7 @@ GitAdapter.flags = {
       "--right-only",
       "List only the commits on the right side of a symmetric diff"
     ),
+    FlagOption("-P", "--pickaxe-regex", "Treat the -S string as an extended regular expression"),
   },
   ---@type FlagOption[]
   options = {
@@ -2957,7 +2960,7 @@ GitAdapter.flags = {
       prompt_label = "(Extended regular expression)",
     }),
     FlagOption("=S", "-S", "Search occurrences", {
-      prompt_label = "(Extended regular expression)",
+      prompt_label = "(Literal string, or ERE with --pickaxe-regex)",
     }),
     FlagOption("=A", "--after=", "List only commits after a certain date", {
       prompt_label = "(YYYY-mm-dd, YYYY-mm-dd HH:mm:ss)",
@@ -3128,6 +3131,7 @@ function GitAdapter:init_completion()
   self.comp.file_history:put({ "--grep" }, {})
   self.comp.file_history:put({ "-G" }, {})
   self.comp.file_history:put({ "-S" }, {})
+  self.comp.file_history:put({ "--pickaxe-regex" })
   self.comp.file_history:put({ "--after", "--since" }, {})
   self.comp.file_history:put({ "--before", "--until" }, {})
   self.comp.file_history:put({ "--rename-threshold" }, {})
