@@ -5,6 +5,55 @@ CHANGELOG
 
 NOTE: Breaking changes and notable feature additions are listed here.
 
+                                                *diffview.changelog-connector-ribbons*
+
+Opt-in connector ribbons draw coloured curves in a narrow divider between
+adjacent side-by-side diff panes (`diff2_horizontal*`, `diff3_horizontal`,
+`diff3_mixed`, `diff4_mixed`), with matching `number_hl_group` line-number
+gutter tints and thin `underdouble` anchor underlines at 0-line
+insertion/deletion sides. See |diffview-config-view.connector_ribbons|.
+
+Five rendering styles are available via `view.connector_ribbons.style`:
+`"halfblock"` (universal 1x2 half-blocks, the current default),
+`"sextant"` (2x3 Legacy Computing sextants), `"wedge"` (Legacy Computing
+smooth diagonals, rendered as native anti-aliased vectors in Kitty,
+Ghostty, WezTerm, Foot, Windows Terminal, Contour, and Konsole 24+),
+`"kitty"` (pixel-accurate cubic Bézier S-curves via the Kitty Graphics
+Protocol on Neovim 0.12+, on a direct TTY or through `tmux` 3.3+ with
+`allow-passthrough`), and `"auto"` (prefers `"kitty"`, then `"wedge"`,
+then `"halfblock"` based on capability probes).
+
+Live-toggle on the current view with |:DiffviewToggleRibbons| or
+|diffview-actions-toggle_connector_ribbons|. While a ribbon layout is
+active, `filler` and any `linematch:*` entries are temporarily stripped
+from the global |'diffopt'|; the original value is restored on tab leave,
+layout change, toggle off, or view close.
+
+Enable with: >lua
+        require("diffview").setup({
+          view = {
+            connector_ribbons = {
+              enabled = true,
+              -- style = "auto",  -- or "halfblock", "sextant", "wedge", "kitty".
+              -- width = 3,       -- 1 to 12 columns.
+            },
+          },
+        })
+<
+This feature is experimental. The default `style`, the set of supported
+rendering styles, and other defaults under
+|diffview-config-view.connector_ribbons| may still change based on user
+feedback.
+
+Connector-ribbon windows (the narrow backing split between adjacent diff
+panes when `width >= 3`, and the overlay float that paints the S-curve)
+carry `filetype = "DiffviewConnector"` as a stable public contract.
+Window-picker plugins, statusline window-number components, and absolute
+`[count]<C-w>w`-style mappings that treat every window as navigable can
+filter on this filetype to keep ribbons from occupying a numeric slot.
+Relative `<C-w>w`/`<C-w>h`/`<C-w>l` sweeps pass through the divider
+automatically via a `WinEnter` bounce to the adjacent diff pane.
+
                                                 *diffview.changelog-pickaxe-regex*
 
 `:DiffviewFileHistory -S<string>` now matches `<string>` literally by default,
