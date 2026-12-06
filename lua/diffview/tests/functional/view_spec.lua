@@ -117,6 +117,145 @@ describe("diffview.scene.view", function()
       view_mod._test.restore_diffopt(view_b)
       assert.are.same(baseline, vim.opt.diffopt:get())
     end)
+
+    it("preserves mid-session manual diffopt edits to unrelated flags on restore", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff" }
+      config.setup({ diffopt = { algorithm = "histogram", linematch = 60 } })
+
+      local view = View({ default_layout = {} })
+      view_mod._test.apply_diffopt(view)
+
+      -- User toggles unrelated flags mid-session (e.g., `:set diffopt+=iwhite`).
+      vim.opt.diffopt:append("iwhite")
+      vim.opt.diffopt:remove("filler")
+
+      view_mod._test.restore_diffopt(view)
+      local opts = vim.opt.diffopt:get()
+      assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
+      assert.is_false(vim.tbl_contains(opts, "linematch:60"))
+      assert.is_true(vim.tbl_contains(opts, "iwhite"))
+      assert.is_false(vim.tbl_contains(opts, "filler"))
+    end)
+
+    it("respects mid-session manual overrides of configured keys on restore", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:30" }
+      config.setup({ diffopt = { algorithm = "histogram", linematch = 60 } })
+
+      local view = View({ default_layout = {} })
+      view_mod._test.apply_diffopt(view)
+
+      -- User manually changes `algorithm` mid-session, leaving `linematch` untouched.
+      vim.opt.diffopt:remove("algorithm:histogram")
+      vim.opt.diffopt:append("algorithm:patience")
+
+      view_mod._test.restore_diffopt(view)
+      local opts = vim.opt.diffopt:get()
+      assert.is_true(vim.tbl_contains(opts, "algorithm:patience"))
+      assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
+      assert.is_true(vim.tbl_contains(opts, "linematch:30"))
+      assert.is_false(vim.tbl_contains(opts, "linematch:60"))
+    end)
+
+    it("removes temporary prefix overrides when user appends manual alternatives", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:30" }
+      config.setup({
+        diffopt = { algorithm = "histogram", context = 3, linematch = 60 },
+      })
+
+      local view = View({ default_layout = {} })
+      view_mod._test.apply_diffopt(view)
+
+      -- User appends alternatives without first removing Diffview's entries
+      -- (e.g., `:set diffopt+=algorithm:patience`).
+      vim.opt.diffopt:append({ "algorithm:patience", "context:5", "linematch:80" })
+
+      view_mod._test.restore_diffopt(view)
+      local opts = vim.opt.diffopt:get()
+      assert.is_true(vim.tbl_contains(opts, "algorithm:patience"))
+      assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
+      assert.is_true(vim.tbl_contains(opts, "context:5"))
+      assert.is_false(vim.tbl_contains(opts, "context:3"))
+      assert.is_true(vim.tbl_contains(opts, "linematch:80"))
+      assert.is_false(vim.tbl_contains(opts, "linematch:60"))
+      assert.is_false(vim.tbl_contains(opts, "linematch:30"))
+
+      -- Removing the manual entries afterward must not expose leaked Diffview overrides.
+      vim.opt.diffopt:remove({ "algorithm:patience", "context:5", "linematch:80" })
+      opts = vim.opt.diffopt:get()
+      assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
+      assert.is_false(vim.tbl_contains(opts, "context:3"))
+      assert.is_false(vim.tbl_contains(opts, "linematch:60"))
+    end)
+
+    it("restores all duplicate baseline prefix entries after an unrelated edit", function()
+      vim.opt.diffopt = { "internal", "filler", "context:3", "context:9" }
+      config.setup({ diffopt = { context = 60 } })
+
+      local view = View({ default_layout = {} })
+      view_mod._test.apply_diffopt(view)
+
+      vim.opt.diffopt:append("icase")
+
+      view_mod._test.restore_diffopt(view)
+      local opts = vim.opt.diffopt:get()
+      assert.is_false(vim.tbl_contains(opts, "context:60"))
+      assert.is_true(vim.tbl_contains(opts, "icase"))
+
+      local context_entries = vim.tbl_filter(function(v)
+        return v:match("^context:") ~= nil
+      end, opts)
+      assert.are.same({ "context:3", "context:9" }, context_entries)
+    end)
+
+    it("preserves mid-session edits even across repeated apply_diffopt calls", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff" }
+      config.setup({ diffopt = { algorithm = "histogram" } })
+
+      local view = View({ default_layout = {} })
+      view_mod._test.apply_diffopt(view)
+      vim.opt.diffopt:append("icase")
+      view_mod._test.apply_diffopt(view)
+
+      view_mod._test.restore_diffopt(view)
+      local opts = vim.opt.diffopt:get()
+      assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
+      assert.is_true(vim.tbl_contains(opts, "icase"))
+    end)
+
+    it("preserves manual edits to configured keys across repeated apply_diffopt calls", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:30" }
+      config.setup({
+        diffopt = { algorithm = "histogram", context = 3, linematch = 60, iwhite = true },
+      })
+
+      local view = View({ default_layout = {} })
+      view_mod._test.apply_diffopt(view)
+
+      -- Replace `algorithm`, append an alternative `context`, and remove `iwhite`,
+      -- leaving `linematch` untouched.
+      vim.opt.diffopt:remove({ "algorithm:histogram", "iwhite" })
+      vim.opt.diffopt:append({ "algorithm:patience", "context:5" })
+
+      -- Reapplying on the same view must not overwrite the user's manual edits.
+      view_mod._test.apply_diffopt(view)
+      local opts = vim.opt.diffopt:get()
+      assert.is_true(vim.tbl_contains(opts, "algorithm:patience"))
+      assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
+      assert.is_true(vim.tbl_contains(opts, "context:5"))
+      assert.is_false(vim.tbl_contains(opts, "iwhite"))
+      assert.is_true(vim.tbl_contains(opts, "linematch:60"))
+
+      -- Restoring preserves the manual edits and restores untouched keys.
+      view_mod._test.restore_diffopt(view)
+      opts = vim.opt.diffopt:get()
+      assert.is_true(vim.tbl_contains(opts, "algorithm:patience"))
+      assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
+      assert.is_true(vim.tbl_contains(opts, "context:5"))
+      assert.is_false(vim.tbl_contains(opts, "context:3"))
+      assert.is_false(vim.tbl_contains(opts, "iwhite"))
+      assert.is_true(vim.tbl_contains(opts, "linematch:30"))
+      assert.is_false(vim.tbl_contains(opts, "linematch:60"))
+    end)
   end)
 
   describe("diffopt linematch override", function()
