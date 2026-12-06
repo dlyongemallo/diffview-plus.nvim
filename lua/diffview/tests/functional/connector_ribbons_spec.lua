@@ -1,0 +1,1867 @@
+local async = require("diffview.async")
+local config = require("diffview.config")
+local connector_ribbons = require("diffview.scene.connector_ribbons")
+local session = require("diffview.session")
+local view_mod = require("diffview.scene.view")
+local Diff1 = require("diffview.scene.layouts.diff_1").Diff1
+local Diff2Hor = require("diffview.scene.layouts.diff_2_hor").Diff2Hor
+local Diff2HorPinned = require("diffview.scene.layouts.diff_2_hor_pinned").Diff2HorPinned
+local Diff2Ver = require("diffview.scene.layouts.diff_2_ver").Diff2Ver
+local Diff3Hor = require("diffview.scene.layouts.diff_3_hor").Diff3Hor
+local Diff3Mixed = require("diffview.scene.layouts.diff_3_mixed").Diff3Mixed
+local Diff4Mixed = require("diffview.scene.layouts.diff_4_mixed").Diff4Mixed
+
+local api = vim.api
+local eq = assert.are.equal
+local rt = connector_ribbons._test
+local noop_async = async.void(function() end)
+
+---Create a scratch buffer populated with `lines`.
+---@param lines string[]
+---@return integer
+local function make_buf(lines)
+  local buf = api.nvim_create_buf(false, true)
+  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  return buf
+end
+
+---Open a fresh isolated tabpage, returning its tab ID and starting window.
+---@return integer tabpage
+---@return integer win
+local function open_scratch_tab()
+  vim.cmd("tabnew")
+  return api.nvim_get_current_tabpage(), api.nvim_get_current_win()
+end
+
+---Close `tabpage` safely if still valid.
+---@param tabpage integer
+local function close_tab(tabpage)
+  if tabpage and api.nvim_tabpage_is_valid(tabpage) then
+    if #api.nvim_list_tabpages() == 1 then
+      vim.cmd("tabnew")
+    end
+    local nr = api.nvim_tabpage_get_number(tabpage)
+    pcall(vim.cmd, "tabclose! " .. nr)
+  end
+end
+
+describe("diffview.scene.connector_ribbons", function()
+  local saved_diffopt
+
+  before_each(function()
+    saved_diffopt = vim.o.diffopt
+    config.setup({})
+    rt.clear_hl_cache()
+  end)
+
+  after_each(function()
+    vim.o.diffopt = saved_diffopt
+    config.setup({})
+  end)
+
+  describe("config validation", function()
+    it("defaults to disabled halfblock ribbons with width 3", function()
+      local conf = config.get_config().view.connector_ribbons
+      eq(false, conf.enabled)
+      eq("halfblock", conf.style)
+      eq(3, conf.width)
+    end)
+
+    it("accepts valid enabled, style, and width overrides", function()
+      config.setup({
+        view = {
+          connector_ribbons = {
+            enabled = true,
+            style = "sextant",
+            width = 6,
+          },
+        },
+      })
+      local conf = config.get_config().view.connector_ribbons
+      eq(true, conf.enabled)
+      eq("sextant", conf.style)
+      eq(6, conf.width)
+    end)
+
+    it("falls back to defaults on invalid style, out-of-range width, or non-table", function()
+      local orig_notify = vim.notify
+      vim.notify = function() end
+      local ok, err = pcall(function()
+        config.setup({
+          view = {
+            connector_ribbons = {
+              enabled = "bogus",
+              style = "braille",
+              width = 99,
+            },
+          },
+        })
+        local conf = config.get_config().view.connector_ribbons
+        eq(false, conf.enabled)
+        eq("halfblock", conf.style)
+        eq(3, conf.width)
+
+        config.setup({ view = { connector_ribbons = true } })
+        conf = config.get_config().view.connector_ribbons
+        eq(false, conf.enabled)
+        eq("halfblock", conf.style)
+        eq(3, conf.width)
+      end)
+      vim.notify = orig_notify
+      assert.is_true(ok, err)
+    end)
+
+    it("warns when both view.connector_ribbons.enabled and diffopt.filler are set", function()
+      local warnings = {}
+      local orig_notify = vim.notify
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+      local ok, err = pcall(function()
+        config.setup({
+          diffopt = { filler = true },
+          view = { connector_ribbons = { enabled = true } },
+        })
+      end)
+      vim.notify = orig_notify
+      assert.is_true(ok, err)
+      eq(1, #warnings)
+      assert.is_truthy(warnings[1]:find("filler", 1, true))
+    end)
+  end)
+
+  describe("diffopt parsing", function()
+    it("forwards flags, algorithm, linematch, and explicit indent-heuristic", function()
+      local opts = rt.parse_diffopt("internal,filler,iwhite,iblank,algorithm:patience,linematch:60")
+      eq("indices", opts.result_type)
+      eq(false, opts.indent_heuristic)
+      eq(true, opts.ignore_whitespace_change)
+      eq(true, opts.ignore_blank_lines)
+      eq("patience", opts.algorithm)
+      eq(60, opts.linematch)
+
+      local opts2, icase2 = rt.parse_diffopt("internal,indent-heuristic,iwhiteall,iwhiteeol,icase")
+      eq(true, opts2.indent_heuristic)
+      eq(true, opts2.ignore_whitespace)
+      eq(true, opts2.ignore_whitespace_change_at_eol)
+      eq(true, icase2)
+      assert.is_nil(opts2.linematch)
+    end)
+  end)
+
+  describe("hunk computation", function()
+    it("computes 2-way pure additions, pure deletions, and equal changes", function()
+      local a = { "one", "two", "three", "four" }
+      local b = { "one", "TWO", "three", "added1", "added2", "four" }
+      local res = rt.compute_hunks_from_lines({ a, b }, { { 1, 2 } }, { result_type = "indices" })
+      eq(1, #res)
+      eq(2, #res[1])
+
+      eq("change", res[1][1].kind)
+      eq(2, res[1][1].left_start)
+      eq(1, res[1][1].left_count)
+      eq(2, res[1][1].right_start)
+      eq(1, res[1][1].right_count)
+
+      eq("add", res[1][2].kind)
+      eq(3, res[1][2].left_start)
+      eq(0, res[1][2].left_count)
+      eq(4, res[1][2].right_start)
+      eq(2, res[1][2].right_count)
+    end)
+
+    it("splits unequal 2-way changes into change plus add/delete to match Neovim highlights", function()
+      local a = { "keep", "old1", "keep2" }
+      local b = { "keep", "new1", "new2", "new3", "keep2" }
+      local res = rt.compute_hunks_from_lines({ a, b }, { { 1, 2 } }, { result_type = "indices" })
+      eq(2, #res[1])
+      eq("change", res[1][1].kind)
+      eq(1, res[1][1].left_count)
+      eq(1, res[1][1].right_count)
+      eq("add", res[1][2].kind)
+      eq(0, res[1][2].left_count)
+      eq(2, res[1][2].right_count)
+    end)
+
+    it("merges overlapping 3-way blocks consistently with Neovim diff mode", function()
+      local ours = { "a", "b", "c", "d" }
+      local base = { "a", "B1", "B2", "c", "d" }
+      local theirs = { "a", "b", "C1", "d" }
+      local res = rt.compute_hunks_from_lines(
+        { ours, base, theirs },
+        { { 1, 2 }, { 2, 3 } },
+        { result_type = "indices" }
+      )
+      eq(2, #res)
+      assert.is_true(#res[1] >= 1)
+      assert.is_true(#res[2] >= 1)
+    end)
+
+    it("emits an add band when two buffers share lines added relative to a third", function()
+      local a = { "x", "y" }
+      local b = { "x", "shared", "y" }
+      local c = { "x", "shared", "y" }
+      local res = rt.compute_hunks_from_lines(
+        { a, b, c },
+        { { 1, 2 }, { 2, 3 } },
+        { result_type = "indices" }
+      )
+      eq(1, #res[2])
+      eq("add", res[2][1].kind)
+      eq(2, res[2][1].left_start)
+      eq(1, res[2][1].left_count)
+      eq(2, res[2][1].right_start)
+      eq(1, res[2][1].right_count)
+    end)
+
+    it("preserves linematch alignment boundaries for a leading insertion within a changed block", function()
+      local a = { "hello 1", "hello 2", "hello 3" }
+      local b = { "prefix", "hello 1!", "hello 2!", "hello 3!" }
+      local opts = rt.parse_diffopt("internal,linematch:60")
+      local res = rt.compute_hunks_from_lines({ a, b }, { { 1, 2 } }, opts, false)
+      eq(2, #res[1])
+      eq("add", res[1][1].kind)
+      eq(0, res[1][1].left_count)
+      eq(1, res[1][1].right_start)
+      eq(1, res[1][1].right_count)
+      eq("change", res[1][2].kind)
+      eq(1, res[1][2].left_start)
+      eq(3, res[1][2].left_count)
+      eq(2, res[1][2].right_start)
+      eq(3, res[1][2].right_count)
+
+      -- Multi-buffer (3-way) preserves the same leading-insertion boundary too.
+      local res3 = rt.compute_hunks_from_lines({ a, b, a }, { { 1, 2 }, { 2, 3 } }, opts, false)
+      eq(2, #res3[1])
+      eq("add", res3[1][1].kind)
+      eq(1, res3[1][1].right_start)
+      eq(1, res3[1][1].right_count)
+      eq("change", res3[1][2].kind)
+      eq(2, res3[1][2].right_start)
+      eq(3, res3[1][2].right_count)
+    end)
+
+    it("preserves linematch alignment with three and four distinct sides", function()
+      local a = { "hello 1", "hello 2", "hello 3" }
+      local b = { "prefix", "hello 1!", "hello 2!", "hello 3!" }
+      local c = { "hello 1?", "hello 2?", "hello 3?" }
+      local d = { "hello 1#", "hello 2#", "hello 3#" }
+      local opts = rt.parse_diffopt("internal,closeoff,linematch:60")
+
+      local res3 = rt.compute_hunks_from_lines({ a, b, c }, { { 1, 2 }, { 2, 3 } }, opts, false)
+      -- Pair (a, b): `prefix` is added at line 1, `hello 1..3` align as change.
+      eq(2, #res3[1])
+      eq("add", res3[1][1].kind)
+      eq(0, res3[1][1].left_count)
+      eq(1, res3[1][1].right_start)
+      eq(1, res3[1][1].right_count)
+      eq("change", res3[1][2].kind)
+      eq(1, res3[1][2].left_start)
+      eq(3, res3[1][2].left_count)
+      eq(2, res3[1][2].right_start)
+      eq(3, res3[1][2].right_count)
+
+      -- Pair (b, c): `prefix` is deleted from b, `hello 1!..3!` align with `hello 1?..3?`.
+      eq(2, #res3[2])
+      eq("delete", res3[2][1].kind)
+      eq(1, res3[2][1].left_start)
+      eq(1, res3[2][1].left_count)
+      eq(0, res3[2][1].right_count)
+      eq("change", res3[2][2].kind)
+      eq(2, res3[2][2].left_start)
+      eq(3, res3[2][2].left_count)
+      eq(1, res3[2][2].right_start)
+      eq(3, res3[2][2].right_count)
+
+      -- Verify against live Neovim 3-way diff highlights (`prefix` = DiffAdd).
+      local tab = open_scratch_tab()
+      vim.opt.diffopt = { "internal", "closeoff", "linematch:60" }
+      local w1 = api.nvim_get_current_win()
+      local b1 = make_buf(a)
+      api.nvim_win_set_buf(w1, b1)
+      vim.cmd("vsplit")
+      local w2 = api.nvim_get_current_win()
+      local b2 = make_buf(b)
+      api.nvim_win_set_buf(w2, b2)
+      vim.cmd("vsplit")
+      local w3 = api.nvim_get_current_win()
+      local b3 = make_buf(c)
+      api.nvim_win_set_buf(w3, b3)
+      for _, w in ipairs({ w1, w2, w3 }) do
+        api.nvim_win_call(w, function()
+          vim.cmd("diffthis")
+        end)
+      end
+      vim.cmd("diffupdate")
+      api.nvim_win_call(w2, function()
+        eq("DiffAdd", vim.fn.synIDattr(vim.fn.diff_hlID(1, 1), "name"))
+        eq("DiffChange", vim.fn.synIDattr(vim.fn.diff_hlID(2, 1), "name"))
+        eq("DiffChange", vim.fn.synIDattr(vim.fn.diff_hlID(4, 1), "name"))
+      end)
+      close_tab(tab)
+
+      -- 4 distinct sides also preserve the leading insertion boundary.
+      local res4 = rt.compute_hunks_from_lines(
+        { a, b, c, d },
+        { { 1, 2 }, { 2, 3 }, { 3, 4 } },
+        opts,
+        false
+      )
+      eq(2, #res4[1])
+      eq("add", res4[1][1].kind)
+      eq(1, res4[1][1].right_start)
+      eq(1, res4[1][1].right_count)
+      eq("change", res4[1][2].kind)
+      eq(2, res4[1][2].right_start)
+      eq(3, res4[1][2].right_count)
+    end)
+
+    it("merges adjacent changes from different buffers in 3-way diffs to match Neovim diff blocks", function()
+      local b1 = { "one", "two", "three" }
+      local b2 = { "one", "TWO", "three" }
+      local b3 = { "two", "three" }
+      local opts = rt.parse_diffopt("internal,closeoff")
+      local res = rt.compute_hunks_from_lines({ b1, b2, b3 }, { { 1, 2 }, { 2, 3 } }, opts, false)
+
+      -- Lines 1..2 merge into one changed region across all three buffers.
+      eq(1, #res[1])
+      eq("change", res[1][1].kind)
+      eq(1, res[1][1].left_start)
+      eq(2, res[1][1].left_count)
+      eq(1, res[1][1].right_start)
+      eq(2, res[1][1].right_count)
+
+      eq(1, #res[2])
+      eq("change", res[2][1].kind)
+      eq(1, res[2][1].left_start)
+      eq(2, res[2][1].left_count)
+      eq(1, res[2][1].right_start)
+      eq(1, res[2][1].right_count)
+    end)
+
+    it("merges transitive 3-way chains when another buffer bridges ranges from the same source", function()
+      local b1 = { "ee", "ff" }
+      local b2 = { "aa", "ee" }
+      local b3 = { "ff" }
+      local opts = rt.parse_diffopt("internal,closeoff")
+      local res = rt.compute_hunks_from_lines({ b1, b2, b3 }, { { 1, 2 }, { 2, 3 } }, opts, false)
+
+      eq(1, #res[1])
+      eq("change", res[1][1].kind)
+      eq(1, res[1][1].left_start)
+      eq(2, res[1][1].left_count)
+      eq(1, res[1][1].right_start)
+      eq(2, res[1][1].right_count)
+
+      eq(1, #res[2])
+      eq("change", res[2][1].kind)
+      eq(1, res[2][1].left_start)
+      eq(2, res[2][1].left_count)
+      eq(1, res[2][1].right_start)
+      eq(1, res[2][1].right_count)
+    end)
+
+    it("matches Neovim diff.c incremental EOF-clamped 3-way block boundaries", function()
+      local a = { "cc", "bb", "aa" }
+      local b = { "ff" }
+      local c = { "dd", "cc", "aa" }
+
+      -- Without `linematch`: `a` has 2 changed + 1 deleted, `b` has 1 changed,
+      -- and `c` line 3 (`aa`) falls outside Neovim's diff block.
+      local opts_plain = rt.parse_diffopt("internal,closeoff")
+      local res = rt.compute_hunks_from_lines({ a, b, c }, { { 1, 2 }, { 2, 3 } }, opts_plain, false)
+
+      eq(2, #res[1])
+      eq("change", res[1][1].kind)
+      eq(1, res[1][1].left_start)
+      eq(2, res[1][1].left_count)
+      eq(1, res[1][1].right_start)
+      eq(1, res[1][1].right_count)
+
+      eq("delete", res[1][2].kind)
+      eq(3, res[1][2].left_start)
+      eq(1, res[1][2].left_count)
+      eq(0, res[1][2].right_count)
+
+      eq(1, #res[2])
+      eq("change", res[2][1].kind)
+      eq(1, res[2][1].left_start)
+      eq(1, res[2][1].left_count)
+      eq(1, res[2][1].right_start)
+      eq(2, res[2][1].right_count)
+
+      -- With `linematch:40`: `c` line 3 (`aa`) is still excluded, while within
+      -- the block `b[1]` (`ff`) aligns with `c[1]` (`dd`) and `a[1]` (`cc`)
+      -- aligns with `c[2]` (`cc`), matching Neovim's `linematch` sub-blocks.
+      local opts_lm = rt.parse_diffopt("internal,closeoff,linematch:40")
+      local res_lm = rt.compute_hunks_from_lines({ a, b, c }, { { 1, 2 }, { 2, 3 } }, opts_lm, false)
+      eq("change", res_lm[2][1].kind)
+      eq(1, res_lm[2][1].left_start)
+      eq(1, res_lm[2][1].left_count)
+      eq(1, res_lm[2][1].right_start)
+      eq(1, res_lm[2][1].right_count)
+      eq("add", res_lm[2][2].kind)
+      eq(2, res_lm[2][2].right_start)
+      eq(1, res_lm[2][2].right_count)
+    end)
+
+    it("preserves multi-buffer ranges across insertion-then-deletion hunks without EOF erasure", function()
+      local a = { "a", "b", "c" }
+      local b = { "x" }
+      local c = { "z", "a" }
+
+      -- Without `linematch`: Neovim highlights both lines of `c` as changed.
+      local opts_plain = rt.parse_diffopt("internal,closeoff")
+      local res = rt.compute_hunks_from_lines({ a, b, c }, { { 1, 2 }, { 2, 3 } }, opts_plain, false)
+      eq(1, #res[2])
+      eq("change", res[2][1].kind)
+      eq(1, res[2][1].left_start)
+      eq(1, res[2][1].left_count)
+      eq(1, res[2][1].right_start)
+      eq(2, res[2][1].right_count)
+
+      -- With `linematch:60`: `b[1]` aligns with `c[1]`, and `a[1]` aligns with `c[2]`.
+      local opts_lm = rt.parse_diffopt("internal,closeoff,linematch:60")
+      local res_lm = rt.compute_hunks_from_lines({ a, b, c }, { { 1, 2 }, { 2, 3 } }, opts_lm, false)
+      eq(2, #res_lm[2])
+      eq("change", res_lm[2][1].kind)
+      eq(1, res_lm[2][1].left_start)
+      eq(1, res_lm[2][1].left_count)
+      eq(1, res_lm[2][1].right_start)
+      eq(1, res_lm[2][1].right_count)
+      eq("add", res_lm[2][2].kind)
+      eq(2, res_lm[2][2].right_start)
+      eq(1, res_lm[2][2].right_count)
+    end)
+
+    it("matches Neovim 3-way linematch alignment when two sides share a char and the third is disjoint", function()
+      local a = { "ay", "ay" }
+      local b = { "bx", "bx" }
+      local c = { "cx" }
+      local opts = rt.parse_diffopt("internal,closeoff,linematch:60")
+
+      local res = rt.compute_hunks_from_lines({ a, b, c }, { { 1, 2 }, { 2, 3 } }, opts, false)
+      -- Row 1: `b[1]` vs `c[1]` (`DiffText` on `b[1]` -> change); Row 2: `a[1]`
+      -- alone (`DiffAdd` on `a[1]` -> delete vs b); Row 3: `a[2]` vs `b[2]` (change).
+      eq(3, #res[1])
+      eq("change", res[1][1].kind)
+      eq(0, res[1][1].left_count)
+      eq(1, res[1][1].right_start)
+      eq(1, res[1][1].right_count)
+      eq("delete", res[1][2].kind)
+      eq(1, res[1][2].left_start)
+      eq(1, res[1][2].left_count)
+      eq("change", res[1][3].kind)
+      eq(2, res[1][3].left_start)
+      eq(1, res[1][3].left_count)
+      eq(2, res[1][3].right_start)
+      eq(1, res[1][3].right_count)
+
+      -- Verify against live Neovim 3-way diff highlights (`a[1]` = DiffAdd, `a[2]` = DiffText).
+      local tab = open_scratch_tab()
+      vim.opt.diffopt = { "internal", "closeoff", "linematch:60" }
+      local w1 = api.nvim_get_current_win()
+      api.nvim_win_set_buf(w1, make_buf(a))
+      vim.cmd("vsplit")
+      local w2 = api.nvim_get_current_win()
+      api.nvim_win_set_buf(w2, make_buf(b))
+      vim.cmd("vsplit")
+      local w3 = api.nvim_get_current_win()
+      api.nvim_win_set_buf(w3, make_buf(c))
+      for _, w in ipairs({ w1, w2, w3 }) do
+        api.nvim_win_call(w, function()
+          vim.cmd("diffthis")
+        end)
+      end
+      vim.cmd("diffupdate")
+      api.nvim_win_call(w1, function()
+        eq("DiffAdd", vim.fn.synIDattr(vim.fn.diff_hlID(1, 1), "name"))
+        eq("DiffText", vim.fn.synIDattr(vim.fn.diff_hlID(2, 1), "name"))
+      end)
+      close_tab(tab)
+    end)
+
+    it("honours icase in diffopt so case-only differences produce no ribbons", function()
+      local a = { "Hello", "World" }
+      local b = { "hello", "WORLD" }
+      local opts, icase = rt.parse_diffopt("internal,icase")
+      eq(true, icase)
+      local res = rt.compute_hunks_from_lines({ a, b }, { { 1, 2 } }, opts, icase)
+      eq(0, #res[1])
+      local res3 = rt.compute_hunks_from_lines({ a, b, a }, { { 1, 2 }, { 2, 3 } }, opts, icase)
+      eq(0, #res3[1])
+      eq(0, #res3[2])
+    end)
+  end)
+
+  describe("sextant lookup", function()
+    it("maps all 64 6-bit masks to unique valid characters including standard block exceptions", function()
+      eq(" ", rt.sextant_char(0))
+      eq("▌", rt.sextant_char(21))
+      eq("▐", rt.sextant_char(42))
+      eq("█", rt.sextant_char(63))
+
+      local seen = {}
+      for m = 0, 63 do
+        local ch = rt.sextant_char(m)
+        assert.is_true(#ch > 0)
+        assert.is_nil(seen[ch], "duplicate sextant char at mask " .. m)
+        seen[ch] = m
+      end
+    end)
+  end)
+
+  describe("rasterisation", function()
+    local palette = {
+      add = { gui = 0x22aa44 },
+      delete = { gui = 0xcc3333 },
+      change = { gui = 0x3366cc },
+    }
+
+    it("produces blank lines and no highlights when there are no ribbons", function()
+      for _, style in ipairs({ "halfblock", "sextant" }) do
+        local lines, hls = rt.rasterize({}, 4, 5, palette, style)
+        eq(5, #lines)
+        eq("    ", lines[1])
+        eq(0, #hls)
+      end
+    end)
+
+    it("fills a flat change ribbon across every column in both styles", function()
+      local ribbons = {
+        { kind = "change", left_top = 1, left_bottom = 3, right_top = 1, right_bottom = 3 },
+      }
+      for _, style in ipairs({ "halfblock", "sextant" }) do
+        local lines, hls = rt.rasterize(ribbons, 4, 5, palette, style)
+        eq("    ", lines[1])
+        eq("████", lines[2])
+        eq("████", lines[3])
+        eq("    ", lines[4])
+        eq(2, #hls)
+      end
+    end)
+
+    it("tapers BOF additions visibly at row 0 without vanishing", function()
+      local ribbons = {
+        { kind = "add", left_top = 0, left_bottom = 0, right_top = 0, right_bottom = 3 },
+      }
+      for _, style in ipairs({ "halfblock", "sextant" }) do
+        local lines, hls = rt.rasterize(ribbons, 4, 5, palette, style)
+        assert.is_not.equal("    ", lines[1])
+        assert.is_true(#hls >= 3)
+      end
+    end)
+
+    it("preserves negative off-screen gap endpoints instead of snapping them onto row 0", function()
+      local ribbons = {
+        { kind = "add", left_top = -4, left_bottom = -4, right_top = -4, right_bottom = 4 },
+      }
+      for _, style in ipairs({ "halfblock", "sextant" }) do
+        local lines = rt.rasterize(ribbons, 4, 5, palette, style)
+        -- Leftmost column of row 0 must stay blank because the left gap is 4
+        -- rows above the viewport; right columns still show the visible slope.
+        eq(" ", lines[1]:sub(1, 1))
+        assert.is_true(#lines[1]:gsub(" ", "") > 0)
+      end
+    end)
+
+    it("preserves transparent background on partially filled halfblock cells and blends touching colours", function()
+      -- One halfblock-row addition sitting directly above a change ribbon on the same row.
+      local ribbons = {
+        { kind = "add", left_top = 0, left_bottom = 0, right_top = 0, right_bottom = 0.5 },
+        { kind = "change", left_top = 0.5, left_bottom = 1, right_top = 0.5, right_bottom = 1 },
+      }
+      local lines, hls = rt.rasterize(ribbons, 3, 2, palette, "halfblock")
+      eq("▀▀▀", lines[1])
+      eq(1, #hls)
+      local hl = api.nvim_get_hl(0, { name = hls[1][4], link = false })
+      eq(0x22aa44, hl.fg)
+      eq(0x3366cc, hl.bg)
+
+      -- Single half-filled cell keeps `bg` unset (transparent).
+      local partial = {
+        { kind = "add", left_top = 0, left_bottom = 0, right_top = 0, right_bottom = 0.5 },
+      }
+      local _, phls = rt.rasterize(partial, 3, 2, palette, "halfblock")
+      assert.is_true(#phls >= 1)
+      local phl = api.nvim_get_hl(0, { name = phls[1][4], link = false })
+      eq(0x22aa44, phl.fg)
+      assert.is_nil(phl.bg)
+    end)
+
+    it("falls back to single-column solid cells when ambiwidth=double makes block glyphs double-width", function()
+      local saved_ambi = vim.o.ambiwidth
+      local ok, err = pcall(function()
+        vim.o.ambiwidth = "double"
+        local ribbons = {
+          { kind = "change", left_top = 1, left_bottom = 3, right_top = 1, right_bottom = 3 },
+        }
+        for _, style in ipairs({ "halfblock", "sextant" }) do
+          eq("block", rt.effective_raster_style(style))
+          local lines, hls = rt.rasterize(ribbons, 4, 5, palette, style)
+          eq(5, #lines)
+          for _, line in ipairs(lines) do
+            eq(4, vim.fn.strdisplaywidth(line))
+          end
+          eq(2, #hls)
+          local hl = api.nvim_get_hl(0, { name = hls[1][4], link = false })
+          eq(0x3366cc, hl.bg)
+        end
+      end)
+      vim.o.ambiwidth = saved_ambi
+      assert.is_true(ok, err)
+    end)
+  end)
+
+  describe("winhighlight palette resolution", function()
+    it("follows window-local winhighlight remaps (e.g., enhanced_diff_hl)", function()
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x11aa22 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x2244aa })
+      api.nvim_set_hl(0, "DiffviewTestRed", { bg = 0xcc2222 })
+      vim.wo[win_a].winhighlight = "DiffAdd:DiffviewTestRed"
+      vim.wo[win_b].winhighlight = ""
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0xcc2222, pal.delete.gui)
+      eq(0x11aa22, pal.add.gui)
+      eq(0x2244aa, pal.change.gui)
+
+      close_tab(tab)
+    end)
+  end)
+
+  describe("layout integration", function()
+    it("creates no divider windows when disabled (default)", function()
+      local tab, pivot = open_scratch_tab()
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      assert.is_nil(layout.ribbons)
+      eq(2, #api.nvim_tabpage_list_wins(tab))
+
+      layout:destroy()
+      close_tab(tab)
+    end)
+
+    it("creates a narrow divider split between a and b for Diff2Hor and Diff2HorPinned", function()
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
+        },
+      })
+
+      for _, cls in ipairs({ Diff2Hor, Diff2HorPinned }) do
+        local tab, pivot = open_scratch_tab()
+        local layout = cls({
+          a = { is_valid = function() return false end },
+          b = { is_valid = function() return false end },
+        })
+        layout.open_files = noop_async
+        layout:create(pivot)
+
+        assert.is_not_nil(layout.ribbons)
+        eq(1, #layout.ribbons.slots)
+        local slot = layout.ribbons.slots[1]
+        assert.is_true(api.nvim_win_is_valid(slot.win))
+        eq(3, #api.nvim_tabpage_list_wins(tab))
+
+        -- Divider sits strictly between `a` and `b` horizontally.
+        local a_col = api.nvim_win_get_position(layout.a.id)[2]
+        local d_col = api.nvim_win_get_position(slot.win)[2]
+        local b_col = api.nvim_win_get_position(layout.b.id)[2]
+        assert.is_true(a_col < d_col and d_col < b_col)
+
+        -- Divider options keep it narrow, non-diff, and free of gutter chrome.
+        -- Total gap `[left_sep, split, right_sep]` equals configured width (4),
+        -- so the backing split is `width - 2` (2) columns wide with zero pane occlusion.
+        eq(false, vim.wo[slot.win].diff)
+        eq(true, vim.wo[slot.win].winfixwidth)
+        eq("", vim.wo[slot.win].statuscolumn)
+        eq(false, vim.wo[slot.win].number)
+        eq(2, api.nvim_win_get_width(slot.win))
+        local a_end = a_col + api.nvim_win_get_width(layout.a.id)
+        eq(4, b_col - a_end)
+
+        -- Closing the divider window invalidates layout validation.
+        assert.is_true(layout:validate().valid)
+        api.nvim_win_close(slot.win, true)
+        assert.is_false(layout:validate().valid)
+
+        layout:destroy()
+        close_tab(tab)
+      end
+    end)
+
+    it("creates dividers for Diff3Hor, Diff3Mixed, and Diff4Mixed, and none for vertical/single layouts", function()
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "sextant", width = 3 },
+        },
+      })
+
+      local dummy = { is_valid = function() return false end }
+
+      -- Diff3Hor: 3 diff wins + 2 dividers = 5 windows.
+      do
+        local tab, pivot = open_scratch_tab()
+        local layout = Diff3Hor({ a = dummy, b = dummy, c = dummy })
+        layout.open_files = noop_async
+        layout:create(pivot)
+        eq(2, #layout.ribbons.slots)
+        eq(5, #api.nvim_tabpage_list_wins(tab))
+        layout:destroy()
+        close_tab(tab)
+      end
+
+      -- Diff3Mixed: a | div | c above b (4 windows total, div shares top row with a and c).
+      do
+        local tab, pivot = open_scratch_tab()
+        local layout = Diff3Mixed({ a = dummy, b = dummy, c = dummy })
+        layout.open_files = noop_async
+        layout:create(pivot)
+        eq(1, #layout.ribbons.slots)
+        eq(4, #api.nvim_tabpage_list_wins(tab))
+        local a_row = api.nvim_win_get_position(layout.a.id)[1]
+        local d_row = api.nvim_win_get_position(layout.ribbons.slots[1].win)[1]
+        local b_row = api.nvim_win_get_position(layout.b.id)[1]
+        eq(a_row, d_row)
+        assert.is_true(b_row > d_row)
+        layout:destroy()
+        close_tab(tab)
+      end
+
+      -- Diff4Mixed: a | div1 | d | div2 | c above b (6 windows total).
+      do
+        local tab, pivot = open_scratch_tab()
+        local layout = Diff4Mixed({ a = dummy, b = dummy, c = dummy, d = dummy })
+        layout.open_files = noop_async
+        layout:create(pivot)
+        eq(2, #layout.ribbons.slots)
+        eq(6, #api.nvim_tabpage_list_wins(tab))
+        layout:destroy()
+        close_tab(tab)
+      end
+
+      -- Diff2Ver and Diff1 get no dividers.
+      for _, item in ipairs({
+        { cls = Diff2Ver, opt = { a = dummy, b = dummy }, wins = 2 },
+        { cls = Diff1, opt = { b = dummy }, wins = 1 },
+      }) do
+        local tab, pivot = open_scratch_tab()
+        local layout = item.cls(item.opt)
+        layout.open_files = noop_async
+        layout:create(pivot)
+        assert.is_nil(layout.ribbons)
+        eq(item.wins, #api.nvim_tabpage_list_wins(tab))
+        layout:destroy()
+        close_tab(tab)
+      end
+    end)
+
+    it("renders ribbons for live diff buffers, clears for nulled pairs, and bounces focus past dividers", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local tab, pivot = open_scratch_tab()
+      local buf_a = make_buf({ "same1", "old_line", "same2", "same3" })
+      local buf_b = make_buf({ "same1", "new_line", "extra1", "extra2", "same2", "same3" })
+
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+
+      local slot = layout.ribbons.slots[1]
+      local lines = api.nvim_buf_get_lines(slot.buf, 0, -1, false)
+      local has_glyph = false
+      for _, line in ipairs(lines) do
+        if line:match("[^ ]") then
+          has_glyph = true
+          break
+        end
+      end
+      assert.is_true(has_glyph, "expected divider buffer to contain ribbon glyphs")
+
+      -- Focus bounce: moving from `a` into divider lands on `b`, and vice versa.
+      api.nvim_set_current_win(layout.a.id)
+      api.nvim_set_current_win(slot.win)
+      eq(layout.b.id, api.nvim_get_current_win())
+      api.nvim_set_current_win(slot.win)
+      eq(layout.a.id, api.nvim_get_current_win())
+
+      -- Nulled side clears the divider to a single clean vertical separator.
+      layout.a.is_nulled = function() return true end
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+      lines = api.nvim_buf_get_lines(slot.buf, 0, -1, false)
+      for _, line in ipairs(lines) do
+        eq("  │ ", line)
+      end
+
+      -- Teardown closes both the overlay float and backing split, and deletes augroup.
+      local div_win = slot.win
+      local float_win = slot.float_win
+      local augroup = layout.ribbons.augroup
+      layout:teardown_render()
+      assert.is_nil(layout.ribbons)
+      assert.is_false(api.nvim_win_is_valid(div_win))
+      assert.is_false(api.nvim_win_is_valid(float_win))
+      local ok_au = pcall(api.nvim_get_autocmds, { group = augroup })
+      assert.is_false(ok_au)
+
+      layout:destroy()
+      close_tab(tab)
+    end)
+
+    it("updates ribbons on scroll and recreates dividers cleanly on layout recover", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "sextant", width = 4 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local lines_a, lines_b = {}, {}
+      for i = 1, 60 do
+        lines_a[i] = "line " .. i
+        lines_b[i] = i == 45 and "CHANGED 45" or ("line " .. i)
+      end
+
+      local tab, pivot = open_scratch_tab()
+      local buf_a = make_buf(lines_a)
+      local buf_b = make_buf(lines_b)
+
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+
+      -- Initially at line 1: hunk at line 45 is below the viewport (separator only).
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+      local slot = layout.ribbons.slots[1]
+      local initial = table.concat(api.nvim_buf_get_lines(slot.buf, 0, -1, false), "")
+      eq("", initial:gsub("[ │]", ""))
+
+      -- Scroll both panes down so line 45 enters the viewport and re-render.
+      api.nvim_win_call(layout.a.id, function()
+        vim.fn.winrestview({ topline = 40, lnum = 45 })
+      end)
+      api.nvim_win_call(layout.b.id, function()
+        vim.fn.winrestview({ topline = 40, lnum = 45 })
+      end)
+      layout.ribbons:render()
+      local scrolled = table.concat(api.nvim_buf_get_lines(slot.buf, 0, -1, false), "")
+      assert.is_true(#scrolled:gsub("[ │]", "") > 0)
+
+      -- Closing the divider and calling `recover()` restores a valid 3-window layout
+      -- (two diff panes plus one backing divider split).
+      api.nvim_win_close(slot.win, true)
+      assert.is_false(layout:validate().valid)
+      layout:recover()
+      assert.is_true(layout:validate().valid)
+      eq(3, #api.nvim_tabpage_list_wins(tab))
+
+      layout:destroy()
+      close_tab(tab)
+    end)
+
+    it("warns once when diffopt contains filler while rendering live ribbons", function()
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
+        },
+      })
+      vim.opt.diffopt = { "internal", "filler", "closeoff" }
+
+      local warnings = {}
+      local orig_notify = vim.notify
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+
+      local tab, pivot = open_scratch_tab()
+      local ok, err = pcall(function()
+        local buf_a = make_buf({ "a", "b" })
+        local buf_b = make_buf({ "a", "B", "c" })
+
+        local layout = Diff2Hor({
+          a = { is_valid = function() return false end },
+          b = { is_valid = function() return false end },
+        })
+        layout.open_files = noop_async
+        layout:create(pivot)
+
+        api.nvim_win_set_buf(layout.a.id, buf_a)
+        api.nvim_win_set_buf(layout.b.id, buf_b)
+        layout.a.is_nulled = function() return false end
+        layout.b.is_nulled = function() return false end
+
+        -- First live render warns once; subsequent renders do not repeat.
+        layout.ribbons:invalidate()
+        layout.ribbons:render()
+        layout.ribbons:invalidate()
+        layout.ribbons:render()
+        eq(1, #warnings)
+        assert.is_truthy(warnings[1]:find("filler", 1, true))
+
+        -- Removing and re-adding `filler` resets the one-shot guard.
+        vim.opt.diffopt:remove("filler")
+        layout.ribbons:invalidate()
+        layout.ribbons:render()
+        eq(1, #warnings)
+
+        vim.opt.diffopt:append("filler")
+        layout.ribbons:invalidate()
+        layout.ribbons:render()
+        eq(2, #warnings)
+
+        layout:destroy()
+      end)
+
+      vim.notify = orig_notify
+      close_tab(tab)
+      assert.is_true(ok, err)
+    end)
+
+    it("automatically refreshes ribbons when folds open without changing topline", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local lines_a, lines_b = {}, {}
+      for i = 1, 100 do
+        lines_a[i] = "line " .. i
+        lines_b[i] = i == 80 and "CHANGED 80" or ("line " .. i)
+      end
+
+      local tab, pivot = open_scratch_tab()
+      local buf_a = make_buf(lines_a)
+      local buf_b = make_buf(lines_b)
+
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+
+      -- Fold lines 5..75 on both windows so line 80 sits inside the viewport.
+      for _, wid in ipairs({ layout.a.id, layout.b.id }) do
+        api.nvim_win_call(wid, function()
+          vim.wo.foldmethod = "manual"
+          vim.wo.foldenable = true
+          vim.cmd("5,75fold")
+        end)
+      end
+
+      vim.cmd("redraw")
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+      local slot = layout.ribbons.slots[1]
+      local before = table.concat(api.nvim_buf_get_lines(slot.buf, 0, -1, false), "")
+      assert.is_true(#before:gsub("[ │]", "") > 0, "expected visible ribbon while fold is closed")
+
+      -- Opening folds keeps topline = 1 but pushes line 80 off-screen; redraw
+      -- triggers the decoration provider to schedule an automatic refresh.
+      for _, wid in ipairs({ layout.a.id, layout.b.id }) do
+        api.nvim_win_call(wid, function()
+          vim.cmd("normal! zR")
+        end)
+      end
+      vim.cmd("redraw")
+      vim.wait(200, function()
+        local cur = table.concat(api.nvim_buf_get_lines(slot.buf, 0, -1, false), "")
+        return cur:gsub("[ │]", "") == ""
+      end, 10)
+      local after = table.concat(api.nvim_buf_get_lines(slot.buf, 0, -1, false), "")
+      eq("", after:gsub("[ │]", ""))
+
+      layout:destroy()
+      close_tab(tab)
+    end)
+
+    it("names divider buffers with diffview:// so session cleanup closes stale divider tabs", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
+        },
+      })
+
+      -- Keep a normal user tab open so `session.cleanup` can close the stale tab.
+      local user_tab = api.nvim_get_current_tabpage()
+      local stale_tab, pivot = open_scratch_tab()
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      local div_buf = layout.ribbons.slots[1].split_buf
+      assert.is_truthy(api.nvim_buf_get_name(div_buf):match("^diffview://connector/"))
+
+      -- Simulate a session-restored stale diffview tab containing diffview://
+      -- buffers plus the restored divider buffer (no live view marker on tab).
+      local stale_a = api.nvim_create_buf(false, true)
+      pcall(api.nvim_buf_set_name, stale_a, "diffview://stale_test_a")
+      local stale_b = api.nvim_create_buf(false, true)
+      pcall(api.nvim_buf_set_name, stale_b, "diffview://stale_test_b")
+      api.nvim_win_set_buf(layout.a.id, stale_a)
+      api.nvim_win_set_buf(layout.b.id, stale_b)
+
+      session.cleanup()
+      assert.is_false(api.nvim_tabpage_is_valid(stale_tab))
+      assert.is_true(api.nvim_tabpage_is_valid(user_tab))
+
+      layout:destroy()
+    end)
+
+    it("unregisters the fold decoration provider on destroy, clamps narrow widths, and skips inactive tabs", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
+        },
+      })
+
+      local tab, pivot = open_scratch_tab()
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      assert.is_true(rt.is_fold_provider_installed())
+
+      -- Clamp check: a 24-column row with two panes and width 12 clamps down
+      -- to leave room for the diff panes.
+      local narrow_layout = {
+        a = { id = layout.a.id, is_valid = function() return true end },
+        b = { id = layout.b.id, is_valid = function() return true end },
+      }
+      local orig_width = api.nvim_win_get_width
+      api.nvim_win_get_width = function()
+        return 12
+      end
+      local ok_w, clamped = pcall(rt.clamped_divider_width, narrow_layout, { { "a", "b" } }, 12)
+      api.nvim_win_get_width = orig_width
+      assert.is_true(ok_w)
+      eq(4, clamped)
+
+      -- Switching to another tab and restoring `filler` does not trigger a
+      -- background render or warning for the inactive ribbon tab.
+      local warnings = {}
+      local orig_notify = vim.notify
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+
+      local other_tab = open_scratch_tab()
+      vim.opt.diffopt:append("filler")
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+      vim.notify = orig_notify
+      eq(0, #warnings)
+
+      close_tab(other_tab)
+      layout:destroy()
+      assert.is_false(rt.is_fold_provider_installed())
+      close_tab(tab)
+    end)
+
+    it("renders width=1 directly over the single separator with no extra split", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 1 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local tab, pivot = open_scratch_tab()
+      local buf_a = make_buf({ "same", "old" })
+      local buf_b = make_buf({ "same", "new", "added" })
+
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      -- Only 2 normal windows (no extra split), total gap between a and b is 1 column.
+      local slot = layout.ribbons.slots[1]
+      assert.is_false(slot.uses_split)
+      assert.is_nil(slot.win)
+      eq(2, #api.nvim_tabpage_list_wins(tab))
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+
+      assert.is_true(slot.float_win and api.nvim_win_is_valid(slot.float_win))
+      eq(1, api.nvim_win_get_width(slot.float_win))
+      local a_end = api.nvim_win_get_position(layout.a.id)[2] + api.nvim_win_get_width(layout.a.id)
+      eq(a_end, api.nvim_win_get_position(slot.float_win)[2])
+
+      layout:destroy()
+      close_tab(tab)
+    end)
+
+    it("normalises width=2 (and clamped-to-2) to 1 column so pane content is never occluded", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 2 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local tab, pivot = open_scratch_tab()
+      local buf_a = make_buf({ "same", "old" })
+      local buf_b = make_buf({ "same", "new" })
+
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      local slot = layout.ribbons.slots[1]
+      assert.is_false(slot.uses_split)
+      eq(1, slot.target_width)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+
+      local a_end = api.nvim_win_get_position(layout.a.id)[2] + api.nvim_win_get_width(layout.a.id)
+      local b_col = api.nvim_win_get_position(layout.b.id)[2]
+      eq(1, api.nvim_win_get_width(slot.float_win))
+      eq(a_end, api.nvim_win_get_position(slot.float_win)[2])
+      assert.is_true(api.nvim_win_get_position(slot.float_win)[2] + 1 <= b_col)
+
+      -- Clamping to 2 on a 22-column row (2 panes * 10 min = 20 -> 2 remaining)
+      -- also normalises to 1.
+      local orig_width = api.nvim_win_get_width
+      api.nvim_win_get_width = function()
+        return 11
+      end
+      local ok_w, clamped = pcall(rt.clamped_divider_width, layout, { { "a", "b" } }, 4)
+      api.nvim_win_get_width = orig_width
+      assert.is_true(ok_w)
+      eq(1, clamped)
+
+      layout:destroy()
+      close_tab(tab)
+    end)
+
+    it("excludes nulled windows from 3-way hunk computation so surviving panes diff cleanly", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local tab, pivot = open_scratch_tab()
+      local buf_null = make_buf({ "" })
+      local buf_b = make_buf({ "one", "old", "three" })
+      local buf_c = make_buf({ "one", "new", "three" })
+
+      local dummy = { is_valid = function() return false end }
+      local layout = Diff3Hor({ a = dummy, b = dummy, c = dummy })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_null)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      api.nvim_win_set_buf(layout.c.id, buf_c)
+      layout.a.is_nulled = function() return true end
+      layout.b.is_nulled = function() return false end
+      layout.c.is_nulled = function() return false end
+
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+
+      -- Slot 1 (`a | b`) touches nulled `a` -> separator only.
+      local s1_lines = api.nvim_buf_get_lines(layout.ribbons.slots[1].buf, 0, 3, false)
+      eq(" │ ", s1_lines[1])
+      eq(" │ ", s1_lines[2])
+      eq(" │ ", s1_lines[3])
+
+      -- Slot 2 (`b | c`) diffs only `b` vs `c` -> only line 2 has a ribbon!
+      local s2_lines = api.nvim_buf_get_lines(layout.ribbons.slots[2].buf, 0, 3, false)
+      eq(" │ ", s2_lines[1])
+      eq("███", s2_lines[2])
+      eq(" │ ", s2_lines[3])
+
+      layout:destroy()
+      close_tab(tab)
+    end)
+
+    it("clears inherited diff options on overlay windows created from a focused diff pane", function()
+      vim.opt.diffopt = { "internal", "closeoff" }
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local tab, pivot = open_scratch_tab()
+      local buf_a = make_buf({ "same 1", "old line", "same 2" })
+      local buf_b = make_buf({ "same 1", "new line", "same 2" })
+
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+
+      -- Focus pane `a` and enable diff mode via `vim.wo` (which can set the
+      -- default `diff` option inherited by `nvim_open_win`).
+      api.nvim_set_current_win(layout.a.id)
+      vim.wo[layout.a.id].diff = true
+      vim.wo[layout.b.id].diff = true
+      vim.cmd("diffupdate")
+
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+
+      local slot = layout.ribbons.slots[1]
+      assert.is_true(slot.float_win and api.nvim_win_is_valid(slot.float_win))
+      assert.is_false(vim.wo[slot.float_win].diff)
+      assert.is_false(vim.wo[slot.float_win].scrollbind)
+      assert.is_false(vim.wo[slot.float_win].cursorbind)
+      assert.is_false(vim.wo[slot.float_win].foldenable)
+
+      -- Unchanged lines in the diff panes remain unhighlighted (`diff_hlID == 0`).
+      api.nvim_win_call(layout.a.id, function()
+        eq(0, vim.fn.diff_hlID(1, 1))
+        assert.is_true(vim.fn.diff_hlID(2, 1) > 0)
+        eq(0, vim.fn.diff_hlID(3, 1))
+      end)
+
+      -- Reset global default `'diff'` option so later tests start clean.
+      vim.go.diff = false
+      layout:destroy()
+      close_tab(tab)
+    end)
+
+    it("closes the overlay instead of stretching when an intervening split is opened", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local tab, pivot = open_scratch_tab()
+      local buf_a = make_buf({ "same", "old" })
+      local buf_b = make_buf({ "same", "new" })
+
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+
+      local slot = layout.ribbons.slots[1]
+      assert.is_true(slot.float_win and api.nvim_win_is_valid(slot.float_win))
+      eq(3, api.nvim_win_get_width(slot.float_win))
+
+      -- Open an intervening split to the left of `b` (between divider and `b`).
+      local extra_win
+      api.nvim_win_call(layout.b.id, function()
+        vim.cmd("aboveleft vsplit")
+        extra_win = api.nvim_get_current_win()
+      end)
+
+      layout.ribbons:render()
+      assert.is_nil(slot.float_win)
+
+      -- Closing the intervening split restores exact adjacency and the 3-col overlay.
+      api.nvim_win_close(extra_win, true)
+      layout.ribbons:render()
+      assert.is_true(slot.float_win and api.nvim_win_is_valid(slot.float_win))
+      eq(3, api.nvim_win_get_width(slot.float_win))
+
+      layout:destroy()
+      close_tab(tab)
+    end)
+
+    it("falls back to separator-only ribbons without E36 when winminwidth prevents backing splits", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local orig_wmw = vim.o.winminwidth
+      local tab, pivot = open_scratch_tab()
+      local ok, err = pcall(function()
+        vim.o.winminwidth = 16
+        local dummy = { is_valid = function() return false end }
+        local layout = Diff3Hor({ a = dummy, b = dummy, c = dummy })
+        layout.open_files = noop_async
+        layout:create(pivot)
+
+        eq(2, #layout.ribbons.slots)
+        for _, slot in ipairs(layout.ribbons.slots) do
+          assert.is_false(slot.uses_split)
+          eq(1, slot.target_width)
+          assert.is_nil(slot.win)
+          assert.is_nil(slot.split_buf)
+        end
+        -- Only the 3 diff panes exist (no extra split windows or E36).
+        eq(3, #api.nvim_tabpage_list_wins(tab))
+
+        layout:destroy()
+      end)
+      vim.o.winminwidth = orig_wmw
+      close_tab(tab)
+      assert.is_true(ok, err)
+    end)
+
+    it("does not re-run teardown_render on inactive cached layouts during StandardView:close()", function()
+      local StandardView = require("diffview.scene.views.standard.standard_view").StandardView
+      local active_torn = 0
+      local cached_inline_torn = 0
+      local cached_ribbon_destroyed = 0
+
+      local fake_active = {
+        teardown_render = function()
+          active_torn = active_torn + 1
+        end,
+      }
+      local fake_cached_inline = {
+        teardown_render = function()
+          cached_inline_torn = cached_inline_torn + 1
+        end,
+      }
+      local fake_cached_ribbon_layout = {
+        ribbons = {
+          destroy = function()
+            cached_ribbon_destroyed = cached_ribbon_destroyed + 1
+          end,
+        },
+        teardown_render = function()
+          error("should not call teardown_render on inactive cached layout")
+        end,
+      }
+
+      local fake_view = {
+        cur_layout = fake_active,
+        layouts = {
+          active = fake_active,
+          inline = fake_cached_inline,
+          other = fake_cached_ribbon_layout,
+        },
+        panel = { destroy = function() end },
+        closing = { send = function() end },
+        _global_callbacks = {},
+        emitter = { clear = function() end },
+      }
+
+      StandardView.close(fake_view)
+      eq(1, active_torn)
+      eq(0, cached_inline_torn)
+      eq(1, cached_ribbon_destroyed)
+      assert.is_nil(fake_cached_ribbon_layout.ribbons)
+    end)
+  end)
+
+  describe("view diffopt filler management", function()
+    it("strips filler while a ribbon layout is active and restores it on vertical swap or leave", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff" }
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true },
+        },
+      })
+
+      local cur_tab = api.nvim_get_current_tabpage()
+      local fake_view = {
+        tabpage = cur_tab,
+        cur_layout = { ribbon_pairs = { { "a", "b" } } },
+        is_cur_tabpage = function(self)
+          return self.tabpage == api.nvim_get_current_tabpage()
+        end,
+      }
+
+      view_mod._test.apply_diffopt(fake_view)
+      assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+
+      -- Swapping to a vertical layout restores `filler`.
+      fake_view.cur_layout = { ribbon_pairs = {} }
+      view_mod._test.sync_diffopt(fake_view)
+      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+
+      -- Swapping back to a horizontal layout strips `filler` again.
+      fake_view.cur_layout = { ribbon_pairs = { { "a", "b" } } }
+      view_mod._test.sync_diffopt(fake_view)
+      assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+
+      -- Disabling ribbons at runtime and calling `sync_diffopt` restores `filler`.
+      config.setup({ view = { connector_ribbons = { enabled = false } } })
+      view_mod._test.sync_diffopt(fake_view)
+      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+
+      -- Leaving or closing restores the original `'diffopt'`.
+      view_mod._test.restore_diffopt(fake_view)
+      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+    end)
+
+    it("reconciles saved diffopt overrides when config changes at runtime", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff" }
+      config.setup({
+        diffopt = { algorithm = "histogram", filler = false },
+        view = { connector_ribbons = { enabled = false } },
+      })
+
+      local fake_view = {
+        tabpage = api.nvim_get_current_tabpage(),
+        cur_layout = { ribbon_pairs = { { "a", "b" } } },
+        is_cur_tabpage = function(self)
+          return self.tabpage == api.nvim_get_current_tabpage()
+        end,
+      }
+
+      view_mod._test.apply_diffopt(fake_view)
+      assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "algorithm:histogram"))
+
+      -- Clearing `config.diffopt` at runtime and syncing restores saved options.
+      config.setup({
+        diffopt = {},
+        view = { connector_ribbons = { enabled = false } },
+      })
+      view_mod._test.sync_diffopt(fake_view)
+      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+      assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "algorithm:histogram"))
+      assert.is_nil(fake_view._saved_diffopt)
+    end)
+
+    it("does not write diffopt redundantly when repeated apply_diffopt produces no change", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff" }
+      config.setup({ view = { connector_ribbons = { enabled = true } } })
+      local fake_view = {
+        tabpage = api.nvim_get_current_tabpage(),
+        cur_layout = { ribbon_pairs = { { "a", "b" } } },
+        is_cur_tabpage = function(self)
+          return self.tabpage == api.nvim_get_current_tabpage()
+        end,
+      }
+
+      local writes = 0
+      local orig_set_opt = api.nvim_set_option_value
+      api.nvim_set_option_value = function(name, val, opts)
+        if name == "diffopt" then
+          writes = writes + 1
+        end
+        return orig_set_opt(name, val, opts)
+      end
+
+      local ok, err = pcall(function()
+        view_mod._test.apply_diffopt(fake_view)
+        view_mod._test.apply_diffopt(fake_view)
+        eq(1, writes)
+      end)
+      api.nvim_set_option_value = orig_set_opt
+      view_mod._test.restore_diffopt(fake_view)
+      assert.is_true(ok, err)
+    end)
+
+    it("propagates diffopt.filler when configured explicitly", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff" }
+      config.setup({ diffopt = { filler = false } })
+      local fake_view = {
+        tabpage = api.nvim_get_current_tabpage(),
+        cur_layout = { ribbon_pairs = {} },
+        is_cur_tabpage = function(self)
+          return self.tabpage == api.nvim_get_current_tabpage()
+        end,
+      }
+      view_mod._test.apply_diffopt(fake_view)
+      assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+      view_mod._test.restore_diffopt(fake_view)
+      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+    end)
+
+    it("does not emit a spurious filler warning across DiffviewOpen and tab switches", function()
+      local tmp = vim.fn.tempname()
+      vim.fn.mkdir(tmp, "p")
+      local orig_cwd = vim.fn.getcwd()
+      local orig_notify = vim.notify
+      local warnings = {}
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+
+      local ok, err = pcall(function()
+        vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " init -q")
+        vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " config user.email test@test")
+        vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " config user.name test")
+        vim.fn.writefile({ "a", "b", "c", "d" }, tmp .. "/foo.txt")
+        vim.fn.system(
+          "git -C " .. vim.fn.shellescape(tmp) .. " add foo.txt && git -C " .. vim.fn.shellescape(tmp) .. " commit -qm init"
+        )
+        vim.fn.writefile({ "a", "B", "x", "y", "c", "d" }, tmp .. "/foo.txt")
+
+        vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:40" }
+        config.setup({ view = { connector_ribbons = { enabled = true } } })
+        vim.cmd("cd " .. vim.fn.fnameescape(tmp))
+
+        local diffview = require("diffview")
+        diffview.open()
+        vim.wait(400)
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+
+        vim.cmd("tabprev")
+        vim.wait(50)
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+
+        vim.cmd("tabnext")
+        vim.wait(100)
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+
+        diffview.close()
+        vim.wait(50)
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        eq(0, #warnings)
+      end)
+
+      pcall(function()
+        require("diffview").close()
+      end)
+      vim.cmd("cd " .. vim.fn.fnameescape(orig_cwd))
+      vim.notify = orig_notify
+      vim.fn.delete(tmp, "rf")
+      assert.is_true(ok, err)
+    end)
+
+    it("does not emit a spurious filler warning when cycling from diff1_inline to diff2_horizontal", function()
+      local tmp = vim.fn.tempname()
+      vim.fn.mkdir(tmp, "p")
+      local orig_cwd = vim.fn.getcwd()
+      local orig_notify = vim.notify
+      local warnings = {}
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+
+      local ok, err = pcall(function()
+        vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " init -q")
+        vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " config user.email test@test")
+        vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " config user.name test")
+        vim.fn.writefile({ "a", "b", "c", "d" }, tmp .. "/foo.txt")
+        vim.fn.system(
+          "git -C " .. vim.fn.shellescape(tmp) .. " add foo.txt && git -C " .. vim.fn.shellescape(tmp) .. " commit -qm init"
+        )
+        vim.fn.writefile({ "a", "B", "x", "y", "c", "d" }, tmp .. "/foo.txt")
+
+        vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:40" }
+        config.setup({
+          diffopt = { algorithm = "histogram", linematch = 60 },
+          view = {
+            default = { layout = "diff1_inline" },
+            connector_ribbons = { enabled = true },
+            one_sided_layout = "raw",
+          },
+        })
+        vim.cmd("cd " .. vim.fn.fnameescape(tmp))
+
+        local diffview = require("diffview")
+        local actions = require("diffview.actions")
+        diffview.open()
+        vim.wait(400)
+        -- In `diff1_inline`, `filler` and configured `linematch:60` remain active.
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
+
+        -- Cycle `diff1_inline` -> `diff2_horizontal` (`g<c-x>`): both `filler`
+        -- and `linematch:*` are stripped so Neovim cannot draw ghost filler rows.
+        actions.cycle_layout()
+        vim.wait(300)
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:40"))
+
+        -- Cycle `diff2_horizontal` -> `diff2_vertical`: restores `filler` and `linematch:60`.
+        actions.cycle_layout()
+        vim.wait(300)
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
+
+        -- Cycle back to `diff1_inline` and then `diff2_horizontal` again.
+        actions.cycle_layout()
+        vim.wait(300)
+        actions.cycle_layout()
+        vim.wait(300)
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
+
+        diffview.close()
+        vim.wait(50)
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:40"))
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
+        eq(0, #warnings)
+      end)
+
+      pcall(function()
+        require("diffview").close()
+      end)
+      vim.cmd("cd " .. vim.fn.fnameescape(orig_cwd))
+      vim.notify = orig_notify
+      vim.fn.delete(tmp, "rf")
+      assert.is_true(ok, err)
+    end)
+
+    it("strips linematch alongside filler, preserves manual edits, and avoids Neovim ghost filler rows", function()
+      vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:40" }
+      config.setup({
+        diffopt = { algorithm = "histogram", linematch = 60 },
+        view = { connector_ribbons = { enabled = true } },
+      })
+
+      local fake_view = {
+        tabpage = api.nvim_get_current_tabpage(),
+        cur_layout = { ribbon_pairs = { { "a", "b" } } },
+        is_cur_tabpage = function(self)
+          return self.tabpage == api.nvim_get_current_tabpage()
+        end,
+      }
+
+      view_mod._test.apply_diffopt(fake_view)
+      local active = vim.opt.diffopt:get()
+      assert.is_false(vim.tbl_contains(active, "filler"))
+      assert.is_false(vim.tbl_contains(active, "linematch:40"))
+      assert.is_false(vim.tbl_contains(active, "linematch:60"))
+      assert.is_true(vim.tbl_contains(active, "algorithm:histogram"))
+
+      -- Verify live Neovim diff rendering draws zero ghost filler rows when
+      -- both `filler` and `linematch:*` are stripped.
+      local orig_fc = vim.o.fillchars
+      vim.opt.fillchars:append({ diff = "/" })
+      local b1 = api.nvim_create_buf(false, true)
+      local b2 = api.nvim_create_buf(false, true)
+      api.nvim_buf_set_lines(b1, 0, -1, false, { "ctx1", "del1", "del2", "ctx2", "old1", "old2", "ctx3" })
+      api.nvim_buf_set_lines(b2, 0, -1, false, { "ctx1", "ctx2", "new1", "new2", "ctx3" })
+      api.nvim_win_set_buf(0, b1)
+      local w1 = api.nvim_get_current_win()
+      vim.cmd("vsplit")
+      local w2 = api.nvim_get_current_win()
+      api.nvim_win_set_buf(w2, b2)
+      vim.wo[w1].diff = true
+      vim.wo[w2].diff = true
+      vim.cmd("redraw!")
+
+      local info2 = vim.fn.getwininfo(w2)[1]
+      local sp3 = vim.fn.screenpos(w2, 3, 1)
+      local row_text = {}
+      for c = info2.wincol, info2.wincol + 3 do
+        row_text[#row_text + 1] = vim.fn.screenstring(sp3.row, c)
+      end
+      eq("new1", table.concat(row_text))
+      vim.o.fillchars = orig_fc
+
+      -- Manual mid-session `linematch:80` is preserved across `restore_diffopt`.
+      vim.opt.diffopt:append("linematch:80")
+      view_mod._test.restore_diffopt(fake_view)
+      local after_manual = vim.opt.diffopt:get()
+      assert.is_true(vim.tbl_contains(after_manual, "linematch:80"))
+      assert.is_false(vim.tbl_contains(after_manual, "linematch:40"))
+      assert.is_true(vim.tbl_contains(after_manual, "filler"))
+
+      -- Without manual edits, `restore_diffopt` restores the original `linematch:40`.
+      vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:40" }
+      view_mod._test.apply_diffopt(fake_view)
+      assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:40"))
+      view_mod._test.restore_diffopt(fake_view)
+      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:40"))
+      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+    end)
+
+    it("warns once when linematch is manually re-added without filler while ribbons are active", function()
+      local orig_notify = vim.notify
+      local warnings = {}
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+
+      local ok, err = pcall(function()
+        vim.opt.diffopt = { "internal", "closeoff", "linematch:60" }
+        local cr = connector_ribbons.ConnectorRibbons({ windows = {} })
+        cr:_check_filler_warning()
+        eq(1, #warnings)
+        assert.is_truthy(warnings[1]:match("linematch:60"))
+
+        -- Idempotent while unchanged.
+        cr:_check_filler_warning()
+        eq(1, #warnings)
+
+        -- Resets once removed, and warns again if re-added later.
+        vim.opt.diffopt = { "internal", "closeoff" }
+        cr:_check_filler_warning()
+        vim.opt.diffopt = { "internal", "closeoff", "linematch:40" }
+        cr:_check_filler_warning()
+        eq(2, #warnings)
+      end)
+
+      vim.notify = orig_notify
+      assert.is_true(ok, err)
+    end)
+
+    it("aligns ribbon bounds with screenpos across virt_lines_above, virt_lines below, and topfill", function()
+      local b1 = api.nvim_create_buf(false, true)
+      local b2 = api.nvim_create_buf(false, true)
+      local l1, l2 = {}, {}
+      for i = 1, 20 do
+        l1[i] = "line " .. i
+        l2[i] = "line " .. i
+      end
+      l2[6] = "CHANGED 6"
+      l2[7] = "CHANGED 7"
+      api.nvim_buf_set_lines(b1, 0, -1, false, l1)
+      api.nvim_buf_set_lines(b2, 0, -1, false, l2)
+
+      api.nvim_win_set_buf(0, b1)
+      local w1 = api.nvim_get_current_win()
+      vim.cmd("vsplit")
+      local w2 = api.nvim_get_current_win()
+      api.nvim_win_set_buf(w2, b2)
+
+      local vl_ns = api.nvim_create_namespace("test_ribbon_virt_lines")
+      -- Two virtual lines above line 6, and one below line 7 on the right pane.
+      api.nvim_buf_set_extmark(b2, vl_ns, 5, 0, {
+        virt_lines = { { { "above1", "Comment" } }, { { "above2", "Comment" } } },
+        virt_lines_above = true,
+      })
+      api.nvim_buf_set_extmark(b2, vl_ns, 6, 0, {
+        virt_lines = { { { "below1", "Comment" } } },
+      })
+      vim.cmd("redraw!")
+
+      local hunks = {
+        { kind = "change", left_start = 6, left_count = 2, right_start = 6, right_count = 2 },
+      }
+      local lvp = rt.measure_viewport(w1)
+      local rvp = rt.measure_viewport(w2)
+      local spans = rt.compute_ribbons(hunks, lvp, rvp, lvp.text_row, lvp.height)
+      eq(1, #spans)
+      local sp_r6 = vim.fn.screenpos(w2, 6, 1)
+      local sp_r7 = vim.fn.screenpos(w2, 7, 1)
+      eq(sp_r6.row - 1 - rvp.text_row, spans[1].right_top)
+      eq(sp_r7.row - rvp.text_row, spans[1].right_bottom)
+
+      -- Scroll right window partway into `virt_lines_above` (`topfill = 1`).
+      api.nvim_win_call(w2, function()
+        vim.fn.winrestview({ topline = 6, topfill = 1, lnum = 6 })
+      end)
+      vim.cmd("redraw!")
+
+      local lvp2 = rt.measure_viewport(w1)
+      local rvp2 = rt.measure_viewport(w2)
+      local spans2 = rt.compute_ribbons(hunks, lvp2, rvp2, lvp2.text_row, lvp2.height)
+      eq(1, #spans2)
+      local sp2_r6 = vim.fn.screenpos(w2, 6, 1)
+      local sp2_r7 = vim.fn.screenpos(w2, 7, 1)
+      eq(sp2_r6.row - 1 - rvp2.text_row, spans2[1].right_top)
+      eq(sp2_r7.row - rvp2.text_row, spans2[1].right_bottom)
+    end)
+  end)
+end)

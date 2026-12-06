@@ -424,6 +424,18 @@ end
 
 ---@override
 function StandardView:close()
+  if self.cur_layout then
+    self.cur_layout:teardown_render()
+  end
+  -- Inactive cached layouts were already destroyed on layout swap; avoid
+  -- re-running buffer-wide teardown (such as `Diff1Inline`'s `detach`) that
+  -- could clear render state owned by another live view sharing a buffer.
+  for _, layout in pairs(self.layouts) do
+    if layout ~= self.cur_layout and layout.ribbons then
+      layout.ribbons:destroy()
+      layout.ribbons = nil
+    end
+  end
   self.panel:destroy()
   View.close(self)
 end
@@ -434,6 +446,9 @@ function StandardView:init_layout()
   local curwin = api.nvim_get_current_win()
 
   self:use_layout(StandardView.get_temp_layout())
+  -- Apply per-view `'diffopt'` overrides (e.g., stripping `filler` for ribbon
+  -- layouts) before `cur_layout:create()` opens windows and renders ribbons.
+  self:apply_diffopt()
   self.cur_layout:create()
   vim.t[self.tabpage].diffview_view_initialized = true
 
@@ -675,7 +690,14 @@ StandardView.use_entry = async.void(function(self, entry, is_cancelled)
       if not self.nulled then
         self.cur_entry = old_entry
       end
+      self:sync_diffopt(self.cur_layout)
     end
+
+    -- Apply the incoming layout's `'diffopt'` overrides (e.g., stripping
+    -- `filler` when swapping from `diff1_inline`/`diff1_raw`/`diff2_vertical`
+    -- into a horizontal ribbon layout) before `new_layout:create()` opens diff
+    -- buffers and renders ribbons.
+    self:sync_diffopt(new_layout)
 
     -- Check between `use_entry` and `create`. `Layout.use_entry` on a
     -- cached layout with still-valid windows takes the
@@ -732,9 +754,15 @@ StandardView.use_entry = async.void(function(self, entry, is_cancelled)
     end
     self.cur_layout = new_layout
     old_layout:destroy()
+    self:sync_diffopt()
 
     if not vim.o.equalalways then
       vim.cmd("wincmd =")
+    end
+
+    if new_layout.ribbons then
+      new_layout.ribbons:invalidate()
+      new_layout.ribbons:render()
     end
 
     self:restore_focus_after_layout_swap(panel_was_focused)

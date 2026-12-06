@@ -443,6 +443,13 @@ local function _emit(no_recursion, event_name, ...)
   local view = lib.get_current_view()
 
   if view and not view.closing:check() then
+    -- Apply per-view `'diffopt'` overrides before `tab_enter` listeners re-open
+    -- diff files and render connector ribbons (`EventEmitter` is LIFO, so
+    -- subclass listeners otherwise run before `View`'s own `tab_enter` hook).
+    if event_name == "tab_enter" and view.apply_diffopt then
+      view:apply_diffopt()
+    end
+
     local that = view.emitter
     local fn = no_recursion and that.nore_emit or that.emit
     fn(that, event_name, ...)
