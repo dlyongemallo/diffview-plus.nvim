@@ -459,14 +459,23 @@ describe("diffview.scene.inline_diff", function()
       end
     end
 
+    -- Configure a "tokyonight-like" palette: `DiffAdd` and `DiffChange` share
+    -- a near-identical dark background while `DiffText` is distinct. This is
+    -- the shape that hid char-level changes when the unified overlay derived
+    -- from the same group as the row beneath it (#205).
     before_each(function()
       saved = snapshot()
       api.nvim_set_hl(0, "DiffAdd", { bg = "#2a4556" })
-      -- Link the source `Diffview*` group explicitly rather than relying on
+      api.nvim_set_hl(0, "DiffChange", { bg = "#252a3f" })
+      api.nvim_set_hl(0, "DiffText", { bg = "#394b70" })
+      api.nvim_set_hl(0, "DiffDelete", { fg = "#ff8080", bg = "#3f2d3d" })
+      -- Link the source `Diffview*` groups explicitly rather than relying on
       -- `hl.setup()`'s default links: a `default` link no-ops when the group
       -- already exists (as it does after the plugin's own setup), which would
-      -- leave it unlinked and the derived background nil.
+      -- leave these unlinked and the derived backgrounds nil.
       api.nvim_set_hl(0, "DiffviewDiffAdd", { link = "DiffAdd" })
+      api.nvim_set_hl(0, "DiffviewDiffText", { link = "DiffText" })
+      api.nvim_set_hl(0, "DiffviewDiffDelete", { link = "DiffDelete" })
       api.nvim_set_hl(0, "DiffviewDiffAddInline", {})
       api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", {})
       api.nvim_set_hl(0, "DiffviewDiffUnifiedDeleteInline", {})
@@ -477,46 +486,72 @@ describe("diffview.scene.inline_diff", function()
       restore(saved)
     end)
 
-    it("inherits bg from DiffviewDiffAdd and omits fg", function()
+    it("inherits bg from DiffviewDiffText and omits fg", function()
       local got = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false })
 
       -- fg must be absent so tree-sitter foreground composes through the
       -- priority-200 extmark (otherwise it would stomp the syntax fg).
       assert.is_nil(got.fg)
-      assert.are.equal(0x2a4556, got.bg)
+      assert.are.equal(0x394b70, got.bg)
     end)
 
-    it("derives DiffviewDiffUnifiedDeleteInline from DiffviewDiffDelete and omits fg", function()
-      api.nvim_set_hl(0, "DiffDelete", { fg = "#ff8080", bg = "#3f2d3d" })
-      api.nvim_set_hl(0, "DiffviewDiffDelete", { link = "DiffDelete" })
-      hl.setup()
-
+    it("derives DiffviewDiffUnifiedDeleteInline from DiffviewDiffText and omits fg", function()
       local got = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedDeleteInline", link = false })
       assert.is_nil(got.fg)
-      assert.are.equal(0x3f2d3d, got.bg)
+      assert.are.equal(0x394b70, got.bg)
+    end)
+
+    it("contrasts with the rows it sits on by default", function()
+      -- Regression for #205: an overlay derived from the same group as the
+      -- row beneath it is invisible. Deriving from `DiffText` keeps the
+      -- changed chars visible on both the new and the echoed old line.
+      local function bg(name)
+        return api.nvim_get_hl(0, { name = name, link = false }).bg
+      end
+      assert.are_not.equal(bg("DiffviewDiffAdd"), bg("DiffviewDiffUnifiedAddInline"))
+      assert.are_not.equal(bg("DiffviewDiffDelete"), bg("DiffviewDiffUnifiedDeleteInline"))
+    end)
+
+    it("falls back to DiffAdd and DiffDelete when DiffText has no bg", function()
+      -- A scheme that leaves `DiffText` empty must not regress to an empty
+      -- overlay: each side falls back to the colour of its own line.
+      api.nvim_set_hl(0, "DiffText", {})
+      api.nvim_set_hl(0, "DiffviewDiffText", { link = "DiffText" })
+      hl.setup()
+
+      local add = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false })
+      local del = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedDeleteInline", link = false })
+      assert.is_nil(add.fg)
+      assert.is_nil(del.fg)
+      assert.are.equal(0x2a4556, add.bg)
+      assert.are.equal(0x3f2d3d, del.bg)
     end)
 
     it("refreshes on re-setup instead of pinning the first colourscheme's value", function()
       -- Regression: the inline groups were defined with `default = true`, so
       -- once set they never tracked later `ColorScheme` events (a `default`
       -- highlight is a no-op when the group already exists). A colourscheme
-      -- switch -- modelled here as a new `DiffAdd` background plus a fresh
-      -- `hl.setup()`, WITHOUT clearing the group first -- must update the
-      -- derived background rather than keep the stale one.
-      api.nvim_set_hl(0, "DiffAdd", { bg = "#88ccff" })
-      api.nvim_set_hl(0, "DiffviewDiffAdd", { link = "DiffAdd" })
+      -- switch -- modelled here as a new `DiffText` background plus a fresh
+      -- `hl.setup()`, WITHOUT clearing the groups first -- must update the
+      -- derived backgrounds rather than keep the stale ones.
+      api.nvim_set_hl(0, "DiffText", { bg = "#88ccff" })
+      api.nvim_set_hl(0, "DiffviewDiffText", { link = "DiffText" })
       hl.setup()
 
       assert.are.equal(
         0x88ccff,
         api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false }).bg
       )
+      assert.are.equal(
+        0x88ccff,
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedDeleteInline", link = false }).bg
+      )
     end)
 
     it("keeps a user value across setup() and a source change", function()
       api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#3a4a3a" })
-      api.nvim_set_hl(0, "DiffAdd", { bg = "#88ccff" })
-      api.nvim_set_hl(0, "DiffviewDiffAdd", { link = "DiffAdd" })
+      api.nvim_set_hl(0, "DiffText", { bg = "#88ccff" })
+      api.nvim_set_hl(0, "DiffviewDiffText", { link = "DiffText" })
       hl.setup()
 
       assert.are.same(
@@ -543,7 +578,7 @@ describe("diffview.scene.inline_diff", function()
       hl.setup()
 
       assert.are.equal(
-        0x2a4556,
+        0x394b70,
         api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false }).bg
       )
     end)
@@ -584,10 +619,10 @@ describe("diffview.scene.inline_diff", function()
       local script = table.concat({
         "vim.opt.rtp:prepend(" .. vim.inspect(root) .. ")",
         "local name = 'DiffviewDiffUnifiedAddInline'",
-        "vim.api.nvim_set_hl(0, 'DiffAdd', { bg = '#2a4556' })",
+        "vim.api.nvim_set_hl(0, 'DiffText', { bg = '#394b70' })",
         "require('diffview.hl').setup()",
         "package.loaded['diffview.hl'] = nil",
-        "vim.api.nvim_set_hl(0, 'DiffAdd', { bg = '#88ccff' })",
+        "vim.api.nvim_set_hl(0, 'DiffText', { bg = '#88ccff' })",
         "require('diffview.hl').setup()",
         "io.stdout:write(string.format('%06x', vim.api.nvim_get_hl(0, { name = name }).bg))",
       }, "\n")

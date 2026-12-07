@@ -516,11 +516,19 @@ end
 -- and `standout` are stripped for the same reason (they swap fg/bg at render
 -- time, which would let the `source` bg paint over the syntax `fg`).
 --
+-- When `source` yields no usable background (e.g. a colourscheme that defines
+-- `DiffAdd`/`DiffChange` but leaves `DiffText` unset), derive from `fallback`
+-- instead so the overlay never regresses to invisible.
+--
 -- Written through `set_derived_hl`, so a user override is kept; see there.
 ---@param source string Source highlight group to derive from.
 ---@param target string Target highlight group to (re)define.
-local function derive_inline_hl(source, target)
+---@param fallback? string Source used when `source` has no usable background.
+local function derive_inline_hl(source, target, fallback)
   local bg, style = inline_bg_and_style(source)
+  if bg == "NONE" and fallback then
+    bg, style = inline_bg_and_style(fallback)
+  end
 
   set_derived_hl(target, {
     bg = bg,
@@ -559,18 +567,20 @@ function M.update_diff_hl()
   -- `diff1_inline` overlays for changed/added char ranges (priority 200,
   -- layered on the paired row):
   --   * "unified" paints the paired row with `DiffviewDiffAdd` and
-  --     overlays `DiffviewDiffUnifiedAddInline`, derived from `DiffAdd`.
-  --     The default matches the row, so the overlay only stands out once
-  --     the user gives it a stronger colour.
+  --     overlays `DiffviewDiffUnifiedAddInline`. It also marks the removed
+  --     or replaced chars on the old line it echoes above each modification
+  --     with `DiffviewDiffUnifiedDeleteInline`. Both derive from `DiffText`
+  --     -- the same group the built-in side-by-side diff uses for
+  --     intra-line changes -- so the changes stand out from the row by
+  --     default (e.g. on tokyonight, whose `DiffAdd` and `DiffChange` are
+  --     near-identical). They fall back to `DiffAdd` and `DiffDelete`
+  --     respectively for the rare colourscheme that leaves `DiffText`
+  --     unset. Users can give each side its own colour.
   --   * "overleaf" leaves the row unpainted and overlays
   --     `DiffviewDiffAddInline`, derived from `DiffAdd` -- the natural
   --     "added" colour read against the normal background.
-  -- "unified" also marks the removed or replaced chars on the old line it
-  -- echoes above each modification with `DiffviewDiffUnifiedDeleteInline`,
-  -- derived from `DiffDelete`. Like the add group, its default matches the
-  -- line it sits on.
-  derive_inline_hl("DiffviewDiffAdd", "DiffviewDiffUnifiedAddInline")
-  derive_inline_hl("DiffviewDiffDelete", "DiffviewDiffUnifiedDeleteInline")
+  derive_inline_hl("DiffviewDiffText", "DiffviewDiffUnifiedAddInline", "DiffviewDiffAdd")
+  derive_inline_hl("DiffviewDiffText", "DiffviewDiffUnifiedDeleteInline", "DiffviewDiffDelete")
   derive_inline_hl("DiffviewDiffAdd", "DiffviewDiffAddInline")
 end
 

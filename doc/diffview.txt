@@ -1237,18 +1237,16 @@ view.inline                                     *diffview-config-view.inline*
                       paired/modified row.
                     • `DiffviewDiffUnifiedAddInline` for the changed char
                       ranges on paired ("unified") modifications. Default:
-                      `DiffviewDiffAdd`'s `bg` with no `fg`, the same as
-                      the row, so the changed chars only stand out once
-                      you give this group a stronger colour.
+                      |hl-DiffText|'s `bg` with no `fg`, falling back to
+                      `DiffviewDiffAdd`'s when `DiffText` has no `bg`.
                     • `DiffviewDiffUnifiedDeleteInline` for the removed or
                       replaced char ranges on the old lines that
                       "unified" style echoes above a modification, layered
                       over `DiffviewDiffDelete` and under tree-sitter
-                      syntax. Default: `DiffviewDiffDelete`'s `bg` with no
-                      `fg`, the same as the line, so the changed chars
-                      only stand out once you give this group a stronger
-                      colour. Skipped (too dissimilar) and unpaired old
-                      lines stay plain.
+                      syntax. Default: |hl-DiffText|'s `bg` with no `fg`,
+                      falling back to `DiffviewDiffDelete`'s when
+                      `DiffText` has no `bg`. Skipped (too dissimilar) and
+                      unpaired old lines stay plain.
                     • `DiffviewDiffAddInline` for the added char ranges in
                       "overleaf" style. Default: `DiffviewDiffAdd`'s `bg`.
                       These three groups drop `fg` so tree-sitter syntax

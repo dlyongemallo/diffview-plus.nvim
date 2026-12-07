@@ -107,11 +107,10 @@ Common questions, useful patterns, and known compatibility issues.
     `DiffviewDiffUnifiedDeleteInline` on the old line echoed above it,
     while the "overleaf" style uses `DiffviewDiffAddInline` for added
     chars and `DiffviewDiffDeleteInline` for the strikethrough
-    deletions. The unified groups take their background from
-    `DiffviewDiffAdd` and `DiffviewDiffDelete`, the same as the lines
-    they sit on, so give them stronger colours to make changed chars
-    stand out. The overleaf groups also derive from `DiffviewDiffAdd`
-    and `DiffviewDiffDelete`.
+    deletions. Both unified groups take their background from
+    `DiffText` by default, so added and removed chars share one colour;
+    set them separately to tell the two apart. The overleaf groups
+    derive from `DiffviewDiffAdd` and `DiffviewDiffDelete`.
   - diffview keeps a value you or your colourscheme set on these
     groups, before or after `setup()`, and only rebuilds a group that is
     empty or still holds the value it derived. `:colorscheme` empties
