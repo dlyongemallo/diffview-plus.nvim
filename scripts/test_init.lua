@@ -35,10 +35,14 @@ function M.setup()
   vim.opt.runtimepath:append(M.root())
   vim.opt.packpath = { M.root(".tests/site") }
   M.load("nvim-lua/plenary.nvim")
-  vim.env.XDG_CONFIG_HOME = M.root(".tests/config")
-  vim.env.XDG_DATA_HOME = M.root(".tests/data")
-  vim.env.XDG_STATE_HOME = M.root(".tests/state")
-  vim.env.XDG_CACHE_HOME = M.root(".tests/cache")
+  -- Give each parallel test worker its own `XDG_*` root inside Neovim's
+  -- per-process temp dir (cleaned up automatically on exit) so workers
+  -- cannot race on `mkdir` or clobber shared state/cache files.
+  local xdg_root = vim.fn.fnamemodify(vim.fn.tempname(), ":h") .. "/xdg"
+  vim.env.XDG_CONFIG_HOME = xdg_root .. "/config"
+  vim.env.XDG_DATA_HOME = xdg_root .. "/data"
+  vim.env.XDG_STATE_HOME = xdg_root .. "/state"
+  vim.env.XDG_CACHE_HOME = xdg_root .. "/cache"
   require("diffview.tests.init")
 end
 
