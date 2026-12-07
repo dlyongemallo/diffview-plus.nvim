@@ -492,10 +492,15 @@ COMMANDS                                        *diffview-commands*
                 Look for differences whose patch text contains added/removed
                 lines that match {pattern} (extended regular expression).
 
-        -S{pattern}
+        -S{string}
                 Look for differences that change the number of occurrences of
-                the specified {pattern} (extended regular expression) in a
-                file.
+                the specified literal {string} in a file. Combine with
+                `--pickaxe-regex` to treat {string} as an extended regular
+                expression.
+
+        --pickaxe-regex
+                Treat the {string} given to `-S` as an extended regular
+                expression instead of a literal string.
 
         --after={datetime}, --since={datetime}
                 List only commits after a certain date. {datetime} can be
@@ -3131,8 +3136,13 @@ LogOptions                                      *diffview.git.LogOptions*
 
             {S} (string)
                 Look for differences that change the number of occurrences of
-                the specified pattern (extended regular expression) in a
-                file.
+                the specified literal string in a file. Combine with
+                `pickaxe_regex = true` to treat the string as an extended
+                regular expression.
+
+            {pickaxe_regex} (boolean)
+                Treat the string given to `S` as an extended regular
+                expression instead of a literal string.
 
 ConflictCount                                   *diffview.ConflictCount*
 

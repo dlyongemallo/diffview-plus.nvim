@@ -5,6 +5,31 @@ CHANGELOG
 
 NOTE: Breaking changes and notable feature additions are listed here.
 
+                                                *diffview.changelog-pickaxe-regex*
+
+`:DiffviewFileHistory -S<string>` now matches `<string>` literally by default,
+matching `git log -S`. Previously, diffview always appended `--pickaxe-regex`,
+causing regex metacharacters (e.g., `.`, `(`, `)`) to be interpreted as a
+pattern with no way to opt out.
+
+Pass `--pickaxe-regex` on the command line, toggle it in the file history
+option panel (`-P`), or set `pickaxe_regex = true` under
+`file_history_panel.log_options.git.single_file` and
+`file_history_panel.log_options.git.multi_file` to restore regex matching for
+`-S`:
+>lua
+        require("diffview").setup({
+          file_history_panel = {
+            log_options = {
+              git = {
+                single_file = { pickaxe_regex = true },
+                multi_file = { pickaxe_regex = true },
+              },
+            },
+          },
+        })
+<
+
                                                 *diffview.changelog-git-lfs*
 
 `:DiffviewOpen` on a git-LFS-tracked file used to show the raw pointer

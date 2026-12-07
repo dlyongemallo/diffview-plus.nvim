@@ -2021,4 +2021,155 @@ describe("diffview.vcs.adapters.git", function()
       end)
     )
   end)
+
+  describe("file_history pickaxe -S and --pickaxe-regex", function()
+    it(
+      "omits --pickaxe-regex by default and emits it only with both -S and pickaxe_regex",
+      test_utils.async_test(function()
+        local repo, adapter = make_repo_and_adapter()
+
+        local ok, err = pcall(function()
+          local literal = adapter:prepare_fh_options({ S = "foo.bar", path_args = {} }, true)
+          assert.True(vim.tbl_contains(literal.flags, "-Sfoo.bar"))
+          assert.False(vim.tbl_contains(literal.flags, "--pickaxe-regex"))
+
+          local regex = adapter:prepare_fh_options(
+            { S = "foo.bar", pickaxe_regex = true, path_args = {} },
+            true
+          )
+          assert.True(vim.tbl_contains(regex.flags, "-Sfoo.bar"))
+          assert.True(vim.tbl_contains(regex.flags, "--pickaxe-regex"))
+
+          local unused = adapter:prepare_fh_options({ pickaxe_regex = true, path_args = {} }, true)
+          assert.False(vim.tbl_contains(unused.flags, "--pickaxe-regex"))
+        end)
+
+        vim.schedule(function()
+          pcall(vim.fn.delete, repo, "rf")
+        end)
+        async.await(async.scheduler())
+
+        if not ok then
+          error(err)
+        end
+      end)
+    )
+
+    it(
+      "matches -S literally by default and as ERE when --pickaxe-regex is passed",
+      test_utils.async_test(function()
+        local repo, adapter = make_repo_and_adapter()
+
+        local ok, err = pcall(function()
+          local sample = repo .. "/sample.txt"
+          local f = assert(io.open(sample, "w"))
+          f:write("fooXbar\nfoobar\n")
+          f:close()
+          run({ "git", "add", "sample.txt" }, repo)
+          run({ "git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "regex" }, repo)
+
+          -- Literal `-S` must not treat `.` or `()` as regex metacharacters.
+          assert.is_nil(
+            adapter:file_history_options(nil, { "sample.txt" }, arg_parser.parse({ "-Sfoo.bar" }))
+          )
+          assert.is_nil(
+            adapter:file_history_options(nil, { "sample.txt" }, arg_parser.parse({ "-Sfoo(bar)" }))
+          )
+
+          -- Opting into `--pickaxe-regex` matches `fooXbar` and `foobar`.
+          local re_dot = adapter:file_history_options(
+            nil,
+            { "sample.txt" },
+            arg_parser.parse({ "-Sfoo.bar", "--pickaxe-regex" })
+          )
+          assert.is_not_nil(re_dot)
+          assert.equals("foo.bar", re_dot.S)
+          assert.True(re_dot.pickaxe_regex)
+
+          local re_group = adapter:file_history_options(
+            nil,
+            { "sample.txt" },
+            arg_parser.parse({ "-Sfoo(bar)", "--pickaxe-regex" })
+          )
+          assert.is_not_nil(re_group)
+
+          -- Once literal `foo.bar` and `foo(bar)` exist, `-S` matches them
+          -- without `--pickaxe-regex`.
+          f = assert(io.open(sample, "a"))
+          f:write("foo.bar\nfoo(bar)\n")
+          f:close()
+          run({ "git", "add", "sample.txt" }, repo)
+          run({ "git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "literal" }, repo)
+
+          local lit_dot =
+            adapter:file_history_options(nil, { "sample.txt" }, arg_parser.parse({ "-Sfoo.bar" }))
+          assert.is_not_nil(lit_dot)
+          assert.equals("foo.bar", lit_dot.S)
+          assert.is_nil(lit_dot.pickaxe_regex)
+
+          local lit_group =
+            adapter:file_history_options(nil, { "sample.txt" }, arg_parser.parse({ "-Sfoo(bar)" }))
+          assert.is_not_nil(lit_group)
+        end)
+
+        vim.schedule(function()
+          pcall(vim.fn.delete, repo, "rf")
+        end)
+        async.await(async.scheduler())
+
+        if not ok then
+          error(err)
+        end
+      end)
+    )
+
+    it(
+      "honours log_options pickaxe_regex default and allows --pickaxe-regex=false override",
+      test_utils.async_test(function()
+        local config = require("diffview.config")
+        local original = vim.deepcopy(config.get_config())
+        local repo, adapter = make_repo_and_adapter()
+
+        local ok, err = pcall(function()
+          local sample = repo .. "/sample.txt"
+          local f = assert(io.open(sample, "w"))
+          f:write("fooXbar\n")
+          f:close()
+          run({ "git", "add", "sample.txt" }, repo)
+          run({ "git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "add fooXbar" }, repo)
+
+          config.setup({
+            file_history_panel = {
+              log_options = {
+                git = {
+                  single_file = { pickaxe_regex = true },
+                },
+              },
+            },
+          })
+
+          assert.is_not_nil(
+            adapter:file_history_options(nil, { "sample.txt" }, arg_parser.parse({ "-Sfoo.bar" }))
+          )
+          assert.is_nil(
+            adapter:file_history_options(
+              nil,
+              { "sample.txt" },
+              arg_parser.parse({ "-Sfoo.bar", "--pickaxe-regex=false" })
+            )
+          )
+        end)
+
+        config.setup(original)
+        vim.schedule(function()
+          pcall(vim.fn.delete, repo, "rf")
+        end)
+        async.await(async.scheduler())
+
+        if not ok then
+          error(err)
+        end
+      end)
+    )
+  end)
 end)

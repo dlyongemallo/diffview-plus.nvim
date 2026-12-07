@@ -849,6 +849,7 @@ M._config = M.defaults
 ---@field grep? string
 ---@field G? string
 ---@field S? string
+---@field pickaxe_regex boolean
 ---@field diff_merges? string
 ---@field rev_range? string
 ---@field base? string
@@ -897,6 +898,7 @@ M._config = M.defaults
 ---@field grep? string
 ---@field G? string
 ---@field S? string
+---@field pickaxe_regex? boolean
 ---@field diff_merges? string
 ---@field rev_range? string
 ---@field base? string
@@ -950,6 +952,7 @@ M.log_option_defaults = {
     grep = nil,
     G = nil,
     S = nil,
+    pickaxe_regex = false,
     path_args = {},
     rename_threshold = nil,
   },
