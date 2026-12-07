@@ -10,6 +10,7 @@ local M = {}
 local Diff3Mixed = oop.create_class("Diff3Mixed", Diff3)
 
 Diff3Mixed.name = "diff3_mixed"
+Diff3Mixed.ribbon_pairs = { { "a", "c" } }
 
 function Diff3Mixed:init(opt)
   self:super(opt)

@@ -214,8 +214,8 @@ M.defaults = {
   -- revision buffers. Set to 0 to disable this behaviour.
   large_file_threshold = 0,
   -- Override diffopt settings while diffview is open. Restored on close.
-  -- Keys: algorithm, context, linematch, indent_heuristic, iwhite, iwhiteall,
-  -- iwhiteeol, iblank, icase.
+  -- Keys: algorithm, context, linematch, filler, indent_heuristic, iwhite,
+  -- iwhiteall, iwhiteeol, iblank, icase.
   -- Example: { algorithm = "histogram", linematch = 60 }
   diffopt = {},
   clean_up_buffers = false, -- Delete file buffers created by diffview on close (only buffers not open before diffview).
@@ -324,6 +324,7 @@ M.defaults = {
   ---@field one_sided_layout DiffviewOneSidedLayout
   ---@field cycle_layouts DiffviewCycleLayouts
   ---@field inline DiffviewInlineConfig
+  ---@field connector_ribbons DiffviewConnectorRibbonsConfig
 
   ---@class DiffviewViewConfig.user
   ---@field default? DiffviewStandardViewTypeConfig.user Config for changed files, and staged files in diff views.
@@ -335,6 +336,7 @@ M.defaults = {
   ---@field one_sided_layout? DiffviewOneSidedLayout Layout used for files whose diff is one-sided (status `A`/`?` or `D`). `"default"` keeps the configured layout (a Diff2 leaves an empty pane; a `diff1_plain` keeps its diff-mode chrome). `"raw"` substitutes `diff1_raw`: a single non-diff window where `A`/`?` shows the b-side directly (editable working-tree buffer when b is `LOCAL`, read-only when b is a commit rev) and `D` shows the pre-deletion content from `revs.a` (read-only when that's a commit; editable when it's the index, with `:w` writing back via the usual STAGE-0 path). Applies to both diff views and file history views, and to `diff1_plain` and Diff2 base layouts. Has no effect on `diff1_inline` (which already renders one-sided content coherently), on renames, modifications, merge conflicts, or when file history's `pin_local` mode owns the right-hand window. See `|diffview-config-view.one_sided_layout|`.
   ---@field cycle_layouts? DiffviewCycleLayouts.user Layouts to cycle through with `cycle_layout`.
   ---@field inline? DiffviewInlineConfig.user Options that apply to the `diff1_inline` layout.
+  ---@field connector_ribbons? DiffviewConnectorRibbonsConfig.user Options for Unicode sub-cell connector ribbons between side-by-side diff panes.
   view = {
     ---@class DiffviewStandardViewTypeConfig
     ---@field layout DiffviewStandardLayout|DiffviewInferredLayout
@@ -450,6 +452,24 @@ M.defaults = {
       -- Fold unchanged regions with 'foldmethod' set to "expr". The number
       -- of visible context lines follows the `context:N` value in 'diffopt'.
       fold_unchanged = false,
+    },
+
+    ---@alias DiffviewConnectorRibbonStyle "halfblock"|"sextant"
+    ---@class DiffviewConnectorRibbonsConfig
+    ---@field enabled boolean
+    ---@field style DiffviewConnectorRibbonStyle
+    ---@field width integer
+
+    ---@class DiffviewConnectorRibbonsConfig.user
+    ---@field enabled? boolean Show Unicode sub-cell connector ribbons in a narrow divider window between side-by-side diff panes.
+    ---@field style? DiffviewConnectorRibbonStyle Glyph style used to rasterise connector ribbons: `"halfblock"` (universal 2x vertical resolution) or `"sextant"` (2x3 Legacy Computing sub-cells).
+    ---@field width? integer Width in columns of each connector divider window (1 to 12).
+    -- Options for Unicode sub-cell connector ribbons between side-by-side diff
+    -- panes (`diff2_horizontal*`, `diff3_horizontal`, `diff3_mixed`, `diff4_mixed`).
+    connector_ribbons = {
+      enabled = false,
+      style = "halfblock",
+      width = 3,
     },
   },
 
@@ -1718,6 +1738,36 @@ function M.setup(user_config)
   validate.boolean(view.inline, "fold_unchanged", d.view.inline.fold_unchanged, {
     path = "view.inline.fold_unchanged",
   })
+
+  validate.table(view, "connector_ribbons", d.view.connector_ribbons, {
+    path = "view.connector_ribbons",
+  })
+  validate.boolean(
+    view.connector_ribbons,
+    "enabled",
+    d.view.connector_ribbons.enabled,
+    { path = "view.connector_ribbons.enabled" }
+  )
+  validate.enum(
+    view.connector_ribbons,
+    "style",
+    { "halfblock", "sextant" },
+    d.view.connector_ribbons.style,
+    { path = "view.connector_ribbons.style" }
+  )
+  validate.integer(view.connector_ribbons, "width", d.view.connector_ribbons.width, {
+    min = 1,
+    max = 12,
+    path = "view.connector_ribbons.width",
+  })
+
+  if view.connector_ribbons.enabled and c.diffopt.filler == true then
+    utils.warn(
+      "`view.connector_ribbons.enabled` and `diffopt.filler = true` are incompatible: "
+        .. "filler lines pad both sides to equal heights and flatten connector ribbons into horizontal blocks. "
+        .. "Connector ribbons take precedence and remove `filler` from `'diffopt'` while active."
+    )
+  end
 
   -- file_panel
   validate.table(c, "file_panel", d.file_panel)

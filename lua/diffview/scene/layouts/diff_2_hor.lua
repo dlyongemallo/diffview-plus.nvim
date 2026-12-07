@@ -10,6 +10,7 @@ local M = {}
 local Diff2Hor = oop.create_class("Diff2Hor", Diff2)
 
 Diff2Hor.name = "diff2_horizontal"
+Diff2Hor.ribbon_pairs = { { "a", "b" } }
 
 ---@param opt Diff2.init.Opt
 function Diff2Hor:init(opt)

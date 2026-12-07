@@ -10,6 +10,7 @@ local M = {}
 local Diff3Hor = oop.create_class("Diff3Hor", Diff3)
 
 Diff3Hor.name = "diff3_horizontal"
+Diff3Hor.ribbon_pairs = { { "a", "b" }, { "b", "c" } }
 
 function Diff3Hor:init(opt)
   self:super(opt)

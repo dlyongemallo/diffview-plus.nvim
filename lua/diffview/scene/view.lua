@@ -18,6 +18,7 @@ local M = {}
 
 -- Boolean diffopt flags that can be toggled.
 local diffopt_bool_flags = {
+  "filler",
   "indent-heuristic",
   "iwhite",
   "iwhiteall",
@@ -33,10 +34,13 @@ local function get_diffopt_parts()
   return vim.split(vim.o.diffopt, ",", { trimempty = true })
 end
 
----Write parts back to the global diffopt option.
+---Write parts back to the global diffopt option when changed.
 ---@param parts string[]
 local function set_diffopt_parts(parts)
-  vim.o.diffopt = table.concat(parts, ",")
+  local next_val = table.concat(parts, ",")
+  if vim.o.diffopt ~= next_val then
+    api.nvim_set_option_value("diffopt", next_val, {})
+  end
 end
 
 ---@param parts string[]
@@ -133,7 +137,7 @@ local function apply_prefix_diffopt(parts, saved, changes, prefix, val)
   local entry = changes[prefix]
   if entry then
     local has_applied, has_other = inspect_prefix(parts, prefix, entry.applied)
-    if not has_applied or has_other then
+    if (entry.applied and not has_applied) or has_other then
       -- User manually edited this key since the previous apply; preserve it.
       return
     end
@@ -143,10 +147,31 @@ local function apply_prefix_diffopt(parts, saved, changes, prefix, val)
   parts[#parts + 1] = val
 end
 
+---Return true when `view` is using connector ribbons on `layout` (or its active
+---layout when omitted).
 ---@param view View
-local function apply_diffopt(view)
+---@param layout? Layout
+---@return boolean
+local function view_uses_ribbons(view, layout)
+  local ribbons_conf = config.get_config().view.connector_ribbons
+  if not (ribbons_conf and ribbons_conf.enabled) then
+    return false
+  end
+  local target = layout or view.cur_layout
+  return target ~= nil and target.ribbon_pairs ~= nil and #target.ribbon_pairs > 0
+end
+
+---@param view View
+---@param layout? Layout
+local function apply_diffopt(view, layout)
+  if view.tabpage and not view:is_cur_tabpage() then
+    return
+  end
+
   local conf = config.get_config().diffopt
-  if not conf or vim.tbl_isempty(conf) then
+  local has_diffopt = conf and not vim.tbl_isempty(conf)
+  local use_ribbons = view_uses_ribbons(view, layout)
+  if not has_diffopt and not use_ribbons then
     return
   end
 
@@ -164,33 +189,71 @@ local function apply_diffopt(view)
   end
   local parts = get_diffopt_parts()
 
-  if conf.algorithm then
-    apply_prefix_diffopt(parts, saved, changes, "algorithm:", "algorithm:" .. conf.algorithm)
-  end
+  if has_diffopt then
+    if conf.algorithm then
+      apply_prefix_diffopt(parts, saved, changes, "algorithm:", "algorithm:" .. conf.algorithm)
+    end
 
-  if conf.context ~= nil then
-    apply_prefix_diffopt(parts, saved, changes, "context:", "context:" .. conf.context)
-  end
+    if conf.context ~= nil then
+      apply_prefix_diffopt(parts, saved, changes, "context:", "context:" .. conf.context)
+    end
 
-  if conf.linematch ~= nil then
-    apply_prefix_diffopt(parts, saved, changes, "linematch:", "linematch:" .. conf.linematch)
-  end
+    if conf.linematch ~= nil and not use_ribbons then
+      apply_prefix_diffopt(parts, saved, changes, "linematch:", "linematch:" .. conf.linematch)
+    end
 
-  for _, flag in ipairs(diffopt_bool_flags) do
-    -- Convert config key (underscore-separated) to diffopt flag (hyphenated).
-    local key = flag:gsub("-", "_")
-    if conf[key] ~= nil then
-      local entry = changes[flag]
-      if not entry or find_exact(parts, flag) == entry.applied then
-        local saved_vals = find_exact(saved, flag) and { flag } or {}
-        local applied_val = conf[key] and flag or false
-        record_diffopt_change(changes, flag, false, saved_vals, applied_val)
-        strip_exact(parts, flag)
-        if conf[key] then
-          parts[#parts + 1] = flag
+    for _, flag in ipairs(diffopt_bool_flags) do
+      -- Convert config key (underscore-separated) to diffopt flag (hyphenated).
+      local key = flag:gsub("-", "_")
+      if conf[key] ~= nil then
+        local entry = changes[flag]
+        if not entry or find_exact(parts, flag) == entry.applied then
+          local saved_vals = find_exact(saved, flag) and { flag } or {}
+          local applied_val = conf[key] and flag or false
+          record_diffopt_change(changes, flag, false, saved_vals, applied_val)
+          strip_exact(parts, flag)
+          if conf[key] then
+            parts[#parts + 1] = flag
+          end
         end
       end
     end
+  end
+
+  -- Ribbons need both sides at their true visual heights so bands can bend.
+  -- Strip `linematch:` alongside `filler` because Neovim's `linematch` path
+  -- still draws filler rows into the viewport even when `filler` is absent,
+  -- while `nvim_win_text_height()`, `screenpos()`, and Neovim's own redraw
+  -- calculations report zero fillers (misaligning ribbons and corrupting
+  -- partial redraws on cursor moves). `'diffopt'` is global in Neovim, so this
+  -- also affects unrelated diff windows while this tabpage is active;
+  -- `restore_diffopt` puts both back on tab leave, layout switch, or close.
+  if use_ribbons then
+    local entry = changes["filler"]
+    if not entry or find_exact(parts, "filler") == entry.applied then
+      local saved_vals = find_exact(saved, "filler") and { "filler" } or {}
+      record_diffopt_change(changes, "filler", false, saved_vals, false)
+      strip_exact(parts, "filler")
+    end
+    local lm_entry = changes["linematch:"]
+    local lm_can_strip = true
+    if lm_entry then
+      local has_applied, has_other = inspect_prefix(parts, "linematch:", lm_entry.applied)
+      if (lm_entry.applied and not has_applied) or has_other then
+        lm_can_strip = false
+      end
+    end
+    if lm_can_strip then
+      record_diffopt_change(
+        changes,
+        "linematch:",
+        true,
+        find_all_prefix(saved, "linematch:"),
+        false
+      )
+      strip_prefix(parts, "linematch:")
+    end
+    view._ribbons_stripped_filler = true
   end
 
   -- Only capture on first apply so edits before a re-apply still bypass the fast path.
@@ -218,14 +281,20 @@ local function restore_diffopt(view)
         if not unchanged then
           if change.is_prefix then
             local has_applied, has_other = inspect_prefix(parts, key, change.applied)
-            if has_applied and change.applied then
-              -- Always strip the temporary entry written by Diffview, even when
-              -- the user appended a manual alternative with the same prefix.
-              strip_exact(parts, change.applied)
-              if not has_other then
-                for _, v in ipairs(change.saved) do
-                  parts[#parts + 1] = v
+            if change.applied then
+              if has_applied then
+                -- Always strip the temporary entry written by Diffview, even when
+                -- the user appended a manual alternative with the same prefix.
+                strip_exact(parts, change.applied)
+                if not has_other then
+                  for _, v in ipairs(change.saved) do
+                    parts[#parts + 1] = v
+                  end
                 end
+              end
+            elseif not has_other then
+              for _, v in ipairs(change.saved) do
+                parts[#parts + 1] = v
               end
             end
           else
@@ -245,6 +314,27 @@ local function restore_diffopt(view)
   end
   view._applied_diffopt = nil
   view._diffopt_changes = nil
+  view._ribbons_stripped_filler = nil
+end
+
+---Re-apply view `'diffopt'` overrides for `layout` (defaulting to
+---`view.cur_layout`) while preserving the user's original `'diffopt'` snapshot.
+---@param view View
+---@param layout? Layout
+local function sync_diffopt(view, layout)
+  local ribbons_conf = config.get_config().view.connector_ribbons
+  if
+    not (ribbons_conf and ribbons_conf.enabled)
+    and not view._ribbons_stripped_filler
+    and not view._saved_diffopt
+  then
+    return
+  end
+  if view.tabpage and not view:is_cur_tabpage() then
+    return
+  end
+  restore_diffopt(view)
+  apply_diffopt(view, layout)
 end
 
 ---@enum LayoutMode
@@ -262,9 +352,11 @@ local LayoutMode = oop.enum({
 ---@field default_layout Layout (class)
 ---@field ready boolean
 ---@field closing Signal
+---@field cur_layout? Layout Current layout; defined on `StandardView` subclasses.
 ---@field _saved_diffopt string[]? Per-view saved diffopt value before overrides.
 ---@field _applied_diffopt string? Per-view `diffopt` string written on first apply.
 ---@field _diffopt_changes table<string, diffview.DiffoptChange>? Per-key `diffopt` mutations applied by this view.
+---@field _ribbons_stripped_filler? boolean Marker set while this view has stripped `filler`/`linematch:*` for connector ribbons.
 ---@field _global_callbacks table<any, function> # Callbacks registered on the global emitter, keyed by event.
 local View = oop.create_class("View")
 
@@ -323,8 +415,8 @@ function View:open()
   vim.cmd("tab split")
   self.tabpage = api.nvim_get_current_tabpage()
   self:init_layout()
-  self:post_open()
   apply_diffopt(self)
+  self:post_open()
   DiffviewGlobal.emitter:emit("view_opened", self)
   DiffviewGlobal.emitter:emit("view_enter", self)
   -- No wait guard here: `init_layout` synchronously drops `File.NULL_FILE`
@@ -368,6 +460,20 @@ end
 
 function View:is_cur_tabpage()
   return self.tabpage == api.nvim_get_current_tabpage()
+end
+
+---Apply this view's `'diffopt'` overrides (including stripping `filler` when
+---connector ribbons are active). Safe to call repeatedly.
+function View:apply_diffopt()
+  apply_diffopt(self)
+end
+
+---Re-synchronise view-level `'diffopt'` overrides (e.g., before/after swapping
+---between horizontal and vertical/inline layouts when connector ribbons are
+---enabled).
+---@param layout? Layout
+function View:sync_diffopt(layout)
+  sync_diffopt(self, layout)
 end
 
 ---@return boolean
@@ -445,6 +551,7 @@ M.View = View
 M._test = {
   apply_diffopt = apply_diffopt,
   restore_diffopt = restore_diffopt,
+  sync_diffopt = sync_diffopt,
 }
 
 return M

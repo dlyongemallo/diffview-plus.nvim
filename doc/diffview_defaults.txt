@@ -139,6 +139,16 @@ DEFAULT CONFIG                                  *diffview.defaults*
         -- follows `context:N` in 'diffopt' (6 lines when omitted).
         fold_unchanged = false,
       },
+      -- Options for Unicode sub-cell connector ribbons between side-by-side
+      -- diff panes (`diff2_horizontal*`, `diff3_horizontal`, `diff3_mixed`,
+      -- `diff4_mixed`). Temporarily strips `filler` and any `linematch:*`
+      -- entries from the global `'diffopt'` while a ribbon layout is active
+      -- (restored on tab leave/close).
+      connector_ribbons = {
+        enabled = false,
+        style = "halfblock",  -- "halfblock" or "sextant".
+        width = 3,            -- Total width in columns (1 to 12).
+      },
     },
     file_panel = {
       listing_style = "tree",             -- One of 'list' or 'tree'
