@@ -208,6 +208,166 @@ for m = 0, 63 do
   SEXTANT_LUT[m] = sextant_char(m)
 end
 
+-- Unicode 13.0 Symbols for Legacy Computing smooth mosaic wedges
+-- (`U+1FB3C..U+1FB67`) plus Geometric Shapes triangles (`◢ ◣ ◤ ◥`).
+-- Coordinates use vertical thirds `0..3` (`0` = top, `1` = 1/3, `2` = 2/3,
+-- `3` = bottom) on the left (`yL`) and right (`yR`) cell edges.
+local WEDGE_BELOW = {
+  [0] = {
+    [1] = utf8_char(0x1FB4D),
+    [2] = utf8_char(0x1FB4F),
+    [3] = utf8_char(0x25E3), -- ◣
+  },
+  [1] = {
+    [0] = utf8_char(0x1FB42),
+    [2] = utf8_char(0x1FB51),
+    [3] = utf8_char(0x1FB3F),
+  },
+  [2] = {
+    [0] = utf8_char(0x1FB44),
+    [1] = utf8_char(0x1FB46),
+    [3] = utf8_char(0x1FB3D),
+  },
+  [3] = {
+    [0] = utf8_char(0x25E2), -- ◢
+    [1] = utf8_char(0x1FB4A),
+    [2] = utf8_char(0x1FB48),
+  },
+}
+
+local WEDGE_ABOVE = {
+  [0] = {
+    [1] = utf8_char(0x1FB63),
+    [2] = utf8_char(0x1FB65),
+    [3] = utf8_char(0x25E5), -- ◥
+  },
+  [1] = {
+    [0] = utf8_char(0x1FB58),
+    [2] = utf8_char(0x1FB67),
+    [3] = utf8_char(0x1FB55),
+  },
+  [2] = {
+    [0] = utf8_char(0x1FB5A),
+    [1] = utf8_char(0x1FB5C),
+    [3] = utf8_char(0x1FB53),
+  },
+  [3] = {
+    [0] = utf8_char(0x25E4), -- ◤
+    [1] = utf8_char(0x1FB60),
+    [2] = utf8_char(0x1FB5E),
+  },
+}
+
+-- Steep diagonals crossing the horizontal midpoint (`x = 0.5`) of the top or
+-- bottom cell edge.
+local STEEP_BELOW = {
+  rise_top = { [1] = utf8_char(0x1FB41), [2] = utf8_char(0x1FB43), [3] = utf8_char(0x1FB45) },
+  rise_bot = { [0] = utf8_char(0x1FB4B), [1] = utf8_char(0x1FB49), [2] = utf8_char(0x1FB47) },
+  fall_bot = { [0] = utf8_char(0x1FB40), [1] = utf8_char(0x1FB3E), [2] = utf8_char(0x1FB3C) },
+  fall_top = { [1] = utf8_char(0x1FB4C), [2] = utf8_char(0x1FB4E), [3] = utf8_char(0x1FB50) },
+}
+
+local STEEP_ABOVE = {
+  rise_top = { [1] = utf8_char(0x1FB57), [2] = utf8_char(0x1FB59), [3] = utf8_char(0x1FB5B) },
+  rise_bot = { [0] = utf8_char(0x1FB61), [1] = utf8_char(0x1FB5F), [2] = utf8_char(0x1FB5D) },
+  fall_bot = { [0] = utf8_char(0x1FB56), [1] = utf8_char(0x1FB54), [2] = utf8_char(0x1FB52) },
+  fall_top = { [1] = utf8_char(0x1FB62), [2] = utf8_char(0x1FB64), [3] = utf8_char(0x1FB66) },
+}
+
+local FLAT_BELOW = { [1] = SEXTANT_LUT[60], [2] = SEXTANT_LUT[48] }
+local FLAT_ABOVE = { [1] = SEXTANT_LUT[3], [2] = SEXTANT_LUT[15] }
+
+---Detect whether the active terminal natively renders Unicode 13.0 Symbols for
+---Legacy Computing (`U+1FB00..U+1FB6F`, including smooth mosaic wedges).
+---
+---No terminal escape sequence can probe glyph rendering reliably (width queries
+---only report column width, not missing-glyph tofu). Detection is therefore
+---conservative: it checks direct-TTY sessions against known terminals with
+---built-in geometric Legacy Computing renderers and verifies single-column
+---display width. Multiplexers (`tmux`/`screen`), SSH without forwarded vars,
+---and GUIs return `false` unless `style = "wedge"` is set explicitly.
+---@param env? table<string, string?>
+---@param uis? table[]
+---@return boolean
+local function supports_legacy_computing(env, uis)
+  if
+    vim.fn.strdisplaywidth(CHAR_FULL_BLOCK) ~= 1
+    or vim.fn.strdisplaywidth(SEXTANT_LUT[1]) ~= 1
+    or vim.fn.strdisplaywidth(SEXTANT_LUT[21]) ~= 1
+    or vim.fn.strdisplaywidth(SEXTANT_LUT[42]) ~= 1
+    or vim.fn.strdisplaywidth(WEDGE_BELOW[1][0]) ~= 1
+    or vim.fn.strdisplaywidth(WEDGE_ABOVE[1][2]) ~= 1
+    or vim.fn.strdisplaywidth(WEDGE_BELOW[3][0]) ~= 1
+  then
+    return false
+  end
+
+  local e = env or vim.env
+  if (e.TMUX and e.TMUX ~= "") or (e.STY and e.STY ~= "") then
+    return false
+  end
+
+  if not env and vim.g.neovide ~= nil then
+    return false
+  end
+  local ui_list = uis or api.nvim_list_uis()
+  if #ui_list > 0 then
+    local has_tty = false
+    for _, ui in ipairs(ui_list) do
+      if ui.stdout_tty then
+        has_tty = true
+        break
+      end
+    end
+    if not has_tty then
+      return false
+    end
+  end
+
+  local term = e.TERM or ""
+  local prog = e.TERM_PROGRAM or ""
+
+  if (e.KITTY_WINDOW_ID and e.KITTY_WINDOW_ID ~= "") or term == "xterm-kitty" then
+    return true
+  end
+  if
+    (e.GHOSTTY_RESOURCES_DIR and e.GHOSTTY_RESOURCES_DIR ~= "")
+    or term == "xterm-ghostty"
+    or prog == "ghostty"
+  then
+    return true
+  end
+  if
+    (e.WEZTERM_EXECUTABLE and e.WEZTERM_EXECUTABLE ~= "")
+    or (e.WEZTERM_PANE and e.WEZTERM_PANE ~= "")
+    or prog == "WezTerm"
+  then
+    return true
+  end
+  if
+    (e.ALACRITTY_WINDOW_ID and e.ALACRITTY_WINDOW_ID ~= "")
+    or (e.ALACRITTY_SOCKET and e.ALACRITTY_SOCKET ~= "")
+    or term == "alacritty"
+  then
+    return true
+  end
+  if term == "foot" or term == "foot-extra" or term == "foot-direct" then
+    return true
+  end
+  if e.WT_SESSION and e.WT_SESSION ~= "" then
+    return true
+  end
+  if (e.CONTOUR_PROFILE and e.CONTOUR_PROFILE ~= "") or prog == "contour" then
+    return true
+  end
+  local konsole_ver = tonumber(e.KONSOLE_VERSION or "")
+  if konsole_ver and konsole_ver >= 240000 then
+    return true
+  end
+
+  return false
+end
+
 ---@return boolean
 local function diffopt_has_filler()
   return vim.tbl_contains(vim.split(vim.o.diffopt, ",", { trimempty = true }), "filler")
@@ -1299,14 +1459,35 @@ local function ensure_min_thickness(top, bottom)
   return mid - 0.5, mid + 0.5
 end
 
----Resolve the effective rasterisation style after checking glyph display widths.
----Under `'ambiwidth'` = `"double"`, half-block, full-block, and left-half
----glyphs occupy two columns and would clip or distort inside a narrow divider;
----fall back to single-column space cells (`"block"`) with background highlights.
+---Resolve the effective rasterisation style after checking terminal capability
+---(for `"auto"`) and glyph display widths. Under `'ambiwidth'` = `"double"`,
+---block and Legacy Computing glyphs occupy two columns and would clip inside a
+---narrow divider; fall back to single-column space cells (`"block"`) with
+---background highlights.
 ---@param style DiffviewConnectorRibbonStyle
----@return "halfblock"|"sextant"|"block"
+---@return "halfblock"|"sextant"|"wedge"|"block"
 local function effective_raster_style(style)
-  if style == "sextant" then
+  local target = style
+  if target == "auto" then
+    target = supports_legacy_computing() and "wedge" or "halfblock"
+  end
+
+  if target == "wedge" then
+    if
+      vim.fn.strdisplaywidth(CHAR_FULL_BLOCK) == 1
+      and vim.fn.strdisplaywidth(SEXTANT_LUT[1]) == 1
+      and vim.fn.strdisplaywidth(SEXTANT_LUT[21]) == 1
+      and vim.fn.strdisplaywidth(SEXTANT_LUT[42]) == 1
+      and vim.fn.strdisplaywidth(WEDGE_BELOW[1][0]) == 1
+      and vim.fn.strdisplaywidth(WEDGE_ABOVE[1][2]) == 1
+      and vim.fn.strdisplaywidth(WEDGE_BELOW[3][0]) == 1
+    then
+      return "wedge"
+    end
+    return "block"
+  end
+
+  if target == "sextant" then
     if
       vim.fn.strdisplaywidth(CHAR_FULL_BLOCK) == 1
       and vim.fn.strdisplaywidth(SEXTANT_LUT[1]) == 1
@@ -1328,6 +1509,88 @@ local function effective_raster_style(style)
   return "block"
 end
 
+---Map a continuous line segment crossing a unit cell from `(0, yL)` to
+---`(1, yR)` to the nearest smooth mosaic wedge glyph (filling below the line
+---when `fill_below` is true, or above it when false), plus a canonical edge
+---signature so touching complementary ribbons merge seamlessly into one cell.
+---@param yL number
+---@param yR number
+---@param fill_below boolean
+---@return string? glyph `nil` when the cell is empty.
+---@return string state `"full"`, `"empty"`, or an edge signature.
+local function edge_to_wedge(yL, yR, fill_below)
+  if yL <= 0 and yR <= 0 then
+    if fill_below then
+      return CHAR_FULL_BLOCK, "full"
+    end
+    return nil, "empty"
+  end
+  if yL >= 1 and yR >= 1 then
+    if fill_below then
+      return nil, "empty"
+    end
+    return CHAR_FULL_BLOCK, "full"
+  end
+
+  local steep_tbl = fill_below and STEEP_BELOW or STEEP_ABOVE
+  if yL > yR then
+    -- Rising left-to-right.
+    if yR < 0 and yL > 0 then
+      local x_top = yL / (yL - yR)
+      if x_top < 0.25 then
+        return fill_below and CHAR_FULL_BLOCK or nil, fill_below and "full" or "empty"
+      elseif x_top <= 0.75 then
+        local ql = math.max(1, math.min(3, math.floor(yL * 3 + 0.5)))
+        return steep_tbl.rise_top[ql], "sr_top:" .. ql
+      end
+    elseif yL > 1 and yR < 1 then
+      local x_bot = (yL - 1) / (yL - yR)
+      if x_bot > 0.75 then
+        return fill_below and nil or CHAR_FULL_BLOCK, fill_below and "empty" or "full"
+      elseif x_bot >= 0.25 then
+        local qr = math.max(0, math.min(2, math.floor(yR * 3 + 0.5)))
+        return steep_tbl.rise_bot[qr], "sr_bot:" .. qr
+      end
+    end
+  elseif yL < yR then
+    -- Falling left-to-right.
+    if yR > 1 and yL < 1 then
+      local x_bot = (1 - yL) / (yR - yL)
+      if x_bot < 0.25 then
+        return fill_below and nil or CHAR_FULL_BLOCK, fill_below and "empty" or "full"
+      elseif x_bot <= 0.75 then
+        local ql = math.max(0, math.min(2, math.floor(yL * 3 + 0.5)))
+        return steep_tbl.fall_bot[ql], "sf_bot:" .. ql
+      end
+    elseif yL < 0 and yR > 0 then
+      local x_top = -yL / (yR - yL)
+      if x_top > 0.75 then
+        return fill_below and CHAR_FULL_BLOCK or nil, fill_below and "full" or "empty"
+      elseif x_top >= 0.25 then
+        local qr = math.max(1, math.min(3, math.floor(yR * 3 + 0.5)))
+        return steep_tbl.fall_top[qr], "sf_top:" .. qr
+      end
+    end
+  end
+
+  local cl = math.max(0, math.min(1, yL))
+  local cr = math.max(0, math.min(1, yR))
+  local ql = math.floor(cl * 3 + 0.5)
+  local qr = math.floor(cr * 3 + 0.5)
+  if ql == qr then
+    if ql == 0 then
+      return fill_below and CHAR_FULL_BLOCK or nil, fill_below and "full" or "empty"
+    elseif ql == 3 then
+      return fill_below and nil or CHAR_FULL_BLOCK, fill_below and "empty" or "full"
+    end
+    local flat_tbl = fill_below and FLAT_BELOW or FLAT_ABOVE
+    return flat_tbl[ql], "flat:" .. ql
+  end
+
+  local diag_tbl = fill_below and WEDGE_BELOW or WEDGE_ABOVE
+  return diag_tbl[ql][qr], "e:" .. ql .. ":" .. qr
+end
+
 local HAS_WIN_MOUSE_OPT = vim.fn.has("nvim-0.11") == 1
 
 ---Read the user's vertical window separator character, guaranteed single-column.
@@ -1347,8 +1610,245 @@ local function vertical_sep_char()
 end
 
 ---Rasterise `ribbons` onto a `width x height` terminal cell grid using
----`"halfblock"` (1x2 sub-cells), `"sextant"` (2x3 sub-cells), or single-column
----`"block"` fallback when `'ambiwidth'` makes block glyphs double-width.
+---Unicode Legacy Computing smooth mosaic wedges (`U+1FB3C..U+1FB67` + `◢◣◤◥`),
+---falling back per-cell to 2x3 sextants only when both top and bottom edges of
+---a thin ribbon cross inside the same cell.
+---@param ribbons diffview.RibbonSpan[]
+---@param width integer
+---@param height integer
+---@param palette diffview.RibbonPalette
+---@param sep_char? string
+---@return string[] lines
+---@return { [1]: integer, [2]: integer, [3]: integer, [4]: string }[] hls
+local function rasterize_wedge(ribbons, width, height, palette, sep_char)
+  local sep_col = math.floor(width / 2)
+  if #ribbons == 0 then
+    local lines = {}
+    local hls = {}
+    if sep_char then
+      local sep_len = #sep_char
+      local line = string.rep(" ", sep_col) .. sep_char .. string.rep(" ", width - sep_col - 1)
+      for row = 0, height - 1 do
+        lines[row + 1] = line
+        hls[#hls + 1] = { row, sep_col, sep_col + sep_len, "WinSeparator" }
+      end
+    else
+      local blank = string.rep(" ", width)
+      for row = 0, height - 1 do
+        lines[row + 1] = blank
+      end
+    end
+    return lines, hls
+  end
+
+  -- Precompute per-ribbon, per-column continuous row bounds `[top_L, top_R]`
+  -- and `[bot_L, bot_R]` in cell-row coordinates (`1/3`-row minimum thickness).
+  local curves = {}
+  local inv_sub = 1 / 3
+  for ri, r in ipairs(ribbons) do
+    local lt, lb = side_sub_bounds(r.left_top, r.left_bottom, 3)
+    local rt, rb = side_sub_bounds(r.right_top, r.right_bottom, 3)
+    local cols = {}
+    for col = 0, width - 1 do
+      local e0 = ease(col / width)
+      local e1 = ease((col + 1) / width)
+      local tl, bl = ensure_min_thickness(lt + (rt - lt) * e0, lb + (rb - lb) * e0)
+      local tr, br = ensure_min_thickness(lt + (rt - lt) * e1, lb + (rb - lb) * e1)
+      cols[col] = {
+        tl = tl * inv_sub,
+        tr = tr * inv_sub,
+        bl = bl * inv_sub,
+        br = br * inv_sub,
+      }
+    end
+    curves[ri] = { kind = r.kind, lt = lt, lb = lb, rt = rt, rb = rb, cols = cols }
+  end
+
+  -- Helper: evaluate a single thin/complex cell using 2x3 sextant sampling.
+  local function sextant_fallback_cell(row, col)
+    local k1, m1, n1 = nil, 0, 0
+    local k2, m2, n2 = nil, 0, 0
+    local total_mask = 0
+    local mask_bit = 1
+    local grid_w = width * 2
+    local sy0 = row * 3
+    local sx0 = col * 2
+    for dy = 0, 2 do
+      local sy = sy0 + dy
+      for dx = 0, 1 do
+        local sx = sx0 + dx
+        local step = ease((sx + 0.5) / grid_w)
+        local hit = nil
+        for _, c in ipairs(curves) do
+          local top, bot = ensure_min_thickness(
+            c.lt + (c.rt - c.lt) * step,
+            c.lb + (c.rb - c.lb) * step
+          )
+          local y0 = math.floor(top)
+          local y1 = math.ceil(bot) - 1
+          if sy >= y0 and sy <= y1 then
+            hit = c.kind
+          end
+        end
+        if hit then
+          total_mask = total_mask + mask_bit
+          if not k1 or hit == k1 then
+            k1 = hit
+            m1 = m1 + mask_bit
+            n1 = n1 + 1
+          elseif not k2 or hit == k2 then
+            k2 = hit
+            m2 = m2 + mask_bit
+            n2 = n2 + 1
+          else
+            m2 = m2 + mask_bit
+            n2 = n2 + 1
+          end
+        end
+        mask_bit = mask_bit * 2
+      end
+    end
+    if k1 and not k2 then
+      local c1 = palette[k1]
+      if m1 == 63 then
+        return CHAR_FULL_BLOCK, get_hl_group(c1, c1)
+      end
+      return SEXTANT_LUT[m1], get_hl_group(c1, nil)
+    elseif k1 and k2 then
+      if total_mask == 63 then
+        return SEXTANT_LUT[m1], get_hl_group(palette[k1], palette[k2])
+      elseif n1 >= n2 then
+        return SEXTANT_LUT[m1], get_hl_group(palette[k1], nil)
+      else
+        return SEXTANT_LUT[m2], get_hl_group(palette[k2], nil)
+      end
+    end
+    return nil, nil
+  end
+
+  local lines = {}
+  local hls = {}
+  for row = 0, height - 1 do
+    local chars = {}
+    local byte_pos = 0
+    local run_hl = nil
+    local run_start = 0
+
+    local function flush_run()
+      if run_hl and byte_pos > run_start then
+        hls[#hls + 1] = { row, run_start, byte_pos, run_hl }
+      end
+    end
+
+    for col = 0, width - 1 do
+      local state = nil
+      local use_sextant = false
+
+      for _, c in ipairs(curves) do
+        local seg = c.cols[col]
+        local tl = seg.tl - row
+        local tr = seg.tr - row
+        local bl = seg.bl - row
+        local br = seg.br - row
+
+        if not ((bl <= 0 and br <= 0) or (tl >= 1 and tr >= 1)) then
+          local top_above = tl <= 0 and tr <= 0
+          local bot_below = bl >= 1 and br >= 1
+
+          if top_above and bot_below then
+            state = { mode = "full", kind = c.kind }
+            use_sextant = false
+          elseif bot_below then
+            local ch, sig = edge_to_wedge(tl, tr, true)
+            if sig == "full" then
+              state = { mode = "full", kind = c.kind }
+              use_sextant = false
+            elseif sig ~= "empty" and ch then
+              if
+                state
+                and (
+                  state.mode == "full"
+                  or (state.mode == "edge" and not state.fill_below and state.sig == sig)
+                )
+              then
+                state = { mode = "dual", ch = ch, fg_kind = c.kind, bg_kind = state.kind }
+              else
+                state = { mode = "edge", fill_below = true, ch = ch, sig = sig, kind = c.kind }
+              end
+              use_sextant = false
+            end
+          elseif top_above then
+            local ch, sig = edge_to_wedge(bl, br, false)
+            if sig == "full" then
+              state = { mode = "full", kind = c.kind }
+              use_sextant = false
+            elseif sig ~= "empty" and ch then
+              if
+                state
+                and (
+                  state.mode == "full"
+                  or (state.mode == "edge" and state.fill_below and state.sig == sig)
+                )
+              then
+                state = { mode = "dual", ch = ch, fg_kind = c.kind, bg_kind = state.kind }
+              else
+                state = { mode = "edge", fill_below = false, ch = ch, sig = sig, kind = c.kind }
+              end
+              use_sextant = false
+            end
+          else
+            use_sextant = true
+          end
+        end
+      end
+
+      local ch, hl
+      if use_sextant then
+        ch, hl = sextant_fallback_cell(row, col)
+      elseif state then
+        if state.mode == "full" then
+          local col_c = palette[state.kind]
+          ch = CHAR_FULL_BLOCK
+          hl = get_hl_group(col_c, col_c)
+        elseif state.mode == "dual" then
+          ch = state.ch
+          hl = get_hl_group(palette[state.fg_kind], palette[state.bg_kind])
+        else
+          ch = state.ch
+          hl = get_hl_group(palette[state.kind], nil)
+        end
+      end
+
+      if not ch then
+        if sep_char and col == sep_col then
+          ch = sep_char
+          hl = "WinSeparator"
+        else
+          ch = " "
+          hl = nil
+        end
+      end
+
+      if hl ~= run_hl then
+        flush_run()
+        run_hl = hl
+        run_start = byte_pos
+      end
+      chars[#chars + 1] = ch
+      byte_pos = byte_pos + #ch
+    end
+
+    flush_run()
+    lines[row + 1] = table.concat(chars)
+  end
+
+  return lines, hls
+end
+
+---Rasterise `ribbons` onto a `width x height` terminal cell grid using
+---`"halfblock"` (1x2 sub-cells), `"sextant"` (2x3 sub-cells), `"wedge"`
+---(smooth Legacy Computing diagonals), or single-column `"block"` fallback
+---when `'ambiwidth'` makes block glyphs double-width.
 ---When `sep_char` is provided, empty centre cells draw a single `WinSeparator`
 ---line so unchanged regions keep one crisp divider instead of double borders.
 ---@param ribbons diffview.RibbonSpan[]
@@ -1365,6 +1865,9 @@ local function rasterize(ribbons, width, height, palette, style, sep_char)
   end
 
   local render_style = effective_raster_style(style)
+  if render_style == "wedge" then
+    return rasterize_wedge(ribbons, width, height, palette, sep_char)
+  end
   local sub_x = render_style == "sextant" and 2 or 1
   local sub_y = render_style == "sextant" and 3 or (render_style == "halfblock" and 2 or 1)
   local grid_w = width * sub_x
@@ -2421,7 +2924,7 @@ end
 ---and forces the single-column solid-cell fallback.
 ---@param style DiffviewConnectorRibbonStyle
 function ConnectorRibbons:_check_ambiwidth_warning(style)
-  if effective_raster_style(style) ~= style then
+  if effective_raster_style(style) == "block" then
     if not self._warned_ambiwidth then
       self._warned_ambiwidth = true
       utils.warn(
@@ -2786,6 +3289,8 @@ M._test = {
   measure_viewport = measure_viewport,
   compute_ribbons = compute_ribbons,
   sextant_char = sextant_char,
+  supports_legacy_computing = supports_legacy_computing,
+  edge_to_wedge = edge_to_wedge,
   effective_raster_style = effective_raster_style,
   clamped_divider_width = clamped_divider_width,
   is_fold_provider_installed = function()

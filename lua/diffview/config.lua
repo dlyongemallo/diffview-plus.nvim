@@ -454,7 +454,7 @@ M.defaults = {
       fold_unchanged = false,
     },
 
-    ---@alias DiffviewConnectorRibbonStyle "halfblock"|"sextant"
+    ---@alias DiffviewConnectorRibbonStyle "halfblock"|"sextant"|"wedge"|"auto"
     ---@class DiffviewConnectorRibbonsConfig
     ---@field enabled boolean
     ---@field style DiffviewConnectorRibbonStyle
@@ -462,7 +462,7 @@ M.defaults = {
 
     ---@class DiffviewConnectorRibbonsConfig.user
     ---@field enabled? boolean Show Unicode sub-cell connector ribbons in a narrow divider window between side-by-side diff panes.
-    ---@field style? DiffviewConnectorRibbonStyle Glyph style used to rasterise connector ribbons: `"halfblock"` (universal 2x vertical resolution) or `"sextant"` (2x3 Legacy Computing sub-cells).
+    ---@field style? DiffviewConnectorRibbonStyle Glyph style used to rasterise connector ribbons: `"halfblock"` (universal 1x2), `"sextant"` (2x3 Legacy Computing), `"wedge"` (smooth Legacy Computing diagonals), or `"auto"` (`"wedge"` on supported TTY terminals, `"halfblock"` elsewhere).
     ---@field width? integer Width in columns of each connector divider window (1 to 12).
     -- Options for Unicode sub-cell connector ribbons between side-by-side diff
     -- panes (`diff2_horizontal*`, `diff3_horizontal`, `diff3_mixed`, `diff4_mixed`).
@@ -1751,7 +1751,7 @@ function M.setup(user_config)
   validate.enum(
     view.connector_ribbons,
     "style",
-    { "halfblock", "sextant" },
+    { "halfblock", "sextant", "wedge", "auto" },
     d.view.connector_ribbons.style,
     { path = "view.connector_ribbons.style" }
   )
