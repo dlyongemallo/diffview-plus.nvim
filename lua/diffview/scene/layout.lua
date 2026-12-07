@@ -23,6 +23,7 @@ local M = {}
 ---@field package _open_gen? integer
 ---@field ribbon_pairs [string, string][] # Adjacent horizontal symbol pairs that get connector ribbons when enabled.
 ---@field ribbons? ConnectorRibbons
+---@field ribbons_enabled? boolean # Optional per-layout override set by `View:toggle_connector_ribbons()`.
 local Layout = oop.create_class("Layout")
 
 Layout.ribbon_pairs = {}
@@ -105,6 +106,46 @@ function Layout:destroy()
   end
 end
 
+---Return true when this layout should create and render connector ribbons.
+---@return boolean
+function Layout:should_use_ribbons()
+  if #self.ribbon_pairs == 0 then
+    return false
+  end
+  if self.ribbons_enabled ~= nil then
+    return self.ribbons_enabled
+  end
+  local conf = config.get_config().view.connector_ribbons
+  return conf ~= nil and conf.enabled == true
+end
+
+---Enable or disable connector ribbons live on this layout.
+---@param enabled boolean
+function Layout:set_ribbons_enabled(enabled)
+  self.ribbons_enabled = enabled
+  if enabled then
+    if #self.ribbon_pairs > 0 and self:is_valid() and not self.ribbons then
+      self.ribbons = ConnectorRibbons(self)
+      self.ribbons:create()
+      self.ribbons:invalidate()
+      self.ribbons:render()
+    end
+  elseif self.ribbons then
+    local had_split = false
+    for _, slot in ipairs(self.ribbons.slots) do
+      if slot.uses_split then
+        had_split = true
+        break
+      end
+    end
+    self.ribbons:destroy()
+    self.ribbons = nil
+    if had_split then
+      pcall(api.nvim_command, "wincmd =")
+    end
+  end
+end
+
 ---Clear any render state the layout has layered on its buffers (e.g.
 ---`diff1_inline`'s extmarks) or helper divider windows. Called before the
 ---layout is replaced via `FileEntry:convert_layout` or torn down on view close.
@@ -179,7 +220,7 @@ Layout.create_wins = async.void(function(self, pivot, win_specs, win_order)
     return self[s]
   end, win_order)
 
-  if #self.ribbon_pairs > 0 and config.get_config().view.connector_ribbons.enabled then
+  if self:should_use_ribbons() then
     self.ribbons = ConnectorRibbons(self)
     self.ribbons:create()
   end

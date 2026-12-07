@@ -591,6 +591,12 @@ COMMANDS                                        *diffview-commands*
                                                 *:DiffviewToggleFiles*
 :DiffviewToggleFiles    Toggles the file panel.
 
+                                                *:DiffviewToggleRibbons*
+:DiffviewToggleRibbons  Toggles connector ribbons live on the current view,
+                        updating divider slots and `'diffopt'` (`filler` and
+                        `linematch:*`) immediately. Equivalent to
+                        |diffview-actions-toggle_connector_ribbons|.
+
                                                 *:DiffviewFocusFiles*
 :DiffviewFocusFiles     Brings focus to the file panel. Opens it if it's closed.
 
@@ -1315,17 +1321,18 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
         Show pure-Unicode sub-cell connector ribbons in a narrow, dedicated
         divider split window between adjacent side-by-side diff panes
         (`diff2_horizontal`, `diff2_horizontal_pinned`, `diff3_horizontal`,
-        `diff3_mixed`, and `diff4_mixed`). Works across Neovim 0.10+, all
-        terminals, tmux, SSH, and GUIs without Kitty graphics or text
-        occlusion. While a ribbon layout is active, `filler` and `linematch:*`
-        are temporarily stripped from the global |'diffopt'| option so both
-        sides keep their true visual heights (Neovim's `linematch` still
-        renders filler rows when `filler` is unset, which would otherwise shift
-        lines relative to ribbon coordinates). Because |'diffopt'| is global in
-        Neovim, any unrelated diff windows in other splits or tabpages also
-        lose filler lines while the Diffview tabpage is active; `'diffopt'` is
-        restored on tab leave, switching to a non-ribbon layout, or closing the
-        view.
+        `diff3_mixed`, and `diff4_mixed`), with matching `number_hl_group`
+        line-number gutter tinting scoped to each diff pane. Works across
+        Neovim 0.10+, all terminals, tmux, SSH, and GUIs without Kitty graphics
+        or text occlusion. While a ribbon layout is active, `filler` and
+        `linematch:*` are temporarily stripped from the global |'diffopt'|
+        option so both sides keep their true visual heights (Neovim's
+        `linematch` still renders filler rows when `filler` is unset, which
+        would otherwise shift lines relative to ribbon coordinates). Because
+        |'diffopt'| is global in Neovim, any unrelated diff windows in other
+        splits or tabpages also lose filler lines while the Diffview tabpage is
+        active; `'diffopt'` is restored on tab leave, switching to a non-ribbon
+        layout, toggling ribbons off, or closing the view.
 
         Keys:
             {enabled} (boolean)
@@ -1350,10 +1357,12 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
                 `1`) renders directly over the single existing separator with
                 no extra split and zero pane occlusion.
 
-        Note: Runtime changes to `style` via `require("diffview").setup()` take
-        effect on the next redraw; changes to `enabled` or `width` take effect
-        when a layout is created or reopened (e.g., cycling layouts or reopening
-        the view).
+        Note: Use |:DiffviewToggleRibbons| or
+        |diffview-actions-toggle_connector_ribbons| to toggle ribbons live on
+        the active view. Runtime changes to `style` via
+        `require("diffview").setup()` take effect on the next redraw; changes
+        to `width` take effect when a layout is created or reopened (e.g.,
+        cycling layouts or toggling ribbons off and back on).
 
 view.file_history.pin_local                     *diffview-config-view.file_history.pin_local*
         Type: `boolean`, Default: `false`
@@ -2439,6 +2448,13 @@ stage_all                                       *diffview-actions-stage_all*
         Contexts: `diff_view`, `file_panel`
 
         Stage all changes.
+
+toggle_connector_ribbons                        *diffview-actions-toggle_connector_ribbons*
+        Contexts: `view`, `file_panel`, `file_history_panel`
+
+        Toggle connector ribbons live on the current view, creating or
+        destroying divider slots and syncing `'diffopt'` (`filler` and
+        `linematch:*`) immediately without modifying global config.
 
 toggle_files                                    *diffview-actions-toggle_files*
         Contexts: `view`, `file_panel`, `file_history_panel`

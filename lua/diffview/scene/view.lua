@@ -147,14 +147,25 @@ local function apply_prefix_diffopt(parts, saved, changes, prefix, val)
   parts[#parts + 1] = val
 end
 
+---Return whether connector ribbons are enabled for `view`, honouring any
+---per-view runtime toggle before falling back to global configuration.
+---@param view View
+---@return boolean
+local function is_ribbons_enabled_for_view(view)
+  if view._connector_ribbons_enabled ~= nil then
+    return view._connector_ribbons_enabled
+  end
+  local ribbons_conf = config.get_config().view.connector_ribbons
+  return ribbons_conf ~= nil and ribbons_conf.enabled == true
+end
+
 ---Return true when `view` is using connector ribbons on `layout` (or its active
 ---layout when omitted).
 ---@param view View
 ---@param layout? Layout
 ---@return boolean
 local function view_uses_ribbons(view, layout)
-  local ribbons_conf = config.get_config().view.connector_ribbons
-  if not (ribbons_conf and ribbons_conf.enabled) then
+  if not is_ribbons_enabled_for_view(view) then
     return false
   end
   local target = layout or view.cur_layout
@@ -316,9 +327,8 @@ end
 ---@param view View
 ---@param layout? Layout
 local function sync_diffopt(view, layout)
-  local ribbons_conf = config.get_config().view.connector_ribbons
   if
-    not (ribbons_conf and ribbons_conf.enabled)
+    not is_ribbons_enabled_for_view(view)
     and not view._ribbons_stripped_filler
     and not view._saved_diffopt
   then
@@ -344,11 +354,15 @@ local LayoutMode = oop.enum({
 ---@field tabpage integer
 ---@field emitter EventEmitter
 ---@field default_layout Layout (class)
+---@field cur_layout? Layout
+---@field layouts? table<any, Layout>
 ---@field ready boolean
 ---@field closing Signal
 ---@field _saved_diffopt string[]? Per-view saved diffopt value before overrides.
 ---@field _applied_diffopt string? Per-view `diffopt` string written on first apply.
 ---@field _diffopt_changes table<string, diffview.DiffoptChange>? Per-key `diffopt` mutations applied by this view.
+---@field _ribbons_stripped_filler? boolean
+---@field _connector_ribbons_enabled? boolean Per-view runtime toggle override for connector ribbons.
 ---@field _global_callbacks table<any, function> # Callbacks registered on the global emitter, keyed by event.
 local View = oop.create_class("View")
 
@@ -466,6 +480,48 @@ end
 ---@param layout? Layout
 function View:sync_diffopt(layout)
   sync_diffopt(self, layout)
+end
+
+---Return whether connector ribbons are currently enabled for this view.
+---@return boolean
+function View:connector_ribbons_enabled()
+  return is_ribbons_enabled_for_view(self)
+end
+
+---Toggle connector ribbons live on this view, updating divider slots on the
+---active layout and synchronising `'diffopt'` (`filler`) immediately.
+---@return boolean enabled New per-view connector ribbon state.
+function View:toggle_connector_ribbons()
+  local next_enabled = not self:connector_ribbons_enabled()
+  self._connector_ribbons_enabled = next_enabled
+
+  local cur_layout = self.cur_layout
+  if cur_layout then
+    cur_layout.ribbons_enabled = next_enabled
+  end
+  if self.layouts then
+    for _, layout in pairs(self.layouts) do
+      layout.ribbons_enabled = next_enabled
+    end
+  end
+
+  if next_enabled then
+    -- Strip `filler` before creating and rendering ribbons so the initial
+    -- paint uses true heights without emitting a filler warning.
+    self:sync_diffopt(cur_layout)
+    if cur_layout and cur_layout.set_ribbons_enabled then
+      cur_layout:set_ribbons_enabled(true)
+    end
+  else
+    -- Tear down ribbons before restoring `filler` so no autocmd fires into
+    -- the closing divider slots.
+    if cur_layout and cur_layout.set_ribbons_enabled then
+      cur_layout:set_ribbons_enabled(false)
+    end
+    self:sync_diffopt(cur_layout)
+  end
+
+  return next_enabled
 end
 
 ---@return boolean

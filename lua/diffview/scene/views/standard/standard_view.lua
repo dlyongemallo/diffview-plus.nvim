@@ -520,10 +520,12 @@ end
 function StandardView:_stage_layout(layout)
   local staged = self.layouts[layout.class]
   if staged then
+    staged.ribbons_enabled = self._connector_ribbons_enabled
     return staged
   end
 
   staged = layout:clone()
+  staged.ribbons_enabled = self._connector_ribbons_enabled
   self.layouts[layout.class] = staged
 
   staged.pivot_producer = function()

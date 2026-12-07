@@ -216,6 +216,48 @@ describe("diffview.scene.connector_ribbons", function()
       eq(1, res[2][1].right_count)
     end)
 
+    it("honours whitespace-ignore options when classifying shared 3-way additions", function()
+      -- `iwhiteall`: `"shared"` vs `" shared "` are equal, so both are `add`.
+      local opts_all = rt.parse_diffopt("internal,closeoff,iwhiteall")
+      local res_all = rt.compute_hunks_from_lines(
+        { { "x", "y" }, { "x", "shared", "y" }, { "x", " shared ", "y" } },
+        { { 1, 2 }, { 2, 3 } },
+        opts_all,
+        false
+      )
+      eq(1, #res_all[2])
+      eq("add", res_all[2][1].kind)
+
+      -- `iwhite`: differing whitespace runs collapse, while newly introduced
+      -- leading whitespace stays a change.
+      local opts_ws = rt.parse_diffopt("internal,closeoff,iwhite")
+      local res_ws_same = rt.compute_hunks_from_lines(
+        { { "x", "y" }, { "x", "a  b", "y" }, { "x", "a\tb ", "y" } },
+        { { 1, 2 }, { 2, 3 } },
+        opts_ws,
+        false
+      )
+      eq("add", res_ws_same[2][1].kind)
+
+      local res_ws_diff = rt.compute_hunks_from_lines(
+        { { "x", "y" }, { "x", "ab", "y" }, { "x", " ab", "y" } },
+        { { 1, 2 }, { 2, 3 } },
+        opts_ws,
+        false
+      )
+      eq("change", res_ws_diff[2][1].kind)
+
+      -- `iwhiteeol`: trailing whitespace differences are ignored.
+      local opts_eol = rt.parse_diffopt("internal,closeoff,iwhiteeol")
+      local res_eol = rt.compute_hunks_from_lines(
+        { { "x", "y" }, { "x", "foo", "y" }, { "x", "foo   ", "y" } },
+        { { 1, 2 }, { 2, 3 } },
+        opts_eol,
+        false
+      )
+      eq("add", res_eol[2][1].kind)
+    end)
+
     it("preserves linematch alignment boundaries for a leading insertion within a changed block", function()
       local a = { "hello 1", "hello 2", "hello 3" }
       local b = { "prefix", "hello 1!", "hello 2!", "hello 3!" }
@@ -1456,6 +1498,66 @@ describe("diffview.scene.connector_ribbons", function()
       eq(1, cached_ribbon_destroyed)
       assert.is_nil(fake_cached_ribbon_layout.ribbons)
     end)
+
+    it("tints line-number gutters with window-scoped number_hl_group extmarks and clears on destroy", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local tab, pivot = open_scratch_tab()
+      local buf_a = make_buf({ "same", "old line", "removed", "tail" })
+      local buf_b = make_buf({ "same", "new line", "tail", "added" })
+
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+
+      local ns = layout.ribbons._gutter_ns
+      local marks_a = api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, { details = true })
+      local marks_b = api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, { details = true })
+
+      -- `buf_a` lines 2 (`change`) and 3 (`delete`) get gutter extmarks.
+      eq(2, #marks_a)
+      eq(1, marks_a[1][2]) -- 0-indexed row 1 (line 2)
+      assert.is_truthy(marks_a[1][4].number_hl_group:match("^DiffviewRibbonGutter_"))
+      eq(2, marks_a[2][2]) -- 0-indexed row 2 (line 3)
+      assert.is_truthy(marks_a[2][4].number_hl_group:match("^DiffviewRibbonGutter_"))
+
+      -- `buf_b` lines 2 (`change`) and 4 (`add`) get gutter extmarks.
+      eq(2, #marks_b)
+      eq(1, marks_b[1][2])
+      eq(3, marks_b[2][2])
+      assert.is_truthy(marks_b[2][4].number_hl_group:match("^DiffviewRibbonGutter_"))
+
+      -- Unchanged line 1 has no gutter extmark.
+      eq(0, #api.nvim_buf_get_extmarks(buf_a, ns, { 0, 0 }, { 0, -1 }, {}))
+
+      -- Window scoping tracks only the layout's diff windows (no leakage to other windows).
+      assert.is_true(layout.ribbons._gutter_scoped_wins[layout.a.id])
+      assert.is_true(layout.ribbons._gutter_scoped_wins[layout.b.id])
+
+      -- Destroying ribbons clears all gutter extmarks from both buffers.
+      layout:destroy()
+      eq(0, #api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, {}))
+      eq(0, #api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, {}))
+      close_tab(tab)
+    end)
   end)
 
   describe("view diffopt filler management", function()
@@ -1862,6 +1964,92 @@ describe("diffview.scene.connector_ribbons", function()
       local sp2_r7 = vim.fn.screenpos(w2, 7, 1)
       eq(sp2_r6.row - 1 - rvp2.text_row, spans2[1].right_top)
       eq(sp2_r7.row - rvp2.text_row, spans2[1].right_bottom)
+    end)
+
+    it("toggles connector ribbons live via actions.toggle_connector_ribbons and :DiffviewToggleRibbons", function()
+      local tmp = vim.fn.tempname()
+      vim.fn.mkdir(tmp, "p")
+      local orig_cwd = vim.fn.getcwd()
+      local orig_notify = vim.notify
+      local warnings = {}
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          warnings[#warnings + 1] = msg
+        end
+      end
+
+      local ok, err = pcall(function()
+        vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " init -q")
+        vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " config user.email test@test")
+        vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " config user.name test")
+        vim.fn.writefile({ "a", "b", "c", "d" }, tmp .. "/foo.txt")
+        vim.fn.system(
+          "git -C " .. vim.fn.shellescape(tmp) .. " add foo.txt && git -C " .. vim.fn.shellescape(tmp) .. " commit -qm init"
+        )
+        vim.fn.writefile({ "a", "B", "x", "y", "c", "d" }, tmp .. "/foo.txt")
+
+        vim.opt.diffopt = { "internal", "filler", "closeoff" }
+        config.setup({ view = { connector_ribbons = { enabled = false, width = 3 } } })
+        vim.cmd("cd " .. vim.fn.fnameescape(tmp))
+
+        local diffview = require("diffview")
+        local actions = require("diffview.actions")
+        local lib = require("diffview.lib")
+        diffview.open()
+        vim.wait(400)
+
+        local view = lib.get_current_view()
+        assert.is_not_nil(view)
+        assert.is_nil(view.cur_layout.ribbons)
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+
+        -- Toggle ON via action: strips `filler`, creates ribbons + gutter marks,
+        -- leaves global config unchanged, emits zero warnings.
+        actions.toggle_connector_ribbons()
+        vim.wait(100)
+        assert.is_not_nil(view.cur_layout.ribbons)
+        assert.is_true(view.cur_layout.ribbons:is_valid())
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_false(config.get_config().view.connector_ribbons.enabled)
+
+        local ns = view.cur_layout.ribbons._gutter_ns
+        local right_buf = api.nvim_win_get_buf(view.cur_layout.b.id)
+        assert.is_true(#api.nvim_buf_get_extmarks(right_buf, ns, 0, -1, {}) > 0)
+
+        -- Cycling layout to vertical restores `filler`; cycling back to horizontal
+        -- preserves the per-view toggled-ON ribbon state.
+        actions.cycle_layout()
+        vim.wait(250)
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        actions.cycle_layout()
+        vim.wait(250)
+        assert.is_not_nil(view.cur_layout.ribbons)
+        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+
+        -- Toggle OFF via `:DiffviewToggleRibbons`: removes ribbons, clears gutter
+        -- marks, and restores `filler` immediately.
+        vim.cmd("runtime plugin/diffview.lua")
+        local ns2 = view.cur_layout.ribbons._gutter_ns
+        local right_buf2 = api.nvim_win_get_buf(view.cur_layout.b.id)
+        vim.cmd("DiffviewToggleRibbons")
+        vim.wait(100)
+        assert.is_nil(view.cur_layout.ribbons)
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        eq(0, #api.nvim_buf_get_extmarks(right_buf2, ns2, 0, -1, {}))
+
+        diffview.close()
+        vim.wait(50)
+        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        eq(0, #warnings)
+      end)
+
+      pcall(function()
+        require("diffview").close()
+      end)
+      vim.cmd("cd " .. vim.fn.fnameescape(orig_cwd))
+      vim.notify = orig_notify
+      vim.fn.delete(tmp, "rf")
+      assert.is_true(ok, err)
     end)
   end)
 end)
