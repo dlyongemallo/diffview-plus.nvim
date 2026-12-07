@@ -1322,10 +1322,11 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
         divider split window between adjacent side-by-side diff panes
         (`diff2_horizontal`, `diff2_horizontal_pinned`, `diff3_horizontal`,
         `diff3_mixed`, and `diff4_mixed`), with matching `number_hl_group`
-        line-number gutter tinting scoped to each diff pane. Works across
-        Neovim 0.10+, all terminals, tmux, SSH, and GUIs without Kitty graphics
-        or text occlusion. While a ribbon layout is active, `filler` and
-        `linematch:*` are temporarily stripped from the global |'diffopt'|
+        line-number gutter tinting and thin coloured underlines marking 0-line
+        insertion/deletion anchor boundaries, scoped to each diff pane. Works
+        across Neovim 0.10+, all terminals, tmux, SSH, and GUIs without Kitty
+        graphics or text occlusion. While a ribbon layout is active, `filler`
+        and `linematch:*` are temporarily stripped from the global |'diffopt'|
         option so both sides keep their true visual heights (Neovim's
         `linematch` still renders filler rows when `filler` is unset, which
         would otherwise shift lines relative to ribbon coordinates). Because

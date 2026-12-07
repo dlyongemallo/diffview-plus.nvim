@@ -146,6 +146,8 @@ end
 ---@field palette diffview.RibbonPalette
 ---@field style DiffviewConnectorRibbonStyle
 ---@field sep_char string
+---@field sep_color? integer|{ fg?: integer, bg?: integer } `WinSeparator` 24-bit RGB colour(s) for Kitty divider strokes.
+---@field has_winbar? boolean True when the overlay float covers a 1-row winbar cap above row 0.
 ---@field is_empty boolean
 
 ---@class diffview.RibbonRenderer
@@ -1261,30 +1263,125 @@ local function get_hl_group(fg, bg)
   return name
 end
 
----Get or define a background-only highlight group for `number_hl_group` gutter
----tinting so line numbers keep readable foreground contrast.
+---Get or define a highlight group for `number_hl_group` combining optional
+---background gutter tinting (`bg`) and an optional 0-line gap underline (`gap`).
 ---@param bg? diffview.RibbonColor
+---@param gap? diffview.RibbonColor
 ---@return string?
-local function get_gutter_hl_group(bg)
-  if not bg then
+local function get_gutter_hl_group(bg, gap)
+  if not bg and not gap then
     return nil
   end
-  local token = color_token(bg)
-  local key = "gutter__" .. token
+  local bg_tok = color_token(bg)
+  local gap_tok = color_token(gap)
+  local key = "gutter__" .. bg_tok .. "__gap__" .. gap_tok
   local cached = hl_cache[key]
   if cached then
     return cached
   end
-  local name = "DiffviewRibbonGutter_" .. token
+  local name = "DiffviewRibbonGutter_" .. bg_tok .. (gap and ("_G_" .. gap_tok) or "")
   local spec = {}
-  if bg.gui ~= nil then
-    spec.bg = bg.gui
+  if bg then
+    if bg.gui ~= nil then
+      spec.bg = bg.gui
+    end
+    if bg.cterm ~= nil then
+      spec.ctermbg = bg.cterm
+    end
   end
-  if bg.cterm ~= nil then
-    spec.ctermbg = bg.cterm
+  if gap then
+    spec.underline = true
+    spec.cterm = { underline = true }
+    if gap.gui ~= nil then
+      spec.sp = gap.gui
+    end
   end
   api.nvim_set_hl(0, name, spec)
   hl_cache[key] = name
+  return name
+end
+
+---Get or define an underline-only highlight group for `line_hl_group` marking
+---0-line insertion/deletion anchor boundaries with a thin coloured line.
+---@param gap? diffview.RibbonColor
+---@return string?
+local function get_gap_line_hl_group(gap)
+  if not gap then
+    return nil
+  end
+  local token = color_token(gap)
+  local key = "gapline__" .. token
+  local cached = hl_cache[key]
+  if cached then
+    return cached
+  end
+  local name = "DiffviewRibbonGap_" .. token
+  local spec = {
+    underline = true,
+    cterm = { underline = true },
+  }
+  if gap.gui ~= nil then
+    spec.sp = gap.gui
+  end
+  api.nvim_set_hl(0, name, spec)
+  hl_cache[key] = name
+  return name
+end
+
+---Resolve the 24-bit GUI foreground (and optional distinct background, e.g.,
+---for colorschemes with inverted `WinSeparator` bars) of `WinSeparator` for
+---drawing continuous Kitty divider strokes.
+---@return { fg?: integer, bg?: integer }?
+local function resolve_separator_gui_color()
+  local normal = api.nvim_get_hl(0, { name = "Normal", link = false })
+  local normal_bg = normal and normal.bg or nil
+  for _, group in ipairs({ "WinSeparator", "VertSplit" }) do
+    local hl = api.nvim_get_hl(0, { name = group, link = false })
+    if hl and (hl.fg ~= nil or hl.bg ~= nil) then
+      local distinct_bg = (hl.bg ~= nil and hl.bg ~= normal_bg) and hl.bg or nil
+      if hl.fg ~= nil or distinct_bg ~= nil then
+        return { fg = hl.fg, bg = distinct_bg }
+      end
+    end
+  end
+  if normal and normal.fg ~= nil then
+    return { fg = normal.fg }
+  end
+  return nil
+end
+
+---Get or define a highlight combining `WinSeparator`'s foreground with
+---`WinBarNC`'s background (falling back to `WinSeparator`'s own background when
+---`WinBarNC` is transparent) so the centred winbar divider blends seamlessly.
+---@return string
+local function get_winbar_sep_hl_group()
+  local cached = hl_cache["winbar_sep"]
+  if cached then
+    return cached
+  end
+  local sep_hl = api.nvim_get_hl(0, { name = "WinSeparator", link = false })
+  if not sep_hl or (sep_hl.fg == nil and sep_hl.ctermfg == nil and sep_hl.bg == nil and sep_hl.ctermbg == nil) then
+    sep_hl = api.nvim_get_hl(0, { name = "VertSplit", link = false })
+  end
+  local wb_hl = api.nvim_get_hl(0, { name = "WinBarNC", link = false })
+  if not wb_hl or (wb_hl.bg == nil and wb_hl.ctermbg == nil) then
+    wb_hl = api.nvim_get_hl(0, { name = "WinBar", link = false })
+  end
+  local name = "DiffviewRibbonWinbarSep"
+  local spec = {}
+  if sep_hl then
+    spec.fg = sep_hl.fg
+    spec.ctermfg = sep_hl.ctermfg
+  end
+  if wb_hl and (wb_hl.bg ~= nil or wb_hl.ctermbg ~= nil) then
+    spec.bg = wb_hl.bg
+    spec.ctermbg = wb_hl.ctermbg
+  elseif sep_hl then
+    spec.bg = sep_hl.bg
+    spec.ctermbg = sep_hl.ctermbg
+  end
+  api.nvim_set_hl(0, name, spec)
+  hl_cache["winbar_sep"] = name
   return name
 end
 
@@ -2185,12 +2282,15 @@ end
 ---Compute the exact editor-relative rectangle for `slot`'s overlay float.
 ---For backed dividers (`width >= 3`), spans `[left_sep .. right_sep]` with zero
 ---overlap into either diff pane. For `width <= 2`, spans from the single
----separator between `left` and `right`.
+---separator between `left` and `right`. Returns `has_winbar = true` when the
+---backed divider has a 1-row winbar above `row` so the overlay can cap it with
+---a centred separator matching the ribbon column below.
 ---@param slot diffview.RibbonSlot
 ---@return integer? row
 ---@return integer? col
 ---@return integer? width
 ---@return integer? height
+---@return boolean? has_winbar
 local function compute_slot_rect(slot)
   if not (slot.left:is_valid() and slot.right:is_valid()) then
     return nil
@@ -2231,7 +2331,8 @@ local function compute_slot_rect(slot)
     if bot <= top then
       return nil
     end
-    return div_row, left_end, div_info.width + 2, div_info.height
+    local has_winbar = (div_info.winbar or 0) > 0 and (div_info.winrow - 1) >= 0
+    return div_row, left_end, div_info.width + 2, div_info.height, has_winbar
   end
 
   -- No backing split: stay strictly within the single 1-column separator so
@@ -2247,19 +2348,52 @@ local function compute_slot_rect(slot)
   if height < 1 then
     return nil
   end
-  return row, left_end, 1, height
+  return row, left_end, 1, height, false
 end
 
----Write rendered `lines` and `hls` into a divider scratch buffer.
+---Write rendered `lines` and `hls` into a divider scratch buffer. When
+---`winbar_opts` is provided, prepends a 1-row winbar cap with a centred
+---separator (`WinSeparator` over `WinBarNC`) and shifts body extmarks down by
+---one row.
 ---@param buf integer
 ---@param win integer
 ---@param lines string[]
 ---@param hls { [1]: integer, [2]: integer, [3]: integer, [4]: string }[]
-local function write_divider(buf, win, lines, hls)
+---@param winbar_opts? { width: integer, sep_char: string }
+local function write_divider(buf, win, lines, hls, winbar_opts)
+  local out_lines = lines
+  local out_hls = hls
+
+  if winbar_opts then
+    local w = winbar_opts.width
+    local sep = winbar_opts.sep_char
+    local sep_col = math.floor(w / 2)
+    local wb_line = string.rep(" ", sep_col) .. sep .. string.rep(" ", w - sep_col - 1)
+
+    out_lines = { wb_line }
+    for i = 1, #lines do
+      out_lines[i + 1] = lines[i]
+    end
+
+    out_hls = {}
+    if sep_col > 0 then
+      out_hls[#out_hls + 1] = { 0, 0, sep_col, "WinBarNC" }
+    end
+    local sep_end = sep_col + #sep
+    out_hls[#out_hls + 1] = { 0, sep_col, sep_end, get_winbar_sep_hl_group() }
+    if sep_end < #wb_line then
+      out_hls[#out_hls + 1] = { 0, sep_end, #wb_line, "WinBarNC" }
+    end
+    for i = 1, #hls do
+      local item = hls[i]
+      out_hls[#out_hls + 1] = { item[1] + 1, item[2], item[3], item[4] }
+    end
+  end
+
   vim.bo[buf].modifiable = true
   api.nvim_buf_clear_namespace(buf, NS, 0, -1)
-  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  for _, item in ipairs(hls) do
+  api.nvim_buf_set_lines(buf, 0, -1, false, out_lines)
+  for _, item in ipairs(out_hls) do
     api.nvim_buf_set_extmark(buf, NS, item[1], item[2], {
       end_col = item[3],
       hl_group = item[4],
@@ -2297,13 +2431,24 @@ end
 ---@param ctx diffview.RibbonRenderCtx
 ---@return string
 local function build_unicode_render_key(render_style, ctx)
+  local wb_tag = ctx.has_winbar and "wb1" or "wb0"
   if ctx.is_empty then
-    return "blank|" .. ctx.width .. "x" .. ctx.height .. "|" .. ctx.sep_char
+    return "blank|" .. wb_tag .. "|" .. ctx.width .. "x" .. ctx.height .. "|" .. ctx.sep_char
+  end
+  local sep_tok = "N"
+  if type(ctx.sep_color) == "number" then
+    sep_tok = string.format("%06x", ctx.sep_color)
+  elseif type(ctx.sep_color) == "table" then
+    sep_tok = (ctx.sep_color.fg and string.format("%06x", ctx.sep_color.fg) or "N")
+      .. "_"
+      .. (ctx.sep_color.bg and string.format("%06x", ctx.sep_color.bg) or "N")
   end
   local key_parts = {
     render_style,
+    wb_tag,
     ctx.width .. "x" .. ctx.height,
     ctx.sep_char,
+    sep_tok,
     color_token(ctx.palette.add),
     color_token(ctx.palette.delete),
     color_token(ctx.palette.change),
@@ -2343,7 +2488,8 @@ local UNICODE_RENDERER = {
       ctx.style,
       ctx.sep_char
     )
-    write_divider(slot.buf, slot.float_win, lines, hls)
+    local wb_opts = ctx.has_winbar and { width = ctx.width, sep_char = ctx.sep_char } or nil
+    write_divider(slot.buf, slot.float_win, lines, hls, wb_opts)
   end,
   destroy_slot = function(slot)
     close_slot_float(slot)
@@ -3083,34 +3229,57 @@ end
 
 local GUTTER_KIND_PRIO = { add = 1, delete = 1, change = 2 }
 
----Update per-window `number_hl_group` gutter tinting across active diff panes
----so ribbon colours continue across the line-number column.
+---Update per-window `number_hl_group` gutter tinting and 0-line gap underlines
+---(`line_hl_group` + `number_hl_group`) across active diff panes so ribbon
+---colours continue across the line-number column and mark zero-line anchors.
 ---@param hunks_per_slot diffview.RibbonHunk[][]?
 ---@param slot_palettes table<integer, diffview.RibbonPalette>
 function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
   -- Collect active windows and their per-line highlight colours across slots.
   ---@type table<integer, boolean>
   local active_wins = {}
-  ---@type table<integer, table<integer, { prio: integer, color: diffview.RibbonColor }>>
+  ---@type table<integer, table<integer, { prio: integer, color?: diffview.RibbonColor, gap_prio: integer, gap?: diffview.RibbonColor }>>
   local win_marks = {}
   ---@type table<integer, integer>
   local active_bufs = {}
 
-  local function record_lines(wid, start_lnum, count, kind, color)
-    if count <= 0 or not color then
-      return
-    end
+  local function ensure_mark(wid, lnum)
     local marks = win_marks[wid]
     if not marks then
       marks = {}
       win_marks[wid] = marks
     end
+    local entry = marks[lnum]
+    if not entry then
+      entry = { prio = 0, gap_prio = 0 }
+      marks[lnum] = entry
+    end
+    return entry
+  end
+
+  local function record_lines(wid, start_lnum, count, kind, color)
+    if count <= 0 or not color then
+      return
+    end
     local prio = GUTTER_KIND_PRIO[kind] or 1
     for lnum = start_lnum, start_lnum + count - 1 do
-      local existing = marks[lnum]
-      if not existing or prio >= existing.prio then
-        marks[lnum] = { prio = prio, color = color }
+      local entry = ensure_mark(wid, lnum)
+      if prio >= entry.prio then
+        entry.prio = prio
+        entry.color = color
       end
+    end
+  end
+
+  local function record_gap(wid, anchor_lnum, kind, color)
+    if anchor_lnum < 1 or not color then
+      return
+    end
+    local prio = GUTTER_KIND_PRIO[kind] or 1
+    local entry = ensure_mark(wid, anchor_lnum)
+    if prio >= entry.gap_prio then
+      entry.gap_prio = prio
+      entry.gap = color
     end
   end
 
@@ -3132,8 +3301,16 @@ function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
       active_bufs[rw] = api.nvim_win_get_buf(rw)
       for _, h in ipairs(hunks) do
         local c = palette[h.kind]
-        record_lines(lw, h.left_start, h.left_count, h.kind, c)
-        record_lines(rw, h.right_start, h.right_count, h.kind, c)
+        if h.left_count > 0 then
+          record_lines(lw, h.left_start, h.left_count, h.kind, c)
+        elseif h.right_count > 0 then
+          record_gap(lw, h.left_start, h.kind, c)
+        end
+        if h.right_count > 0 then
+          record_lines(rw, h.right_start, h.right_count, h.kind, c)
+        elseif h.left_count > 0 then
+          record_gap(rw, h.right_start, h.kind, c)
+        end
       end
     end
   end
@@ -3173,8 +3350,22 @@ function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
       if marks then
         for lnum, entry in pairs(marks) do
           local existing = dst[lnum]
-          if not existing or entry.prio >= existing.prio then
-            dst[lnum] = entry
+          if not existing then
+            dst[lnum] = {
+              prio = entry.prio,
+              color = entry.color,
+              gap_prio = entry.gap_prio,
+              gap = entry.gap,
+            }
+          else
+            if entry.color and entry.prio >= existing.prio then
+              existing.prio = entry.prio
+              existing.color = entry.color
+            end
+            if entry.gap and entry.gap_prio >= existing.gap_prio then
+              existing.gap_prio = entry.gap_prio
+              existing.gap = entry.gap
+            end
           end
         end
       end
@@ -3190,7 +3381,8 @@ function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
 
     local key_parts = { tostring(buf), tostring(api.nvim_buf_get_changedtick(buf)) }
     for _, lnum in ipairs(lnums) do
-      key_parts[#key_parts + 1] = lnum .. ":" .. color_token(marks[lnum].color)
+      local m = marks[lnum]
+      key_parts[#key_parts + 1] = lnum .. ":" .. color_token(m.color) .. ":" .. color_token(m.gap)
     end
     local key = table.concat(key_parts, "|")
 
@@ -3207,10 +3399,13 @@ function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
       local line_count = api.nvim_buf_line_count(buf)
       for _, lnum in ipairs(lnums) do
         if lnum >= 1 and lnum <= line_count then
-          local hl = get_gutter_hl_group(marks[lnum].color)
-          if hl then
+          local m = marks[lnum]
+          local num_hl = get_gutter_hl_group(m.color, m.gap)
+          local line_hl = get_gap_line_hl_group(m.gap)
+          if num_hl or line_hl then
             api.nvim_buf_set_extmark(buf, self._gutter_ns, lnum - 1, 0, {
-              number_hl_group = hl,
+              number_hl_group = num_hl,
+              line_hl_group = line_hl,
               priority = 90,
             })
           end
@@ -3241,6 +3436,7 @@ function ConnectorRibbons:render()
   end
 
   local sep_char = vertical_sep_char()
+  local sep_color = resolve_separator_gui_color()
   local hunks_per_slot = self:_current_hunks()
   local rendered_live = false
   local slot_palettes = {}
@@ -3248,10 +3444,12 @@ function ConnectorRibbons:render()
   for idx, slot in ipairs(self.slots) do
     sync_winbar(slot)
 
-    local row, col, div_w, div_h = compute_slot_rect(slot)
-    if not (row and col and div_w and div_h) then
+    local row, col, div_w, div_h, has_winbar = compute_slot_rect(slot)
+    local float_row = (row and has_winbar) and (row - 1) or row
+    local float_h = (div_h and has_winbar) and (div_h + 1) or div_h
+    if not (row and col and div_w and div_h and float_row and float_h) then
       renderer.destroy_slot(slot)
-    elseif ensure_float(slot, row, col, div_w, div_h) then
+    elseif ensure_float(slot, float_row, col, div_w, float_h) then
       local is_empty = not (
         hunks_per_slot
         and slot.left:is_valid()
@@ -3269,6 +3467,8 @@ function ConnectorRibbons:render()
           palette = {},
           style = style,
           sep_char = sep_char,
+          sep_color = sep_color,
+          has_winbar = has_winbar,
           is_empty = true,
         })
       else
@@ -3293,6 +3493,8 @@ function ConnectorRibbons:render()
             palette = palette,
             style = style,
             sep_char = sep_char,
+            sep_color = sep_color,
+            has_winbar = has_winbar,
             is_empty = false,
           })
         end

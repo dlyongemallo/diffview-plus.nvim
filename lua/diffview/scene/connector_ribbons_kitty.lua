@@ -19,6 +19,9 @@ local DEFAULT_CELL_W = 10
 local DEFAULT_CELL_H = 20
 local MIN_CELL_W, MAX_CELL_W = 4, 128
 local MIN_CELL_H, MAX_CELL_H = 6, 256
+-- Visibility of the centred vertical divider stroke showing through solid
+-- Kitty ribbons (`0` = fully hidden behind ribbon, `1` = fully opaque over it).
+local SEP_RIBBON_ALPHA = 0.35
 
 ---Encode a Unicode codepoint as UTF-8.
 ---@param cp integer
@@ -691,15 +694,21 @@ end
 ---Rasterise `ribbons` into an anti-aliased RGBA pixel buffer (`cols * cell_w`
 ---by `rows * cell_h`) using horizontal-tangent cubic Bézier S-curves with 4x
 ---horizontal supersampling, exact analytical vertical edge coverage, and
----seamless touching-edge compositing.
+---seamless touching-edge compositing. When `sep_color` (a 24-bit RGB integer
+---or `{ fg?: integer, bg?: integer }`) is provided, draws a centred vertical
+---divider through occupied centre cells: opaque outside ribbons right up to
+---the anti-aliased curve edge, and softly semi-visible (`SEP_RIBBON_ALPHA`)
+---through solid ribbons so the divider stays visually contiguous without
+---breaking (supporting both thin `fg` lines and inverted `bg` separator bars).
 ---@param ribbons diffview.RibbonSpan[]
 ---@param cols integer
 ---@param rows integer
 ---@param cell_w integer
 ---@param cell_h integer
 ---@param palette diffview.RibbonPalette
+---@param sep_color? integer|{ fg?: integer, bg?: integer }
 ---@return diffview.KittyRasterResult
-function M.rasterize_rgba(ribbons, cols, rows, cell_w, cell_h, palette)
+function M.rasterize_rgba(ribbons, cols, rows, cell_w, cell_h, palette, sep_color)
   local px_w = cols * cell_w
   local px_h = rows * cell_h
   local byte_len = px_w * px_h * 4
@@ -822,6 +831,73 @@ function M.rasterize_rgba(ribbons, cols, rows, cell_w, cell_h, palette)
               end
               has_pixels = true
               occupied[floor(py / cell_h) * cols + cell_col] = true
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Draw a contiguous centred vertical divider across occupied centre cells:
+  -- 100% opaque outside ribbons right up to the anti-aliased edge, and softly
+  -- semi-visible (`SEP_RIBBON_ALPHA`) through solid ribbons.
+  if sep_color ~= nil and has_pixels then
+    local sep_fg, sep_bg
+    if type(sep_color) == "number" then
+      sep_fg = sep_color
+    elseif type(sep_color) == "table" then
+      sep_fg = sep_color.fg
+      sep_bg = sep_color.bg
+    end
+
+    if sep_fg ~= nil or sep_bg ~= nil then
+      local sep_col = floor(cols / 2)
+      local cell_px0 = sep_col * cell_w
+      local cell_px1 = min(px_w - 1, cell_px0 + cell_w - 1)
+      local stroke_w = max(1, floor(cell_w / 10 + 0.5))
+      local sep_px0 = cell_px0 + floor((cell_w - stroke_w) / 2)
+      local sep_px1 = min(px_w - 1, sep_px0 + stroke_w - 1)
+      local fr, fg_c, fb
+      if sep_fg ~= nil then
+        fr, fg_c, fb = unpack_rgb(sep_fg)
+      end
+      local br, bg_c, bb
+      if sep_bg ~= nil then
+        br, bg_c, bb = unpack_rgb(sep_bg)
+      end
+      local ribbon_keep = 1 - SEP_RIBBON_ALPHA
+
+      for row = 0, rows - 1 do
+        if occupied[row * cols + sep_col] then
+          local py_start = row * cell_h
+          local py_end = py_start + cell_h - 1
+          for py = py_start, py_end do
+            local row_off = py * stride
+            local px_lo = sep_bg ~= nil and cell_px0 or sep_px0
+            local px_hi = sep_bg ~= nil and cell_px1 or sep_px1
+            for px = px_lo, px_hi do
+              local is_stroke = sep_fg ~= nil and px >= sep_px0 and px <= sep_px1
+              local dr, dg, db
+              if is_stroke then
+                dr, dg, db = fr, fg_c, fb
+              else
+                dr, dg, db = br, bg_c, bb
+              end
+              local off = row_off + px * 4
+              local da_byte = buf[off + 3]
+              if da_byte == 0 then
+                buf[off] = dr
+                buf[off + 1] = dg
+                buf[off + 2] = db
+                buf[off + 3] = 255
+              else
+                local rw = da_byte * (1 / 255) * ribbon_keep
+                local dw = 1 - rw
+                buf[off] = floor(buf[off] * rw + dr * dw + 0.5)
+                buf[off + 1] = floor(buf[off + 1] * rw + dg * dw + 0.5)
+                buf[off + 2] = floor(buf[off + 2] * rw + db * dw + 0.5)
+                buf[off + 3] = 255
+              end
             end
           end
         end
@@ -1097,7 +1173,7 @@ function M.clear_slot_images(slot, ui_send)
 end
 
 ---@class diffview.KittyRendererDeps
----@field write_divider fun(buf: integer, win: integer, lines: string[], hls: table[])
+---@field write_divider fun(buf: integer, win: integer, lines: string[], hls: table[], winbar_opts?: { width: integer, sep_char: string })
 ---@field close_slot_float fun(slot: diffview.RibbonSlot)
 ---@field build_render_key fun(render_style: string, ctx: diffview.RibbonRenderCtx): string
 ---@field ui_send? fun(data: string)
@@ -1144,20 +1220,30 @@ function M.create_renderer(deps)
       end
       st.grid_key = grid_key
 
+      local wb_opts = ctx.has_winbar and { width = ctx.width, sep_char = ctx.sep_char } or nil
+
       if ctx.is_empty or #ctx.ribbons == 0 then
         M.clear_slot_images(slot, deps.ui_send)
         slot.render_key = render_key
         local lines, hls = build_blank_grid(ctx.width, ctx.height, ctx.sep_char)
-        deps.write_divider(slot.buf, slot.float_win, lines, hls)
+        deps.write_divider(slot.buf, slot.float_win, lines, hls, wb_opts)
         return
       end
 
-      local ras = M.rasterize_rgba(ctx.ribbons, ctx.width, ctx.height, cell_w, cell_h, ctx.palette)
+      local ras = M.rasterize_rgba(
+        ctx.ribbons,
+        ctx.width,
+        ctx.height,
+        cell_w,
+        cell_h,
+        ctx.palette,
+        ctx.sep_char and ctx.sep_color or nil
+      )
       if not ras.has_pixels then
         M.clear_slot_images(slot, deps.ui_send)
         slot.render_key = render_key
         local lines, hls = build_blank_grid(ctx.width, ctx.height, ctx.sep_char)
-        deps.write_divider(slot.buf, slot.float_win, lines, hls)
+        deps.write_divider(slot.buf, slot.float_win, lines, hls, wb_opts)
         return
       end
 
@@ -1167,7 +1253,7 @@ function M.create_renderer(deps)
 
       send_ui(M.encode_transmit(next_id, ras.rgba, ras.px_w, ras.px_h, ctx.width, ctx.height), deps.ui_send)
       local lines, hls = M.build_placeholder_grid(next_id, ctx.width, ctx.height, ras.occupied, ctx.sep_char)
-      deps.write_divider(slot.buf, slot.float_win, lines, hls)
+      deps.write_divider(slot.buf, slot.float_win, lines, hls, wb_opts)
 
       if prev_id then
         send_ui(M.encode_delete(prev_id), deps.ui_send)
@@ -1214,5 +1300,6 @@ M.PLACEHOLDER_CHAR = PLACEHOLDER_CHAR
 M.DIACRITICS = DIACRITICS
 M.DEFAULT_CELL_W = DEFAULT_CELL_W
 M.DEFAULT_CELL_H = DEFAULT_CELL_H
+M.SEP_RIBBON_ALPHA = SEP_RIBBON_ALPHA
 
 return M

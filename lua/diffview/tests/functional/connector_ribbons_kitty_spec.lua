@@ -451,6 +451,66 @@ describe("diffview.scene.connector_ribbons_kitty", function()
       local _, _, _, a_right = rgba_at(offscreen, 39, 30)
       eq(255, a_right)
     end)
+
+    it("draws a contiguous semi-visible divider stroke through occupied centre cells", function()
+      local sep_color = 0x808080
+      -- Ribbon occupies the bottom half of row 0 in the centre column (cols=3 -> sep_col=1).
+      local ribbons = {
+        { kind = "change", left_top = 0.5, left_bottom = 1.5, right_top = 0.5, right_bottom = 1.5 },
+      }
+      local res = kitty.rasterize_rgba(ribbons, 3, 2, 10, 20, palette, sep_color)
+      -- `sep_col = 1`, `cell_w = 10`, `stroke_w = 1` -> `sep_px = 10 + 4 = 14`.
+      local sep_px = 14
+
+      -- Above the ribbon inside occupied centre cell (row 0, py=2): 100% opaque `sep_color`.
+      local r_out, g_out, b_out, a_out = rgba_at(res, sep_px, 2)
+      eq(0x80, r_out)
+      eq(0x80, g_out)
+      eq(0x80, b_out)
+      eq(255, a_out)
+
+      -- Adjacent pixel off the stroke in empty space stays transparent.
+      local _, _, _, a_adj = rgba_at(res, sep_px - 1, 2)
+      eq(0, a_adj)
+
+      -- Inside the solid ribbon along the stroke (py=15): semi-visible blend of
+      -- `#3060c0` (65%) and `#808080` (35%), opaque (`alpha = 255`).
+      local r_in, g_in, b_in, a_in = rgba_at(res, sep_px, 15)
+      local alpha = kitty.SEP_RIBBON_ALPHA
+      eq(math.floor(0x30 * (1 - alpha) + 0x80 * alpha + 0.5), r_in)
+      eq(math.floor(0x60 * (1 - alpha) + 0x80 * alpha + 0.5), g_in)
+      eq(math.floor(0xc0 * (1 - alpha) + 0x80 * alpha + 0.5), b_in)
+      eq(255, a_in)
+
+      -- Solid ribbon pixel off the centre stroke keeps untouched ribbon RGB.
+      local r_off, g_off, b_off, a_off = rgba_at(res, 2, 15)
+      eq(0x30, r_off)
+      eq(0x60, g_off)
+      eq(0xc0, b_off)
+      eq(255, a_off)
+
+      -- Inverted `WinSeparator` bar (e.g., `pablo` `bg=#ffffff, fg=#000000`):
+      -- fills the centre column bar semi-visibly with `bg` and centre stroke with `fg`.
+      local res_inv = kitty.rasterize_rgba(ribbons, 3, 2, 10, 20, palette, {
+        fg = 0x000000,
+        bg = 0xffffff,
+      })
+      local r_bar_empty, g_bar_empty, b_bar_empty, a_bar_empty = rgba_at(res_inv, 11, 2)
+      eq(0xff, r_bar_empty)
+      eq(0xff, g_bar_empty)
+      eq(0xff, b_bar_empty)
+      eq(255, a_bar_empty)
+
+      local r_bar_in, g_bar_in, b_bar_in, a_bar_in = rgba_at(res_inv, 11, 15)
+      eq(math.floor(0x30 * (1 - alpha) + 0xff * alpha + 0.5), r_bar_in)
+      eq(math.floor(0x60 * (1 - alpha) + 0xff * alpha + 0.5), g_bar_in)
+      eq(math.floor(0xc0 * (1 - alpha) + 0xff * alpha + 0.5), b_bar_in)
+      eq(255, a_bar_in)
+
+      local r_str_in, _, _, a_str_in = rgba_at(res_inv, sep_px, 15)
+      eq(math.floor(0x30 * (1 - alpha) + 0x00 * alpha + 0.5), r_str_in)
+      eq(255, a_str_in)
+    end)
   end)
 
   describe("Kitty U=1 transport and KITTY_RENDERER backend", function()

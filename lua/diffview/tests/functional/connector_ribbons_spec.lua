@@ -1648,12 +1648,15 @@ describe("diffview.scene.connector_ribbons", function()
       local marks_a = api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, { details = true })
       local marks_b = api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, { details = true })
 
-      -- `buf_a` lines 2 (`change`) and 3 (`delete`) get gutter extmarks.
-      eq(2, #marks_a)
+      -- `buf_a` lines 2 (`change`) and 3 (`delete`) get gutter tints, plus line 4
+      -- (`tail`) gets a 0-line gap underline anchoring the EOF addition `added`.
+      eq(3, #marks_a)
       eq(1, marks_a[1][2]) -- 0-indexed row 1 (line 2)
       assert.is_truthy(marks_a[1][4].number_hl_group:match("^DiffviewRibbonGutter_"))
       eq(2, marks_a[2][2]) -- 0-indexed row 2 (line 3)
       assert.is_truthy(marks_a[2][4].number_hl_group:match("^DiffviewRibbonGutter_"))
+      eq(3, marks_a[3][2]) -- 0-indexed row 3 (line 4, gap anchor)
+      assert.is_truthy(marks_a[3][4].line_hl_group:match("^DiffviewRibbonGap_"))
 
       -- `buf_b` lines 2 (`change`) and 4 (`add`) get gutter extmarks.
       eq(2, #marks_b)
@@ -1728,6 +1731,137 @@ describe("diffview.scene.connector_ribbons", function()
       rt.renderers.halfblock = nil
       close_tab(tab)
       assert.is_true(ok, err)
+    end)
+
+    it("aligns the winbar divider column with the centred ribbon divider below", function()
+      local tab, pivot = open_scratch_tab()
+      local orig_diffopt = vim.o.diffopt
+      vim.opt.diffopt = { "internal", "closeoff" }
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 5 },
+        },
+      })
+
+      local buf_a = make_buf({ "same", "old", "tail" })
+      local buf_b = make_buf({ "same", "new", "tail" })
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+      vim.wo[layout.a.id].winbar = "left-context"
+      vim.wo[layout.b.id].winbar = "right-context"
+
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+      vim.cmd("redrawstatus!")
+      vim.cmd("redraw!")
+
+      local slot = layout.ribbons.slots[1]
+      local div_info = vim.fn.getwininfo(slot.win)[1]
+      local ocfg = api.nvim_win_get_config(slot.float_win)
+      -- Overlay covers the winbar row plus all text rows (`div_info.height + 1`).
+      eq(div_info.winrow - 1, ocfg.row)
+      eq(div_info.height + 1, ocfg.height)
+
+      local ov_lines = api.nvim_buf_get_lines(slot.buf, 0, 2, false)
+      -- Row 0 is the winbar cap with centred separator at col 2 (`math.floor(5 / 2)`).
+      eq("  │  ", ov_lines[1])
+
+      -- Live screen columns on the winbar row and the unchanged first text row
+      -- both render `│` at the exact same screen column (`ocfg.col + 3`, 1-based).
+      local sep_screen_col = ocfg.col + 3
+      eq("│", vim.fn.screenstring(div_info.winrow, sep_screen_col))
+      eq("│", vim.fn.screenstring(div_info.winrow + 1, sep_screen_col))
+      -- Left edge of the divider on the winbar row no longer shows an off-centre `│`.
+      eq(" ", vim.fn.screenstring(div_info.winrow, ocfg.col + 1))
+
+      layout:destroy()
+      vim.o.diffopt = orig_diffopt
+      close_tab(tab)
+    end)
+
+    it("draws thin coloured gap underlines on 0-line insertion/deletion anchor lines and combines with gutter tints", function()
+      local tab, pivot = open_scratch_tab()
+      local orig_diffopt = vim.o.diffopt
+      vim.opt.diffopt = { "internal", "closeoff" }
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
+        },
+      })
+
+      -- Pure addition after line 1 (`new_add`), pure deletion after line 2 (`del_only`),
+      -- and an unequal 2->1 change (`old1`, `old2` -> `changed1`) whose trailing delete
+      -- anchors on the changed right line itself.
+      local buf_a = make_buf({ "a1", "a2", "del_only", "a3", "old1", "old2", "tail" })
+      local buf_b = make_buf({ "a1", "new_add", "a2", "a3", "changed1", "tail" })
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x1f3a1f })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x1f2f4a })
+      api.nvim_set_hl(0, "DiffviewDiffAddAsDelete", { bg = 0x4a1f1f })
+      vim.wo[layout.a.id].winhighlight = "DiffAdd:DiffviewDiffAddAsDelete"
+
+      layout.ribbons:invalidate()
+      layout.ribbons:render()
+
+      local ns = layout.ribbons._gutter_ns
+      local marks_a = api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, { details = true })
+      local marks_b = api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, { details = true })
+      local by_row_a, by_row_b = {}, {}
+      for _, m in ipairs(marks_a) do
+        by_row_a[m[2] + 1] = m[4]
+      end
+      for _, m in ipairs(marks_b) do
+        by_row_b[m[2] + 1] = m[4]
+      end
+
+      -- Left line 1 (`a1`) anchors pure addition `new_add` with a green underline.
+      assert.is_not_nil(by_row_a[1])
+      assert.is_not_nil(by_row_a[1].line_hl_group)
+      local add_gap_hl = api.nvim_get_hl(0, { name = by_row_a[1].line_hl_group })
+      assert.is_true(add_gap_hl.underline)
+      eq(0x1f3a1f, add_gap_hl.sp)
+
+      -- Right line 3 (`a2`) anchors pure deletion `del_only` with a red underline.
+      assert.is_not_nil(by_row_b[3])
+      assert.is_not_nil(by_row_b[3].line_hl_group)
+      local del_gap_hl = api.nvim_get_hl(0, { name = by_row_b[3].line_hl_group })
+      assert.is_true(del_gap_hl.underline)
+      eq(0x4a1f1f, del_gap_hl.sp)
+
+      -- Right line 5 (`changed1`) has BOTH blue `DiffChange` gutter tint AND red
+      -- trailing-deletion gap underline combined on `number_hl_group` + `line_hl_group`.
+      assert.is_not_nil(by_row_b[5])
+      assert.is_not_nil(by_row_b[5].number_hl_group)
+      assert.is_not_nil(by_row_b[5].line_hl_group)
+      local combo_num_hl = api.nvim_get_hl(0, { name = by_row_b[5].number_hl_group })
+      eq(0x1f2f4a, combo_num_hl.bg)
+      assert.is_true(combo_num_hl.underline)
+      eq(0x4a1f1f, combo_num_hl.sp)
+
+      layout:destroy()
+      eq(0, #api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, {}))
+      eq(0, #api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, {}))
+      vim.o.diffopt = orig_diffopt
+      close_tab(tab)
     end)
   end)
 
