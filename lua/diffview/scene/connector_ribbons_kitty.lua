@@ -2,6 +2,7 @@
 -- cell pixel geometry helpers for connector ribbons.
 
 local api = vim.api
+local bit = require("bit")
 local uv = vim.uv or vim.loop
 
 local M = {}
@@ -63,6 +64,22 @@ local inflight = {
 }
 
 local ffi_loaded, ffi_ioctl_ok = false, false
+local ok_ffi_mod, ffi_mod = pcall(require, "ffi")
+local has_ffi = ok_ffi_mod and ffi_mod ~= nil
+
+-- Cache of 4x horizontally supersampled cubic Bézier easing tables keyed by
+-- pixel width (`px_w`), so scrolling does not recompute Newton inversions.
+---@type table<integer, number[]>
+local bezier_lut_cache = {}
+local BEZIER_LUT_CACHE_LIMIT = 16
+local bezier_lut_cache_count = 0
+
+---@class diffview.KittyRasterResult
+---@field rgba string Raw RGBA bytes (`px_w * px_h * 4`, row-major top-to-bottom).
+---@field px_w integer Image width in pixels (`cols * cell_w`).
+---@field px_h integer Image height in pixels (`rows * cell_h`).
+---@field occupied table<integer, boolean> 0-based `row * cols + col` cells with non-zero alpha.
+---@field has_pixels boolean True when at least one pixel has non-zero alpha.
 
 ---Clamp a positive cell pixel dimension into sane bounds, returning `nil` if
 ---non-positive or non-numeric.
@@ -544,6 +561,257 @@ function M.get_probe_state()
   return probe_state, probe_reason
 end
 
+---Evaluate the horizontal-tangent cubic Bézier S-curve matching `meld`
+---(`P0=(0,0), P1=(0.5,0), P2=(0.5,1), P3=(1,1)`) at horizontal fraction
+---`x in [0, 1]`. Because `x'(u) = 1.5*(1 - 2u + 2u^2) >= 0.5` everywhere on
+---`[0, 1]`, Newton-Raphson converges to machine precision in 6 iterations.
+---@param x number
+---@return number
+function M.cubic_bezier_y(x)
+  if x <= 0 then
+    return 0
+  elseif x >= 1 then
+    return 1
+  end
+  local u = x
+  for _ = 1, 6 do
+    local om = 1 - u
+    local xu = 1.5 * u * om + u * u * u
+    local dx = 1.5 * (1 - 2 * u + 2 * u * u)
+    u = u - (xu - x) / dx
+    if u < 0 then
+      u = 0
+    elseif u > 1 then
+      u = 1
+    end
+  end
+  return u * u * (3 - 2 * u)
+end
+
+---Return a cached 4x horizontally supersampled cubic Bézier LUT of length
+---`4 * px_w` for pixel columns `0 .. px_w - 1`.
+---@param px_w integer
+---@return number[]
+local function get_bezier_lut(px_w)
+  local lut = bezier_lut_cache[px_w]
+  if lut then
+    return lut
+  end
+  if bezier_lut_cache_count >= BEZIER_LUT_CACHE_LIMIT then
+    bezier_lut_cache = {}
+    bezier_lut_cache_count = 0
+  end
+  lut = {}
+  local inv_w = 1 / px_w
+  local idx = 1
+  for px = 0, px_w - 1 do
+    lut[idx] = M.cubic_bezier_y((px + 0.125) * inv_w)
+    lut[idx + 1] = M.cubic_bezier_y((px + 0.375) * inv_w)
+    lut[idx + 2] = M.cubic_bezier_y((px + 0.625) * inv_w)
+    lut[idx + 3] = M.cubic_bezier_y((px + 0.875) * inv_w)
+    idx = idx + 4
+  end
+  bezier_lut_cache[px_w] = lut
+  bezier_lut_cache_count = bezier_lut_cache_count + 1
+  return lut
+end
+
+---Unpack a 24-bit RGB integer (`0xRRGGBB`) into `r, g, b` bytes (`0..255`).
+---@param gui integer
+---@return integer r, integer g, integer b
+local function unpack_rgb(gui)
+  return bit.band(bit.rshift(gui, 16), 0xFF),
+    bit.band(bit.rshift(gui, 8), 0xFF),
+    bit.band(gui, 0xFF)
+end
+
+---Convert one side's `[top, bottom]` row bounds to pixel-row coordinates.
+---Empty 0-line insertion/deletion gaps get a thin crisp tip (`gap_px` tall)
+---just above the gap, or `[0, gap_px]` at BOF (`y == 0`), keeping true
+---negative coordinates when off-screen above row 0.
+---@param top number
+---@param bottom number
+---@param cell_h integer
+---@param gap_px number
+---@return number, number
+local function side_pixel_bounds(top, bottom, cell_h, gap_px)
+  if bottom > top then
+    return top * cell_h, bottom * cell_h
+  end
+  local y = top * cell_h
+  if y == 0 then
+    return 0, gap_px
+  end
+  return y - gap_px, y
+end
+
+---Rasterise `ribbons` into an anti-aliased RGBA pixel buffer (`cols * cell_w`
+---by `rows * cell_h`) using horizontal-tangent cubic Bézier S-curves with 4x
+---horizontal supersampling, exact analytical vertical edge coverage, and
+---seamless touching-edge compositing.
+---@param ribbons diffview.RibbonSpan[]
+---@param cols integer
+---@param rows integer
+---@param cell_w integer
+---@param cell_h integer
+---@param palette diffview.RibbonPalette
+---@return diffview.KittyRasterResult
+function M.rasterize_rgba(ribbons, cols, rows, cell_w, cell_h, palette)
+  local px_w = cols * cell_w
+  local px_h = rows * cell_h
+  local byte_len = px_w * px_h * 4
+  local occupied = {}
+
+  if px_w <= 0 or px_h <= 0 or #ribbons == 0 then
+    return {
+      rgba = byte_len > 0 and string.rep("\0", byte_len) or "",
+      px_w = math.max(0, px_w),
+      px_h = math.max(0, px_h),
+      occupied = occupied,
+      has_pixels = false,
+    }
+  end
+
+  local use_ffi = has_ffi
+  local buf
+  if use_ffi then
+    buf = ffi_mod.new("uint8_t[?]", byte_len)
+  else
+    buf = {}
+    for i = 0, byte_len - 1 do
+      buf[i] = 0
+    end
+  end
+
+  local bez = get_bezier_lut(px_w)
+  local gap_px = math.max(2, math.floor(cell_h * 0.2 + 0.5))
+  local min_thick = math.max(1.5, cell_h * 0.12)
+  local half_min = min_thick * 0.5
+  local stride = px_w * 4
+  local has_pixels = false
+  local floor, ceil, min, max = math.floor, math.ceil, math.min, math.max
+
+  for _, r in ipairs(ribbons) do
+    local color = palette and palette[r.kind]
+    if color and color.gui ~= nil then
+      local sr, sg, sb = unpack_rgb(color.gui)
+      local lt, lb = side_pixel_bounds(r.left_top, r.left_bottom, cell_h, gap_px)
+      local rt, rb = side_pixel_bounds(r.right_top, r.right_bottom, cell_h, gap_px)
+      local dt = rt - lt
+      local db = rb - lb
+
+      for px = 0, px_w - 1 do
+        local bidx = px * 4 + 1
+        local b0, b1, b2, b3 = bez[bidx], bez[bidx + 1], bez[bidx + 2], bez[bidx + 3]
+
+        local t0, k0 = lt + dt * b0, lb + db * b0
+        if k0 - t0 < min_thick then
+          local m = (t0 + k0) * 0.5
+          t0, k0 = m - half_min, m + half_min
+        end
+        local t1, k1 = lt + dt * b1, lb + db * b1
+        if k1 - t1 < min_thick then
+          local m = (t1 + k1) * 0.5
+          t1, k1 = m - half_min, m + half_min
+        end
+        local t2, k2 = lt + dt * b2, lb + db * b2
+        if k2 - t2 < min_thick then
+          local m = (t2 + k2) * 0.5
+          t2, k2 = m - half_min, m + half_min
+        end
+        local t3, k3 = lt + dt * b3, lb + db * b3
+        if k3 - t3 < min_thick then
+          local m = (t3 + k3) * 0.5
+          t3, k3 = m - half_min, m + half_min
+        end
+
+        local y_min = min(t0, t1, t2, t3)
+        local y_max = max(k0, k1, k2, k3)
+        local py0 = max(0, floor(y_min))
+        local py1 = min(px_h - 1, ceil(y_max) - 1)
+
+        if py1 >= py0 then
+          local cell_col = floor(px / cell_w)
+          local px_off = px * 4
+          for py = py0, py1 do
+            local py_next = py + 1
+            local c0 = max(0, min(k0, py_next) - max(t0, py))
+            local c1 = max(0, min(k1, py_next) - max(t1, py))
+            local c2 = max(0, min(k2, py_next) - max(t2, py))
+            local c3 = max(0, min(k3, py_next) - max(t3, py))
+            local cov = (c0 + c1 + c2 + c3) * 0.25
+
+            if cov > 0 then
+              local off = py * stride + px_off
+              if cov >= 0.999 then
+                buf[off] = sr
+                buf[off + 1] = sg
+                buf[off + 2] = sb
+                buf[off + 3] = 255
+              else
+                local da_byte = buf[off + 3]
+                if da_byte == 0 then
+                  buf[off] = sr
+                  buf[off + 1] = sg
+                  buf[off + 2] = sb
+                  buf[off + 3] = floor(cov * 255 + 0.5)
+                else
+                  local da = da_byte * (1 / 255)
+                  local sum_a = da + cov
+                  if sum_a <= 1.000001 then
+                    -- Disjoint touching edges: additive coverage avoids a
+                    -- translucent seam along shared boundaries.
+                    local inv_a = 1 / sum_a
+                    buf[off] = floor((buf[off] * da + sr * cov) * inv_a + 0.5)
+                    buf[off + 1] = floor((buf[off + 1] * da + sg * cov) * inv_a + 0.5)
+                    buf[off + 2] = floor((buf[off + 2] * da + sb * cov) * inv_a + 0.5)
+                    buf[off + 3] = min(255, floor(sum_a * 255 + 0.5))
+                  else
+                    -- Overlapping edges: new ribbon sits on top with remaining
+                    -- pixel fraction showing the underlying colour.
+                    local rem = 1 - cov
+                    buf[off] = floor(sr * cov + buf[off] * rem + 0.5)
+                    buf[off + 1] = floor(sg * cov + buf[off + 1] * rem + 0.5)
+                    buf[off + 2] = floor(sb * cov + buf[off + 2] * rem + 0.5)
+                    buf[off + 3] = 255
+                  end
+                end
+              end
+              has_pixels = true
+              occupied[floor(py / cell_h) * cols + cell_col] = true
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local rgba
+  if use_ffi then
+    rgba = ffi_mod.string(buf, byte_len)
+  else
+    local chunks = {}
+    local chunk_size = 4096
+    for start = 0, byte_len - 1, chunk_size do
+      local stop = min(byte_len - 1, start + chunk_size - 1)
+      local chars = {}
+      for i = start, stop do
+        chars[#chars + 1] = string.char(buf[i])
+      end
+      chunks[#chunks + 1] = table.concat(chars)
+    end
+    rgba = table.concat(chunks)
+  end
+
+  return {
+    rgba = rgba,
+    px_w = px_w,
+    px_h = px_h,
+    occupied = occupied,
+    has_pixels = has_pixels,
+  }
+end
+
 ---Reset all cached probe state, timers, and autocmds (for tests).
 function M.reset()
   cleanup_probe_handles()
@@ -556,6 +824,8 @@ function M.reset()
   probe_callbacks = {}
   cached_cell_px = nil
   active_ui_send = nil
+  bezier_lut_cache = {}
+  bezier_lut_cache_count = 0
   inflight = {
     kitty_ok = false,
     xtversion = nil,
