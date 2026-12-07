@@ -23,6 +23,7 @@ local M = {}
 ---@field file vcs.File
 ---@field parent Layout
 ---@field emitter EventEmitter
+---@field package _open_gen? integer
 local Window = oop.create_class("Window")
 
 Window.winopt_store = {}
@@ -44,6 +45,7 @@ function Window:init(opt)
 end
 
 function Window:destroy()
+  self:cancel_open()
   self:_restore_winopts()
   self:close(true)
 end
@@ -138,12 +140,24 @@ function Window:open_fallback()
   self.emitter:emit("post_open")
 end
 
+---Cancel any in-flight `open_file` on this window.
+function Window:cancel_open()
+  self._open_gen = (self._open_gen or 0) + 1
+end
+
 ---@param self Window
-Window.open_file = async.void(function(self)
+---@param is_cancelled? fun(): boolean
+Window.open_file = async.void(function(self, is_cancelled)
   ---@diagnostic disable: invisible
   assert(self.file)
 
-  if not self:is_valid() then
+  local gen = (self._open_gen or 0) + 1
+  self._open_gen = gen
+  local function cancelled()
+    return self._open_gen ~= gen or (is_cancelled ~= nil and is_cancelled())
+  end
+
+  if not self:is_valid() or cancelled() then
     return
   end
 
@@ -159,8 +173,8 @@ Window.open_file = async.void(function(self)
     local ok = await(self:load_file())
     await(async.scheduler())
 
-    -- Ensure validity after await
-    if not self:is_valid() then
+    -- Ensure validity and cancellation state after await.
+    if not self:is_valid() or cancelled() then
       return
     end
 
@@ -326,6 +340,7 @@ function Window:is_nulled()
 end
 
 function Window:open_null()
+  self:cancel_open()
   if self:is_valid() then
     self.emitter:emit("pre_open")
     File.load_null_buffer(self.id)

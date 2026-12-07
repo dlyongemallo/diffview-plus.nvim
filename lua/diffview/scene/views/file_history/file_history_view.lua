@@ -184,7 +184,6 @@ function FileHistoryView:next_item()
 
     if cur then
       self.panel:highlight_item(cur)
-      self.nulled = false
       self:_set_file(cur)
 
       return cur
@@ -204,7 +203,6 @@ function FileHistoryView:prev_item()
 
     if cur then
       self.panel:highlight_item(cur)
-      self.nulled = false
       self:_set_file(cur)
 
       return cur
@@ -523,11 +521,10 @@ FileHistoryView.set_file = async.void(function(self, file, focus, keep_cursor)
     if not keep_cursor then
       self.panel:highlight_item(file)
     end
-    self.nulled = false
     await(self:_set_file(file))
 
-    if focus then
-      api.nvim_set_current_win(self.cur_layout:get_main_win().id)
+    if focus and not self.nulled and not self.closing:check() and self:is_cur_tabpage() then
+      self.cur_layout:get_main_win():focus()
     end
   end
   ---@diagnostic enable: invisible
@@ -543,8 +540,7 @@ function FileHistoryView:file_safeguard()
       cur.layout:detach_files()
     end
 
-    self.cur_layout:open_null()
-    self.nulled = true
+    self:_null_layout()
 
     return true
   end

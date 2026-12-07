@@ -18,6 +18,7 @@ local M = {}
 ---@field name string
 ---@field state table
 ---@field symbols string[] # Set on subclasses: ordered window-slot keys (e.g. {"a","b"}).
+---@field package _open_gen? integer
 local Layout = oop.create_class("Layout")
 
 function Layout:init(opt)
@@ -57,7 +58,8 @@ end
 ---Subclasses may override if they need different behaviour.
 ---@param self Layout
 ---@param entry FileEntry
-Layout.use_entry = async.void(function(self, entry)
+---@param is_cancelled? fun(): boolean
+Layout.use_entry = async.void(function(self, entry, is_cancelled)
   local layout = entry.layout
   assert(layout:instanceof(self.class))
 
@@ -66,7 +68,7 @@ Layout.use_entry = async.void(function(self, entry)
   end
 
   if self:is_valid() then
-    await(self:open_files())
+    await(self:open_files(is_cancelled))
   end
 end)
 
@@ -78,7 +80,16 @@ end
 
 ---@diagnostic enable: unused-local, missing-return
 
+---Cancel any in-flight file opens on this layout and its windows.
+function Layout:cancel_open()
+  self._open_gen = (self._open_gen or 0) + 1
+  for _, win in ipairs(self.windows) do
+    win:cancel_open()
+  end
+end
+
 function Layout:destroy()
+  self:cancel_open()
   for _, win in ipairs(self.windows) do
     win:destroy()
   end
@@ -90,11 +101,11 @@ end
 ---layout and would otherwise retain stale visuals. Default: no-op.
 function Layout:teardown_render() end
 
+---Clone file bindings without borrowing live window IDs.
 function Layout:clone()
   local clone = self.class({ emitter = self.emitter }) --[[@as Layout ]]
 
   for i, win in ipairs(self.windows) do
-    clone.windows[i]:set_id(win.id)
     clone.windows[i]:set_file(win.file)
   end
 
@@ -278,7 +289,8 @@ function Layout:is_files_loaded()
 end
 
 ---@param self Layout
-Layout.open_files = async.void(function(self)
+---@param is_cancelled? fun(): boolean
+Layout.open_files = async.void(function(self, is_cancelled)
   if #self:files() < #self.windows then
     self:open_null()
     self.emitter:emit("files_opened")
@@ -287,19 +299,37 @@ Layout.open_files = async.void(function(self)
 
   vim.cmd("diffoff!")
 
-  if not self:is_files_loaded() then
+  local needs_load = not self:is_files_loaded()
+  if needs_load then
     self:open_null()
+  end
 
-    -- Wait for all files to be loaded before opening
+  local gen = (self._open_gen or 0) + 1
+  self._open_gen = gen
+  local function cancelled()
+    return self._open_gen ~= gen or (is_cancelled ~= nil and is_cancelled())
+  end
+
+  if needs_load then
+    -- Wait for all files to be loaded before opening.
     for _, win in ipairs(self.windows) do
       await(win:load_file())
+      if cancelled() then
+        return
+      end
     end
   end
 
   await(async.scheduler())
+  if cancelled() then
+    return
+  end
 
   for _, win in ipairs(self.windows) do
-    await(win:open_file())
+    await(win:open_file(cancelled))
+    if cancelled() then
+      return
+    end
   end
 
   self:sync_scroll()
@@ -307,6 +337,7 @@ Layout.open_files = async.void(function(self)
 end)
 
 function Layout:open_null()
+  self._open_gen = (self._open_gen or 0) + 1
   for _, win in ipairs(self.windows) do
     win:open_null()
   end
