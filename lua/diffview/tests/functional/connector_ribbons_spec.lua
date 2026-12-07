@@ -1558,6 +1558,61 @@ describe("diffview.scene.connector_ribbons", function()
       eq(0, #api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, {}))
       close_tab(tab)
     end)
+
+    it("delegates slot rendering and teardown through the renderer backend interface", function()
+      vim.opt.diffopt:remove("filler")
+      config.setup({
+        view = {
+          connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
+        },
+      })
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x228833 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x3355aa })
+
+      local tab, pivot = open_scratch_tab()
+      local buf_a = make_buf({ "same", "old" })
+      local buf_b = make_buf({ "same", "new" })
+      local layout = Diff2Hor({
+        a = { is_valid = function() return false end },
+        b = { is_valid = function() return false end },
+      })
+      layout.open_files = noop_async
+      layout:create(pivot)
+
+      api.nvim_win_set_buf(layout.a.id, buf_a)
+      api.nvim_win_set_buf(layout.b.id, buf_b)
+      layout.a.is_nulled = function() return false end
+      layout.b.is_nulled = function() return false end
+
+      local rendered = 0
+      local destroyed = 0
+      local orig_unicode = rt.renderers.unicode
+      local spy_renderer = {
+        name = "spy",
+        render_slot = function(ctx)
+          rendered = rendered + 1
+          assert.is_false(ctx.is_empty)
+          assert.is_true(#ctx.ribbons >= 1)
+          orig_unicode.render_slot(ctx)
+        end,
+        destroy_slot = function(slot)
+          destroyed = destroyed + 1
+          orig_unicode.destroy_slot(slot)
+        end,
+      }
+      rt.renderers.halfblock = spy_renderer
+
+      local ok, err = pcall(function()
+        layout.ribbons:invalidate()
+        layout.ribbons:render()
+        eq(1, rendered)
+        layout:destroy()
+        eq(1, destroyed)
+      end)
+      rt.renderers.halfblock = nil
+      close_tab(tab)
+      assert.is_true(ok, err)
+    end)
   end)
 
   describe("view diffopt filler management", function()
