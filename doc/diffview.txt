@@ -1309,6 +1309,52 @@ view.inline                                     *diffview-config-view.inline*
                 setting it high enough to keep every fold open (e.g., `99`)
                 makes this option a no-op.
 
+view.connector_ribbons                  *diffview-config-view.connector_ribbons*
+        Type: `table`
+
+        Show pure-Unicode sub-cell connector ribbons in a narrow, dedicated
+        divider split window between adjacent side-by-side diff panes
+        (`diff2_horizontal`, `diff2_horizontal_pinned`, `diff3_horizontal`,
+        `diff3_mixed`, and `diff4_mixed`). Works across Neovim 0.10+, all
+        terminals, tmux, SSH, and GUIs without Kitty graphics or text
+        occlusion. While a ribbon layout is active, `filler` and `linematch:*`
+        are temporarily stripped from the global |'diffopt'| option so both
+        sides keep their true visual heights (Neovim's `linematch` still
+        renders filler rows when `filler` is unset, which would otherwise shift
+        lines relative to ribbon coordinates). Because |'diffopt'| is global in
+        Neovim, any unrelated diff windows in other splits or tabpages also
+        lose filler lines while the Diffview tabpage is active; `'diffopt'` is
+        restored on tab leave, switching to a non-ribbon layout, or closing the
+        view.
+
+        Keys:
+            {enabled} (boolean)
+                Enable connector ribbons between side-by-side diff panes.
+                Default: `false`.
+
+            {style} ("halfblock"|"sextant")
+                Sub-cell glyph style used to rasterise the ribbons.
+                Default: `"halfblock"`.
+                - `"halfblock"`: Universal 1x2 half-block glyphs (`▀`/`▄`/`█`).
+                  Works in every terminal and font.
+                - `"sextant"`: 2x3 Unicode Legacy Computing sextant glyphs
+                  (`U+1FB00..U+1FB3B`) for smoother curves in terminals or
+                  fonts with Legacy Computing support.
+
+            {width} (integer)
+                Total width in columns of each connector divider between
+                adjacent diff panes (1 to 12). Default: `3`. For `width >= 3`,
+                a `(width - 2)`-column backing split plus its surrounding
+                separators gives exactly `width` columns with zero text or
+                gutter occlusion; `width = 1` (and `width = 2`, normalised to
+                `1`) renders directly over the single existing separator with
+                no extra split and zero pane occlusion.
+
+        Note: Runtime changes to `style` via `require("diffview").setup()` take
+        effect on the next redraw; changes to `enabled` or `width` take effect
+        when a layout is created or reopened (e.g., cycling layouts or reopening
+        the view).
+
 view.file_history.pin_local                     *diffview-config-view.file_history.pin_local*
         Type: `boolean`, Default: `false`
 

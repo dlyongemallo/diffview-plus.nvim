@@ -10,6 +10,7 @@ local M = {}
 local Diff4Mixed = oop.create_class("Diff4Mixed", Diff4)
 
 Diff4Mixed.name = "diff4_mixed"
+Diff4Mixed.ribbon_pairs = { { "a", "d" }, { "d", "c" } }
 
 function Diff4Mixed:init(opt)
   self:super(opt)

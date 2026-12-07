@@ -2,8 +2,10 @@ local async = require("diffview.async")
 local lazy = require("diffview.lazy")
 local oop = require("diffview.oop")
 
+local ConnectorRibbons = lazy.access("diffview.scene.connector_ribbons", "ConnectorRibbons") ---@type ConnectorRibbons|LazyModule
 local EventEmitter = lazy.access("diffview.events", "EventEmitter") ---@type EventEmitter|LazyModule
 local Window = lazy.access("diffview.scene.window", "Window") ---@type Window|LazyModule
+local config = lazy.require("diffview.config") ---@module "diffview.config"
 local utils = lazy.require("diffview.utils") ---@module "diffview.utils"
 
 local api = vim.api
@@ -19,7 +21,11 @@ local M = {}
 ---@field state table
 ---@field symbols string[] # Set on subclasses: ordered window-slot keys (e.g. {"a","b"}).
 ---@field package _open_gen? integer
+---@field ribbon_pairs [string, string][] # Adjacent horizontal symbol pairs that get connector ribbons when enabled.
+---@field ribbons? ConnectorRibbons
 local Layout = oop.create_class("Layout")
+
+Layout.ribbon_pairs = {}
 
 function Layout:init(opt)
   opt = opt or {}
@@ -90,16 +96,24 @@ end
 
 function Layout:destroy()
   self:cancel_open()
+  if self.ribbons then
+    self.ribbons:destroy()
+    self.ribbons = nil
+  end
   for _, win in ipairs(self.windows) do
     win:destroy()
   end
 end
 
 ---Clear any render state the layout has layered on its buffers (e.g.
----`diff1_inline`'s extmarks). Called before the layout is replaced via
----`FileEntry:convert_layout`, since the buffers are reused by the new
----layout and would otherwise retain stale visuals. Default: no-op.
-function Layout:teardown_render() end
+---`diff1_inline`'s extmarks) or helper divider windows. Called before the
+---layout is replaced via `FileEntry:convert_layout` or torn down on view close.
+function Layout:teardown_render()
+  if self.ribbons then
+    self.ribbons:destroy()
+    self.ribbons = nil
+  end
+end
 
 ---Clone file bindings without borrowing live window IDs.
 function Layout:clone()
@@ -132,6 +146,11 @@ end)
 ---@param win_specs { [1]: string, [2]: string }[] Ordered list of { symbol, vim_cmd } pairs describing the windows to create.
 ---@param win_order string[] Symbols in the desired final self.windows order.
 Layout.create_wins = async.void(function(self, pivot, win_specs, win_order)
+  if self.ribbons then
+    self.ribbons:destroy()
+    self.ribbons = nil
+  end
+
   self:create_pre()
   pivot = pivot or self:find_pivot()
   assert(api.nvim_win_is_valid(pivot), "Layout creation requires a valid window pivot!")
@@ -159,6 +178,12 @@ Layout.create_wins = async.void(function(self, pivot, win_specs, win_order)
   self.windows = vim.tbl_map(function(s)
     return self[s]
   end, win_order)
+
+  if #self.ribbon_pairs > 0 and config.get_config().view.connector_ribbons.enabled then
+    self.ribbons = ConnectorRibbons(self)
+    self.ribbons:create()
+  end
+
   await(self:create_post())
 end)
 
@@ -293,6 +318,10 @@ end
 Layout.open_files = async.void(function(self, is_cancelled)
   if #self:files() < #self.windows then
     self:open_null()
+    if self.ribbons then
+      self.ribbons:invalidate()
+      self.ribbons:render()
+    end
     self.emitter:emit("files_opened")
     return
   end
@@ -333,6 +362,10 @@ Layout.open_files = async.void(function(self, is_cancelled)
   end
 
   self:sync_scroll()
+  if self.ribbons then
+    self.ribbons:invalidate()
+    self.ribbons:render()
+  end
   self.emitter:emit("files_opened")
 end)
 
@@ -346,6 +379,11 @@ end
 ---Recover a broken layout.
 ---@param pivot? integer
 function Layout:recover(pivot)
+  if self.ribbons then
+    self.ribbons:destroy()
+    self.ribbons = nil
+  end
+
   pivot = pivot or self:find_pivot()
   ---@cast pivot -?
 
@@ -375,6 +413,10 @@ function Layout:validate()
     if not state[win] then
       state.valid = false
     end
+  end
+
+  if self.ribbons and not self.ribbons:is_valid() then
+    state.valid = false
   end
 
   return state
