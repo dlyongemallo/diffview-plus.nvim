@@ -795,8 +795,6 @@ auto_close_on_empty                             *diffview-config-auto_close_on_e
         it got there (staging, resolving, or an external commit landing while
         the view was open).
 
-        A view with unsaved stage buffers is kept open until they are written.
-
 large_file_threshold                            *diffview-config-large_file_threshold*
         Type: `integer`, Default: `0`
 
