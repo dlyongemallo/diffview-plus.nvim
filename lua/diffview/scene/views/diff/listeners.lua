@@ -88,10 +88,8 @@ end
 
 ---@param view DiffView
 return function(view)
-  -- Opts of a guarded `auto_close_on_empty` close that aborted on a dirty
-  -- stage buffer, kept so the next stage save retries the same gate. `nil`
-  -- while no close is pending.
-  ---@type AutoCloseOpts?
+  -- Set while a guarded `auto_close_on_empty` close aborted on a dirty stage
+  -- buffer, so the next stage save retries the same gate silently.
   local auto_close_pending = nil
   -- Latched once this view surfaces a conflict, so index-less adapters (where
   -- a resolved file lands in `working` rather than leaving the view) only
@@ -109,8 +107,8 @@ return function(view)
   ---      other trigger gates on emptiness for jj too, since the latch stays
   ---      set for the life of the view and would otherwise close it on an
   ---      unrelated refresh.
-  ---If the guarded close aborts, keep `opts` as the retry so the next stage
-  ---save (via `buf_write_post`) re-evaluates the same gate.
+  ---If the guarded close aborts, flag a retry so the next stage save (via
+  ---`buf_write_post`) re-evaluates the gate silently.
   ---
   ---`opts.silent` is for triggers that fire outside the user's control: a
   ---refresh, or the BufWritePost retry, which runs on every save in the
@@ -119,13 +117,12 @@ return function(view)
   ---@param opts? AutoCloseOpts
   local function maybe_auto_close(opts)
     opts = opts or {}
+    auto_close_pending = nil
 
     if not config.get_config().auto_close_on_empty then
-      auto_close_pending = nil
       return
     end
     if #view.files.conflicting ~= 0 then
-      auto_close_pending = nil
       return
     end
     -- See docstring: a conflict resolved on an index-less adapter gates on
@@ -133,18 +130,15 @@ return function(view)
     -- the first save; everything else gates on emptiness.
     if opts.conflict_resolved and not view.adapter:has_staging() then
       if not had_conflicts then
-        auto_close_pending = nil
         return
       end
     elseif view.files:len() ~= 0 then
-      auto_close_pending = nil
       return
     end
     if view:close({ force = false, silent = opts.silent }) ~= false then
-      auto_close_pending = nil
       lib.dispose_view(view)
     else
-      auto_close_pending = opts
+      auto_close_pending = true
     end
   end
 
@@ -202,9 +196,12 @@ return function(view)
       -- reintroduces file entries (e.g. user edited a tracked file) is
       -- reflected in `view.files` before the gate is re-evaluated; otherwise
       -- the close would fire against pre-refresh state.
+      -- Only the staging adapter path can defer: jj has no stage buffers to
+      -- be dirty, so `conflict_resolved` never reaches the retry. A plain
+      -- silent close is enough to re-evaluate the gate.
       local function retry_auto_close()
         if auto_close_pending then
-          maybe_auto_close(vim.tbl_extend("force", auto_close_pending, { silent = true }))
+          maybe_auto_close({ silent = true })
         end
       end
 
@@ -265,10 +262,13 @@ return function(view)
       if not config.get_config().auto_close_on_empty then
         return
       end
+      if view.files:len() ~= 0 then
+        return
+      end
 
       -- The first update is the earliest point at which an empty comparison
       -- is known, so that is where it is reported.
-      if not was_initialized and view.files:len() == 0 then
+      if not was_initialized then
         utils.info("Nothing to display.")
       end
 
