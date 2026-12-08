@@ -791,8 +791,9 @@ hide_merge_artifacts                            *diffview-config-hide_merge_arti
 auto_close_on_empty                             *diffview-config-auto_close_on_empty*
         Type: `boolean`, Default: `false`
 
-        Automatically close the Diffview when the last file is staged or
-        resolved.
+        Automatically close a Diffview whose file list has emptied, however
+        it got there (staging, resolving, or an external commit landing while
+        the view was open).
 
 large_file_threshold                            *diffview-config-large_file_threshold*
         Type: `integer`, Default: `0`
