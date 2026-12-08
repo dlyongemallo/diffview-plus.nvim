@@ -173,7 +173,7 @@ local conflict_keymaps = {
 ---@field show_root_path? boolean Show repository root path in panel headers.
 ---@field watch_index? boolean Update views and index buffers when the git index changes.
 ---@field hide_merge_artifacts? boolean Hide merge artifact files (*.orig, *.BACKUP.*, *.BASE.*, *.LOCAL.*, *.REMOTE.*).
----@field auto_close_on_empty? boolean Close diffview when it holds no files, and decline to open one that would be empty.
+---@field auto_close_on_empty? boolean Close diffview when it holds no files.
 ---@field wrap_entries? boolean Wrap around when navigating past the first/last file entry.
 ---@field large_file_threshold? integer Line count above which treesitter is disabled on non-LOCAL diff buffers. 0 disables this behaviour.
 ---@field diffopt? table Override `diffopt` while diffview is open. Restored on close.

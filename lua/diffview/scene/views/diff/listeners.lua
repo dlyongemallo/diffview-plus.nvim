@@ -95,6 +95,10 @@ return function(view)
   -- a resolved file lands in `working` rather than leaving the view) only
   -- auto-close after a merge was actually resolved here.
   local had_conflicts = false
+  -- Latched once this view holds at least one file, so `auto_close_on_empty`
+  -- only closes views that transitioned to empty rather than views opened
+  -- against an already-empty comparison.
+  local had_files = false
 
   ---Run the `auto_close_on_empty` policy. Closes the view when stage buffers
   ---are clean AND either:
@@ -250,7 +254,6 @@ return function(view)
     end,
     ---@diagnostic disable-next-line: unused-local
     files_updated = function(_, files)
-      local was_initialized = view.initialized
       view.initialized = true
       -- File entries may be replaced on update; prune stale selections.
       view.panel:prune_selections()
@@ -258,21 +261,16 @@ return function(view)
       if #view.files.conflicting > 0 then
         had_conflicts = true
       end
-
-      if not config.get_config().auto_close_on_empty then
-        return
-      end
-      if view.files:len() ~= 0 then
+      if view.files:len() > 0 then
+        had_files = true
         return
       end
 
-      -- The first update is the earliest point at which an empty comparison
-      -- is known, so that is where it is reported.
-      if not was_initialized then
-        utils.info("Nothing to display.")
+      if not had_files or not config.get_config().auto_close_on_empty then
+        return
       end
 
-      -- Any update can empty the view, e.g. a commit landing while it is
+      -- Any update can empty the view, e.g., a commit landing while it is
       -- open. The update is still mid-flight here, so the close waits for it
       -- to settle.
       vim.schedule(function()

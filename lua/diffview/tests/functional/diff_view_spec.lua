@@ -814,9 +814,9 @@ describe("diffview.scene.views.diff.DiffView", function()
     end)
   end)
 
-  -- `files_updated` runs the `auto_close_on_empty` policy on every refresh, so
-  -- the view closes however it came to hold no files, and a comparison that is
-  -- empty from the start reports as much instead of opening.
+  -- `files_updated` runs the `auto_close_on_empty` policy once a view that
+  -- previously held files transitions to empty, so the view closes however it
+  -- emptied while comparisons opened empty keep their panel.
   describe("auto_close_on_empty on file updates", function()
     local lib = require("diffview.lib")
     local utils = require("diffview.utils")
@@ -920,33 +920,19 @@ describe("diffview.scene.views.diff.DiffView", function()
       end
     end
 
-    it("closes a view that holds no files", function()
+    it("leaves an empty-at-open view open across repeated refreshes", function()
       local view_stub = make_stub_view({ has_staging = true })
       local listeners = listeners_factory(view_stub)
 
       listeners.files_updated()
+      eq(false, wait_for(closed(view_stub), 100))
 
-      eq(true, wait_for(closed(view_stub)))
-      eq(1, view_stub.close_calls)
-      eq(1, dispose_calls)
-    end)
-
-    it("reports an empty comparison on the first update only", function()
-      local view_stub = make_stub_view({ has_staging = true })
-      local listeners = listeners_factory(view_stub)
-
+      -- A subsequent refresh on a view that never held files must also keep
+      -- it open (e.g., `FocusGained` or `TabEnter`).
       listeners.files_updated()
-      eq(true, wait_for(closed(view_stub)))
-      eq({ "Nothing to display." }, infos)
-
-      listeners.files_updated()
-      eq(
-        true,
-        wait_for(function()
-          return view_stub.close_calls > 1
-        end)
-      )
-      eq({ "Nothing to display." }, infos)
+      eq(false, wait_for(closed(view_stub), 100))
+      eq(0, dispose_calls)
+      eq({}, infos)
     end)
 
     it("keeps a view open while staged entries remain", function()
@@ -957,9 +943,14 @@ describe("diffview.scene.views.diff.DiffView", function()
       local listeners = listeners_factory(view_stub)
 
       listeners.files_updated()
-
       eq(false, wait_for(closed(view_stub), 100))
-      eq(0, dispose_calls)
+
+      -- Once those staged entries are committed, the view closes.
+      view_stub.files.staged = {}
+      listeners.files_updated()
+
+      eq(true, wait_for(closed(view_stub)))
+      eq(1, dispose_calls)
       eq({}, infos)
     end)
 
@@ -979,7 +970,6 @@ describe("diffview.scene.views.diff.DiffView", function()
 
       eq(true, wait_for(closed(view_stub)))
       eq(1, dispose_calls)
-      -- The view held files when it opened, so nothing is reported.
       eq({}, infos)
     end)
 
@@ -987,6 +977,7 @@ describe("diffview.scene.views.diff.DiffView", function()
       local done = false
       local view_stub = make_stub_view({
         has_staging = true,
+        working = { { path = "foo.txt" } },
         in_flight = {
           is_done = function()
             return done
@@ -995,6 +986,12 @@ describe("diffview.scene.views.diff.DiffView", function()
       })
       local listeners = listeners_factory(view_stub)
 
+      -- First update latches `had_files`.
+      listeners.files_updated()
+      eq(false, wait_for(closed(view_stub), 100))
+
+      -- Second update empties the view while `set_file` is still in flight.
+      view_stub.files.working = {}
       listeners.files_updated()
       eq(false, wait_for(closed(view_stub), 100))
 
@@ -1008,15 +1005,34 @@ describe("diffview.scene.views.diff.DiffView", function()
     -- `had_conflicts` latch rather than on emptiness. The latch stays set for
     -- the life of the view, so every other trigger gates on emptiness.
     describe("on an index-less adapter", function()
-      it("closes an empty comparison, which never surfaced conflicts", function()
+      it("leaves an empty-at-open comparison open across refreshes", function()
         local view_stub = make_stub_view({ has_staging = false })
         local listeners = listeners_factory(view_stub)
 
         listeners.files_updated()
+        listeners.files_updated()
+
+        eq(false, wait_for(closed(view_stub), 100))
+        eq(0, dispose_calls)
+        eq({}, infos)
+      end)
+
+      it("closes when a later refresh empties a view that held files", function()
+        local view_stub = make_stub_view({
+          has_staging = false,
+          working = { { path = "foo.txt" } },
+        })
+        local listeners = listeners_factory(view_stub)
+
+        listeners.files_updated()
+        eq(false, wait_for(closed(view_stub), 100))
+
+        view_stub.files.working = {}
+        listeners.files_updated()
 
         eq(true, wait_for(closed(view_stub)))
         eq(1, dispose_calls)
-        eq({ "Nothing to display." }, infos)
+        eq({}, infos)
       end)
 
       it("stays open on a refresh once the conflicts are resolved", function()
