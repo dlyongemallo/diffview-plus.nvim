@@ -1,0 +1,81 @@
+#!/bin/sh
+# Fails a commit when:
+#   - the first line isn't in Conventional Commits form
+#     (https://www.conventionalcommits.org/en/v1.0.0/),
+#   - the first line ends with punctuation,
+#   - a line past the first is more than 79 characters, or
+#   - the whole message is more than 20 lines.
+
+set -eu
+
+commit_msg_file=$1
+max_lines=20
+line_limit=79
+
+# Normalize as git does before writing the commit: strip comments and
+# collapse trailing blank lines. Captured by `$(...)`, which drops the
+# single trailing newline `git stripspace` adds.
+normalized=$(git stripspace --strip-comments < "$commit_msg_file")
+
+first_line=$(printf '%s\n' "$normalized" | sed -n '1p')
+
+# Leave alone the messages git writes itself (merge, revert, fixup, squash).
+case "$first_line" in
+    "Merge "*|"Revert \""*|"fixup! "*|"squash! "*)
+        exit 0
+        ;;
+esac
+
+# `<type>[(scope)][!]: <description>`, with the types Conventional
+# Commits takes from the Angular convention.
+subject_pattern='^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9._/-]+\))?!?: .+$'
+
+errors=""
+
+if ! printf '%s\n' "$first_line" | grep -Eq -- "$subject_pattern"; then
+    errors="${errors}
+  the first line isn't in Conventional Commits form:
+      $first_line
+"
+fi
+
+if printf '%s\n' "$first_line" | grep -Eq -- '[.!?,;:]$'; then
+    errors="${errors}
+  the first line ends with punctuation:
+      $first_line
+"
+fi
+
+total_lines=$(printf '%s\n' "$normalized" | awk 'END { print NR }')
+if [ "$total_lines" -gt "$max_lines" ]; then
+    errors="${errors}
+  the message is $total_lines lines; the limit is $max_lines.
+"
+fi
+
+long_lines=$(printf '%s\n' "$normalized" | awk -v lim="$line_limit" '
+    NR > 1 && length($0) > lim {
+        printf("      line %d (%d chars): %s\n", NR, length($0), $0)
+    }
+')
+if [ -n "$long_lines" ]; then
+    errors="${errors}
+  lines past the first must be $line_limit characters or less:
+$long_lines"
+fi
+
+if [ -z "$errors" ]; then
+    exit 0
+fi
+
+cat >&2 <<EOF
+error: the commit message doesn't follow the project's conventions:
+$errors
+Expected  <type>[(scope)][!]: <description>
+Types     build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test
+Subject   must not end with punctuation (.!?,;:).
+Body      $line_limit characters per line, $max_lines lines per message, with
+          additional lines only for vital context.
+See       https://www.conventionalcommits.org/en/v1.0.0/
+EOF
+exit 1
