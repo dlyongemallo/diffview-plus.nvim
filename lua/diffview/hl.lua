@@ -584,6 +584,34 @@ function M.update_diff_hl()
   derive_inline_hl("DiffviewDiffAdd", "DiffviewDiffAddInline")
 end
 
+-- Carry a user's `DiffviewDiffTextInline` setting across the rename to
+-- `DiffviewDiffUnifiedAddInline`. If the old group is non-empty and the
+-- user has not already set the new one, copy the value across and warn
+-- once per session. Runs before `update_diff_hl` so the copied value
+-- reaches `set_derived_hl` the same way any other user override would.
+local function migrate_diff_text_inline()
+  local legacy = api.nvim_get_hl(0, { name = "DiffviewDiffTextInline", link = true })
+  if next(legacy) == nil then
+    return
+  end
+
+  local cur = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = true })
+  if next(cur) == nil then
+    api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", legacy --[[@as vim.api.keyset.highlight]])
+  end
+
+  if not DiffviewGlobal.state.warned_diff_text_inline then
+    DiffviewGlobal.state.warned_diff_text_inline = true
+    vim.schedule(function()
+      vim.notify(
+        "[diffview+] `DiffviewDiffTextInline` is deprecated; use "
+          .. "`DiffviewDiffUnifiedAddInline` instead.",
+        vim.log.levels.WARN
+      )
+    end)
+  end
+end
+
 function M.setup()
   -- Provide standard diff fallbacks without loading buffer-local syntax.
   M.hi_link("diffAdded", "Added", { default = true })
@@ -599,6 +627,7 @@ function M.setup()
     M.hi_link("Diffview" .. from, to, { default = true })
   end
 
+  migrate_diff_text_inline()
   M.update_diff_hl()
 end
 
