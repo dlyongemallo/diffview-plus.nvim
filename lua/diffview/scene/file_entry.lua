@@ -150,6 +150,12 @@ function FileEntry:set_active(flag)
   end
 end
 
+-- Forward declarations for the layout-selection helpers defined alongside
+-- `FileEntry.with_layout` further below. Hoisted so `FileEntry:convert_layout`
+-- can route through the same policy without re-ordering the whole module.
+local resolve_effective_class
+local nulled_for
+
 ---@param target_layout Layout
 function FileEntry:convert_layout(target_layout)
   if not self.revs then
@@ -179,6 +185,19 @@ function FileEntry:convert_layout(target_layout)
     end
   end
 
+  -- Apply the one-sided-layout policy here too so `cycle_layout` (`g<C-x>`)
+  -- and `set_layout` honour `view.one_sided_layout` the same way the initial
+  -- `with_layout` build does; without this, cycling onto a Diff2 target
+  -- leaves one-sided entries with a Diff2's empty pane instead of the
+  -- configured `Diff1Raw` substitution. `pinned_b_file` is deliberately
+  -- omitted: at the `cycle_layout`/`set_layout` call sites the view has
+  -- already resolved the pinned vs. unpinned class, so pin_local mode is
+  -- reflected in `target_layout` itself; the selector's `pinned_b_file`
+  -- guard is a `with_layout`-time concern (shared-File reuse at entry
+  -- construction) with no equivalent at this layer.
+  local effective_class, using_raw, b_substituted =
+    resolve_effective_class(target_layout, self.status, nil, self.revs)
+
   local function create_file(rev, symbol)
     local path = symbol == "a" and self.oldpath or self.path
     return File({
@@ -188,18 +207,34 @@ function FileEntry:convert_layout(target_layout)
       commit = self.commit,
       get_data = get_data,
       rev = rev,
-      nulled = try_should_null(target_layout, rev, self.status, symbol),
+      nulled = nulled_for(effective_class, using_raw, rev, self.status, symbol),
       lfs_smudge = self.lfs_smudge,
       lfs_tracked = lfs_tracked_by_path[path],
       lfs_force_route = self._lfs_force_route,
     }) --[[@as vcs.File ]]
   end
 
-  self.layout = target_layout({
-    a = self.layout:get_file_for("a") or create_file(self.revs.a, "a"),
-    b = self.layout:get_file_for("b") or create_file(self.revs.b, "b"),
+  -- When substituting to Diff1Raw with the b-side rewritten to revs.a
+  -- (status `D`), the previous layout's b-file carries the wrong rev; force
+  -- a rebuild. Drop the unwindowed a-slot entirely, matching the
+  -- optimisation in `with_layout` where `a_file` is nil for substituted
+  -- raws (the windowed b already fetches `revs.a` content, so keeping a
+  -- separate a-slot would just fetch it again).
+  local a_file, b_file
+  if using_raw and b_substituted then
+    a_file = nil
+    b_file = create_file(self.revs.a, "b")
+  else
+    a_file = self.layout:get_file_for("a") or create_file(self.revs.a, "a")
+    b_file = self.layout:get_file_for("b") or create_file(self.revs.b, "b")
+  end
+
+  self.layout = effective_class({
+    a = a_file,
+    b = b_file,
     c = self.layout:get_file_for("c") or create_file(self.revs.c, "c"),
     d = self.layout:get_file_for("d") or create_file(self.revs.d, "d"),
+    b_substituted = b_substituted,
   })
   self:update_merge_context()
 end
@@ -339,16 +374,27 @@ end
 ---all-added or all-deleted virt_lines), for `diff1_raw` itself (no-op), and
 ---for merge layouts (Diff3/Diff4).
 ---@param default_class Layout (class)
----@param opt FileEntry.with_layout.Opt
+---@param status string Git status symbol.
+---@param pinned_b_file vcs.File?
 ---@return Layout (class)
-local function select_layout_for_status(default_class, opt)
+local function select_layout_for_status(default_class, status, pinned_b_file)
   if config.get_config().view.one_sided_layout ~= "raw" then
     return default_class
   end
-  if opt.pinned_b_file then
+  if pinned_b_file then
     return default_class
   end
-  if not vim.tbl_contains({ "A", "?", "D" }, opt.status) then
+  -- A pinned layout owns the b-side as a view-shared `vcs.File` (marked by
+  -- `b` in the class's `shared_symbols`). `Diff1Raw` does not share b, so
+  -- substituting would transfer ownership to the entry and have
+  -- `FileEntry:destroy` tear down the view-owned working-tree File on the
+  -- next swap; for a historical deletion it would also point b at `revs.a`
+  -- (the deletion commit, lacking the file). `convert_layout` cannot thread
+  -- `pinned_b_file` here, so detect pin mode from the class itself.
+  if default_class.shared_symbols and vim.tbl_contains(default_class.shared_symbols, "b") then
+    return default_class
+  end
+  if not vim.tbl_contains({ "A", "?", "D" }, status) then
     return default_class
   end
   if
@@ -366,20 +412,57 @@ local function select_layout_for_status(default_class, opt)
   return default_class
 end
 
+---Resolve the effective layout class, the raw-substitution flag, and the
+---D-case b-substitution flag for an entry with the given status, pinning,
+---and revs. Shared between `FileEntry.with_layout` (initial build) and
+---`FileEntry:convert_layout` (cycling / direct-set-layout), so
+---`view.one_sided_layout` applies uniformly across both paths.
+---@param default_class Layout (class)
+---@param status string Git status symbol.
+---@param pinned_b_file vcs.File?
+---@param revs { a: Rev?, b: Rev?, c: Rev?, d: Rev? }
+---@return Layout effective_class The class to instantiate.
+---@return boolean using_raw True when the selector substituted `Diff1Raw`.
+---@return boolean b_substituted True when `Diff1Raw`'s windowed b-side points at `revs.a` (status `D` round-trip).
+function resolve_effective_class(default_class, status, pinned_b_file, revs)
+  local effective_class = select_layout_for_status(default_class, status, pinned_b_file)
+  local using_raw = effective_class == Diff1Raw.__get()
+  local b_substituted = using_raw and revs.b and try_should_null(Diff2.__get(), revs.b, status, "b")
+    or false
+  return effective_class, using_raw, b_substituted
+end
+
+---Decide the `nulled` flag for a File slot under an effective layout. For
+---`Diff1Raw`, the windowed b-side is guaranteed non-null (the selector
+---substituted `revs.a` when the natural b would have been nulled), and
+---unwindowed slots use `Diff2`'s rules so a round-trip back to `Diff2`
+---through `convert_layout` promotes files with the correct flags. For any
+---other effective class, defer to that class's own `should_null`.
+---@param effective_class Layout (class)
+---@param using_raw boolean
+---@param rev Rev
+---@param status string
+---@param symbol string
+---@return boolean
+function nulled_for(effective_class, using_raw, rev, status, symbol)
+  if using_raw and symbol == "b" then
+    return false
+  elseif using_raw then
+    return try_should_null(Diff2.__get(), rev, status, symbol)
+  end
+  return try_should_null(effective_class, rev, status, symbol)
+end
+
 ---@param layout_class Layout (class)
 ---@param opt FileEntry.with_layout.Opt
 ---@return FileEntry
 function FileEntry.with_layout(layout_class, opt)
   local extra_owned = {}
-  local effective_class = select_layout_for_status(layout_class, opt)
-  local using_raw = effective_class == Diff1Raw.__get()
-  -- For status `D` against a LOCAL/STAGE b-side, Diff2 would null the b-pane.
-  -- Substitute `revs.a` for the b-rev so the single Diff1Raw window shows
-  -- the pre-deletion content instead of being empty.
-  local b_substituted = using_raw
-      and opt.revs.b
-      and try_should_null(Diff2.__get(), opt.revs.b, opt.status, "b")
-    or false
+  -- For status `D` against a LOCAL/STAGE b-side, Diff2 would null the b-pane,
+  -- so the resolver substitutes `revs.a` for the b-rev; the single Diff1Raw
+  -- window then shows the pre-deletion content instead of being empty.
+  local effective_class, using_raw, b_substituted =
+    resolve_effective_class(layout_class, opt.status, opt.pinned_b_file, opt.revs)
 
   local function create_file(rev, symbol)
     local fallback_for_shared = false
@@ -413,18 +496,7 @@ function FileEntry.with_layout(layout_class, opt)
       path = opt.path
     end
 
-    -- For Diff1Raw, the windowed b-side is guaranteed non-null (we
-    -- substituted to revs.a when the natural b would have been nulled).
-    -- Unwindowed slots fall back to Diff2's nulled semantics so a
-    -- round-trip via `FileEntry:convert_layout` produces correct flags.
-    local nulled_flag
-    if using_raw and symbol == "b" then
-      nulled_flag = false
-    elseif using_raw then
-      nulled_flag = try_should_null(Diff2.__get(), rev, opt.status, symbol)
-    else
-      nulled_flag = try_should_null(effective_class, rev, opt.status, symbol)
-    end
+    local nulled_flag = nulled_for(effective_class, using_raw, rev, opt.status, symbol)
 
     local file = File({
       adapter = opt.adapter,

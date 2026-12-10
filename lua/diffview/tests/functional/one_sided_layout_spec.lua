@@ -3,7 +3,10 @@ local async = require("diffview.async")
 local Diff1 = require("diffview.scene.layouts.diff_1").Diff1
 local Diff1Inline = require("diffview.scene.layouts.diff_1_inline").Diff1Inline
 local Diff1Raw = require("diffview.scene.layouts.diff_1_raw").Diff1Raw
+local Diff1Pinned = require("diffview.scene.layouts.diff_1_pinned").Diff1Pinned
 local Diff2Hor = require("diffview.scene.layouts.diff_2_hor").Diff2Hor
+local Diff2HorPinned = require("diffview.scene.layouts.diff_2_hor_pinned").Diff2HorPinned
+local Diff2VerPinned = require("diffview.scene.layouts.diff_2_ver_pinned").Diff2VerPinned
 local RevType = require("diffview.vcs.rev").RevType
 local config = require("diffview.config")
 local helpers = require("diffview.tests.helpers")
@@ -217,6 +220,100 @@ describe("view.one_sided_layout", function()
     it("registers as a known layout name", function()
       local cls = config.name_to_layout("diff1_raw")
       assert.equals(Diff1Raw, cls)
+    end)
+  end)
+
+  describe("FileEntry:convert_layout layout selection", function()
+    it("substitutes Diff1Raw when cycling onto a Diff2 target for an added file", function()
+      -- Regression test for the `g<C-x>` path: `select_layout_for_status`
+      -- used to fire only at entry construction, so cycling to a Diff2
+      -- target would leave a one-sided entry with the Diff2's empty pane
+      -- instead of the configured `Diff1Raw` substitution.
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("A", { layout_class = Diff1Inline })
+      assert.equals(Diff1Inline, entry.layout.class)
+      entry:convert_layout(Diff2Hor)
+      assert.equals(Diff1Raw, entry.layout.class)
+    end)
+
+    it("substitutes Diff1Raw when cycling onto a Diff2 target for a deleted file", function()
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("D", { layout_class = Diff1Inline })
+      entry:convert_layout(Diff2Hor)
+      assert.equals(Diff1Raw, entry.layout.class)
+      -- Status `D` requires the b-side to be rebuilt pointing at revs.a so
+      -- the single pane shows the pre-deletion content instead of being
+      -- empty.
+      assert.is_true(entry.layout._b_substituted)
+      assert.equals(RevType.COMMIT, entry.layout.b.file.rev.type)
+    end)
+
+    it("leaves Diff1Inline alone when cycling onto it from a Diff2", function()
+      -- The selector short-circuits on Diff1Inline (already single-pane),
+      -- so cycling TO Diff1Inline should not be rewritten to Diff1Raw.
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("A", { layout_class = Diff2Hor })
+      assert.equals(Diff1Raw, entry.layout.class)
+      entry:convert_layout(Diff1Inline)
+      assert.equals(Diff1Inline, entry.layout.class)
+    end)
+
+    it("round-trips Diff1Raw back to Diff2 when the file is no longer one-sided", function()
+      -- `one_sided_layout = "default"` taking effect mid-session (or a
+      -- modified file reached via a path that initially chose Diff1Raw)
+      -- should promote back to the Diff2 target without carrying the
+      -- raw substitution.
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("A", { layout_class = Diff2Hor })
+      assert.equals(Diff1Raw, entry.layout.class)
+      config.setup({ view = { one_sided_layout = "default" } })
+      entry:convert_layout(Diff2Hor)
+      assert.equals(Diff2Hor, entry.layout.class)
+    end)
+
+    it('is a no-op when the setting is "default"', function()
+      config.setup({ view = { one_sided_layout = "default" } })
+      local entry = make_entry("A", { layout_class = Diff2Hor })
+      assert.equals(Diff2Hor, entry.layout.class)
+      entry:convert_layout(Diff1Inline)
+      assert.equals(Diff1Inline, entry.layout.class)
+      entry:convert_layout(Diff2Hor)
+      assert.equals(Diff2Hor, entry.layout.class)
+    end)
+
+    it("leaves modified files on the Diff2 target", function()
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("M", { layout_class = Diff1Inline })
+      entry:convert_layout(Diff2Hor)
+      assert.equals(Diff2Hor, entry.layout.class)
+    end)
+
+    it("leaves pinned Diff2 targets alone when cycling an added file", function()
+      -- Pinned classes list "b" in `shared_symbols`: the view owns the
+      -- working-tree b-File. Substituting to `Diff1Raw` would transfer
+      -- ownership to the entry, so `FileEntry:destroy` would tear down
+      -- the shared File on the next swap.
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("A", { layout_class = Diff1Inline })
+      entry:convert_layout(Diff2HorPinned)
+      assert.equals(Diff2HorPinned, entry.layout.class)
+    end)
+
+    it("leaves pinned Diff2 targets alone when cycling a deleted file", function()
+      -- For a historical deletion in pinned mode, `revs.a` is the deletion
+      -- commit itself (missing the file); substituting the raw b-side to
+      -- `revs.a` would fail buffer loading.
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("D", { layout_class = Diff1Inline })
+      entry:convert_layout(Diff2VerPinned)
+      assert.equals(Diff2VerPinned, entry.layout.class)
+    end)
+
+    it("leaves pinned Diff1 targets alone when cycling a one-sided file", function()
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("A", { layout_class = Diff1Inline })
+      entry:convert_layout(Diff1Pinned)
+      assert.equals(Diff1Pinned, entry.layout.class)
     end)
   end)
 
