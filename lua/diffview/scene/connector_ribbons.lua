@@ -1076,7 +1076,7 @@ function ConnectorRibbons:_install_autocmds()
       "fillchars",
     },
     callback = function(ev)
-      if self._destroying or (syncing_winbar and ev.match == "winbar") then
+      if self._destroying or self._suspended or (syncing_winbar and ev.match == "winbar") then
         return
       end
       self:invalidate()
@@ -1160,7 +1160,7 @@ end
 ---Schedule a debounced render.
 ---@param delay_ms? integer
 function ConnectorRibbons:refresh(delay_ms)
-  if self._destroying or not self:_is_tab_active() then
+  if self._destroying or self._suspended or not self:_is_tab_active() then
     return
   end
   if not self.timer then
@@ -1171,11 +1171,41 @@ function ConnectorRibbons:refresh(delay_ms)
     delay_ms or DEBOUNCE_MS,
     0,
     vim.schedule_wrap(function()
-      if not self._destroying and self:_is_tab_active() then
+      if not self._destroying and not self._suspended and self:_is_tab_active() then
         self:render()
       end
     end)
   )
+end
+
+---Pause autocmd-driven refreshes and warnings on this instance until
+---`resume()` is called. Used by the layout-swap path so that restoring
+---`'diffopt'` for an incoming non-ribbon layout does not trigger a scheduled
+---render against the still-live outgoing ribbons, which would otherwise emit
+---a spurious filler warning. Clears the pending debounce timer and resets the
+---warning memo so a legitimate warning after resume can still fire.
+function ConnectorRibbons:suspend()
+  if self._suspended then
+    return
+  end
+  self._suspended = true
+  if self.timer then
+    self.timer:stop()
+  end
+  self._warned_filler = false
+  self._warned_linematch = false
+end
+
+---Resume autocmd-driven refreshes paused by `suspend()`. Schedules an
+---immediate refresh so any `'diffopt'` edits that landed while suspended are
+---re-evaluated against the instance's current state.
+function ConnectorRibbons:resume()
+  if not self._suspended then
+    return
+  end
+  self._suspended = false
+  self:invalidate()
+  self:refresh()
 end
 
 ---Compute (or reuse cached) hunks across only the non-nulled diff windows in
@@ -1849,7 +1879,7 @@ end
 
 ---Render all divider windows for the current viewport and diff state.
 function ConnectorRibbons:render()
-  if self._destroying or #self.slots == 0 or not self:_is_tab_active() then
+  if self._destroying or self._suspended or #self.slots == 0 or not self:_is_tab_active() then
     return
   end
 

@@ -2942,6 +2942,161 @@ describe("diffview.scene.connector_ribbons", function()
     )
 
     it(
+      "does not emit a spurious filler warning when navigating between a modified and an added file",
+      function()
+        local tmp = vim.fn.tempname()
+        vim.fn.mkdir(tmp, "p")
+        local orig_cwd = vim.fn.getcwd()
+        local orig_notify = vim.notify
+        local warnings = {}
+
+        local ok, err = pcall(function()
+          vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " init -q")
+          vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " config user.email test@test")
+          vim.fn.system("git -C " .. vim.fn.shellescape(tmp) .. " config user.name test")
+          vim.fn.writefile({ "a", "b", "c", "d" }, tmp .. "/modified.txt")
+          vim.fn.system(
+            "git -C "
+              .. vim.fn.shellescape(tmp)
+              .. " add modified.txt && git -C "
+              .. vim.fn.shellescape(tmp)
+              .. " commit -qm init"
+          )
+          -- Modify the tracked file and drop an untracked companion. Under
+          -- `one_sided_layout = "raw"` the untracked entry renders as
+          -- `Diff1Raw` (no ribbons) while the modified entry renders as
+          -- `Diff2Hor` (with ribbons); navigating between them crosses the
+          -- layout-class boundary exercised by the swap branch in
+          -- `StandardView:_set_file`.
+          vim.fn.writefile({ "a", "B", "x", "y", "c", "d" }, tmp .. "/modified.txt")
+          vim.fn.writefile({ "untracked content" }, tmp .. "/added.txt")
+
+          vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:40" }
+          config.setup({
+            view = {
+              default = { layout = "diff2_horizontal" },
+              one_sided_layout = "raw",
+              connector_ribbons = { enabled = true },
+            },
+          })
+          vim.cmd("cd " .. vim.fn.fnameescape(tmp))
+          vim.wait(50)
+
+          local diffview = require("diffview")
+          diffview.open({ "-uall" })
+          vim.wait(400)
+
+          local view = require("diffview.lib").get_current_view()
+          assert.is_not_nil(view, "expected a DiffView after :DiffviewOpen")
+          ---@cast view DiffView
+          assert.is_true(
+            view.files:len() >= 2,
+            "test precondition: expected both modified.txt and added.txt in the view"
+          )
+
+          -- Locate both entries by path so the navigation order is
+          -- deterministic regardless of panel sort.
+          local modified_entry, raw_entry
+          for _, f in view.files:iter() do
+            if f.path == "modified.txt" then
+              modified_entry = f
+            elseif f.path == "added.txt" then
+              raw_entry = f
+            end
+          end
+          assert.is_not_nil(modified_entry, "expected a FileEntry for modified.txt")
+          assert.is_not_nil(raw_entry, "expected a FileEntry for added.txt")
+          eq(Diff2Hor, modified_entry.layout.class)
+          assert.are_not.equal(Diff2Hor, raw_entry.layout.class)
+
+          -- Land on `modified.txt` first so the outgoing ribbon layout is
+          -- live when we trigger the swap we care about. Install the
+          -- warning collector only after the initial stripping settles,
+          -- so the test fails only on warnings raised by the subsequent
+          -- swap into the added file's non-ribbon layout.
+          view:set_file(modified_entry, false, false)
+          vim.wait(300)
+          eq(Diff2Hor, view.cur_layout.class)
+          assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
+
+          vim.notify = function(msg, level)
+            if level == vim.log.levels.WARN then
+              warnings[#warnings + 1] = msg
+            end
+          end
+
+          -- Swap into the added-file entry (Diff2Hor -> non-ribbon layout).
+          -- Before the suspend/resume fix, restoring `filler` for the
+          -- incoming layout fired `OptionSet` into the outgoing ribbons
+          -- and scheduled a render that emitted a filler warning before
+          -- `old_layout:destroy()` tore the instance down.
+          view:set_file(raw_entry, false, false)
+          vim.wait(400)
+          assert.are_not.equal(Diff2Hor, view.cur_layout.class)
+          assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
+
+          -- Swap back (non-ribbon -> Diff2Hor); the incoming ribbon layout
+          -- strips `filler` again. No live outgoing ribbon exists on this
+          -- direction, so no warning is possible even without the fix.
+          view:set_file(modified_entry, false, false)
+          vim.wait(400)
+          eq(Diff2Hor, view.cur_layout.class)
+          assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
+
+          eq(0, #warnings)
+        end)
+
+        pcall(function()
+          require("diffview").close()
+        end)
+        vim.cmd("cd " .. vim.fn.fnameescape(orig_cwd))
+        vim.notify = orig_notify
+        vim.fn.delete(tmp, "rf")
+        assert.is_true(ok, err)
+      end
+    )
+
+    it("suspend() short-circuits refresh() and resume() restores it", function()
+      local win = api.nvim_get_current_win()
+      -- Minimal mock layout: one window in the current tabpage so
+      -- `_is_tab_active()` returns true and the `_suspended` guard is the
+      -- only short-circuit under test.
+      local layout = {
+        windows = {
+          {
+            is_valid = function()
+              return true
+            end,
+            id = win,
+          },
+        },
+      }
+      local cr = connector_ribbons.ConnectorRibbons(layout)
+
+      -- Baseline: a non-suspended `refresh` starts a debounce timer.
+      cr:refresh(10)
+      assert.is_not_nil(cr.timer, "test precondition: refresh() should arm a timer")
+      cr.timer:stop()
+      cr.timer:close()
+      cr.timer = nil
+
+      -- After `suspend()`, `refresh` no-ops: no timer is armed, so no
+      -- scheduled render ever reaches `_check_filler_warning`.
+      cr:suspend()
+      assert.is_true(cr._suspended)
+      cr:refresh(10)
+      assert.is_nil(cr.timer, "refresh() must not arm a timer while suspended")
+
+      -- `resume()` clears the flag and schedules a fresh refresh so changes
+      -- missed while suspended are picked up on the next tick.
+      cr:resume()
+      assert.is_false(cr._suspended)
+      assert.is_not_nil(cr.timer, "resume() should arm a fresh timer")
+      cr.timer:stop()
+      cr.timer:close()
+    end)
+
+    it(
       "strips linematch alongside filler, preserves manual edits, and avoids Neovim ghost filler rows",
       function()
         vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:40" }
