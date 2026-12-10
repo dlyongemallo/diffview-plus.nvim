@@ -134,6 +134,12 @@ Common questions, useful patterns, and known compatibility issues.
     derive from: their bg is derived only at `setup()` and on each
     `ColorScheme`, and Neovim emits no event for a standalone highlight
     change. Override the inline groups directly instead.
+  - A `DiffviewDiffTextInline` override set at startup still colours
+    the unified new-line overlay for one more release, under a
+    deprecation warning. Rename it to `DiffviewDiffUnifiedAddInline`
+    (and in any `ColorScheme` autocmd) to silence the warning and to
+    keep the override working after the compatibility shim is
+    removed.
 - **Better diff display (changes shown as add+delete instead of modification):**
   - Set Neovim's `diffopt` to use a better algorithm:
     - `vim.opt.diffopt:append { "algorithm:histogram" }`

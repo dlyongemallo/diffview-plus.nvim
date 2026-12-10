@@ -738,6 +738,95 @@ describe("diffview.scene.inline_diff", function()
     end)
   end)
 
+  describe("DiffviewDiffTextInline compatibility shim", function()
+    local hl = require("diffview.hl")
+
+    local function snapshot()
+      local groups = {}
+      for name in pairs(api.nvim_get_hl(0, {})) do
+        if name:match("^Diffview") then
+          groups[name] = api.nvim_get_hl(0, { name = name, link = true })
+        end
+      end
+      return groups
+    end
+
+    local function restore(groups)
+      for name in pairs(api.nvim_get_hl(0, {})) do
+        if name:match("^Diffview") then
+          api.nvim_set_hl(0, name, {})
+        end
+      end
+      for name, h in pairs(groups) do
+        api.nvim_set_hl(0, name, h)
+      end
+    end
+
+    local saved
+    local saved_warned
+
+    before_each(function()
+      saved = snapshot()
+      saved_warned = DiffviewGlobal.state.warned_diff_text_inline
+      DiffviewGlobal.state.warned_diff_text_inline = nil
+      api.nvim_set_hl(0, "DiffviewDiffTextInline", {})
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", {})
+    end)
+
+    after_each(function()
+      restore(saved)
+      DiffviewGlobal.state.warned_diff_text_inline = saved_warned
+    end)
+
+    it("migrates a legacy `DiffviewDiffTextInline` to the new name", function()
+      api.nvim_set_hl(0, "DiffviewDiffTextInline", { bg = "#ff00ff" })
+      hl.setup()
+
+      assert.are.same(
+        { bg = 0xff00ff },
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = true })
+      )
+    end)
+
+    it("does not overwrite an explicit value on the new name", function()
+      api.nvim_set_hl(0, "DiffviewDiffTextInline", { bg = "#ff00ff" })
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#00ff00" })
+      hl.setup()
+
+      assert.are.same(
+        { bg = 0x00ff00 },
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = true })
+      )
+    end)
+
+    it("is a no-op when the legacy group is empty", function()
+      hl.setup()
+
+      assert.is_nil(DiffviewGlobal.state.warned_diff_text_inline)
+    end)
+
+    it("emits the deprecation warning once per session", function()
+      local calls = 0
+      local orig_notify = vim.notify
+      vim.notify = function(_, _)
+        calls = calls + 1
+      end
+      local orig_schedule = vim.schedule
+      vim.schedule = function(fn)
+        fn()
+      end
+      local ok, err = pcall(function()
+        api.nvim_set_hl(0, "DiffviewDiffTextInline", { bg = "#ff00ff" })
+        hl.setup()
+        hl.setup()
+      end)
+      vim.notify = orig_notify
+      vim.schedule = orig_schedule
+      assert.is_true(ok, err)
+      assert.are.equal(1, calls)
+    end)
+  end)
+
   describe("changed chars on echoed old lines", function()
     local DEL = "DiffviewDiffDelete"
     local lua_parser_available = pcall(vim.treesitter.get_string_parser, "local x = 1\n", "lua")
