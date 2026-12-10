@@ -36,10 +36,11 @@ local M = {}
 ---@return InlineDiffOpts
 local function effective_diffopt()
   local out = { indent_heuristic = false, linematch = 60 }
-  local diffopt = vim.opt.diffopt --[[@as vim.Option]]
-  for _, v in
-    ipairs(diffopt:get() --[[@as string[] ]])
-  do
+  -- `vim.opt.diffopt:get()` changed shape in Neovim 0.13 (array of entries
+  -- to a parsed map keyed by flag name), so read `vim.o.diffopt` and split
+  -- the raw string. The `key:value` / bool-flag parsing below handles the
+  -- resulting entries uniformly across every supported Neovim version.
+  for _, v in ipairs(vim.split(vim.o.diffopt, ",", { trimempty = true })) do
     local key, val = v:match("^([%w_-]+):(.+)$")
     if key == "algorithm" then
       out.algorithm = val

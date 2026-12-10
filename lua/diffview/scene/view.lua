@@ -479,8 +479,10 @@ end
 
 ---@return boolean
 local function prefer_horizontal()
-  local diffopt = vim.opt.diffopt --[[@as vim.Option]]
-  return vim.tbl_contains(diffopt:get() --[[@as string[] ]], "vertical")
+  -- `vim.opt.diffopt:get()` changed shape in Neovim 0.13 (array of entries
+  -- to a parsed map keyed by flag name), so read `vim.o.diffopt` and split
+  -- the raw string to stay version-stable across the CI matrix.
+  return vim.tbl_contains(get_diffopt_parts(), "vertical")
 end
 
 ---@return Diff1
@@ -549,8 +551,34 @@ end
 
 M.LayoutMode = LayoutMode
 M.View = View
+---Remove `entry_or_list` from `'diffopt'` as a raw-string operation.
+---`vim.opt.diffopt:remove(x)` with a single string became a no-op on Neovim
+---0.13 (the list form still works), so tests that need to drop an entry
+---route through this helper to stay version-stable.
+---@param entry_or_list string|string[]
+local function remove_diffopt_entries(entry_or_list)
+  local targets = {}
+  if type(entry_or_list) == "table" then
+    for _, v in ipairs(entry_or_list) do
+      targets[v] = true
+    end
+  else
+    targets[entry_or_list] = true
+  end
+  local parts = get_diffopt_parts()
+  local kept = {}
+  for _, v in ipairs(parts) do
+    if not targets[v] then
+      kept[#kept + 1] = v
+    end
+  end
+  set_diffopt_parts(kept)
+end
+
 M._test = {
   apply_diffopt = apply_diffopt,
+  get_diffopt_list = get_diffopt_parts,
+  remove_diffopt_entries = remove_diffopt_entries,
   restore_diffopt = restore_diffopt,
   sync_diffopt = sync_diffopt,
 }
