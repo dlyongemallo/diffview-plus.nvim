@@ -102,40 +102,38 @@ Common questions, useful patterns, and known compatibility issues.
     next entry on overriding inline groups).
 - **Customise inline char-level highlights:**
   - In the `diff1_inline` layout, changed characters use these groups:
-    the unified style highlights them with `DiffviewDiffTextInline`,
+    the unified style highlights them with
+    `DiffviewDiffUnifiedAddInline` on the new line and
+    `DiffviewDiffUnifiedDeleteInline` on the old line echoed above it,
     while the "overleaf" style uses `DiffviewDiffAddInline` for added
     chars and `DiffviewDiffDeleteInline` for the strikethrough
-    deletions. Their backgrounds derive by default from `DiffText`,
-    `DiffviewDiffAdd`, and `DiffviewDiffDelete` respectively. The
-    unified group tracks `DiffText` (as the built-in side-by-side diff
-    does), so changes stay visible against the paired-row
-    `DiffviewDiffChange` backdrop even when your colourscheme gives
-    `DiffAdd` and `DiffChange` similar tints (e.g. tokyonight); it falls
-    back to `DiffAdd` for schemes that leave `DiffText` unset.
-  - These groups are re-derived on every colourscheme change, so set
-    overrides from a `ColorScheme` autocmd rather than once at startup
-    (a plain `:hi` is overwritten on the next change). Register the
-    autocmd *after* `require("diffview").setup({...})` so it runs
-    after diffview's own rebuild and has the final say:
+    deletions. Both unified groups take their background from
+    `DiffText` by default, so added and removed chars share one colour;
+    set them separately to tell the two apart. The overleaf groups
+    derive from `DiffviewDiffAdd` and `DiffviewDiffDelete`.
+  - diffview keeps a value you or your colourscheme set on these
+    groups, before or after `setup()`, and only rebuilds a group that is
+    empty or still holds the value it derived. `:colorscheme` empties
+    every highlight group, though, so also set your overrides from a
+    `ColorScheme` autocmd to keep them across colourscheme changes:
     ```lua
-    require("diffview").setup({...})
-    vim.api.nvim_create_autocmd("ColorScheme", {
-      callback = function()
-        vim.api.nvim_set_hl(0, "DiffviewDiffTextInline", { bg = "#3a4a3a" })
-        vim.api.nvim_set_hl(0, "DiffviewDiffAddInline", { bg = "#2e4326" })
-        vim.api.nvim_set_hl(0, "DiffviewDiffDeleteInline", {
-          bg = "#552020",
-          fg = "#ff8080",
-          strikethrough = true,
-        })
-      end,
-    })
+    local function inline_colours()
+      vim.api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#3a4a3a" })
+      vim.api.nvim_set_hl(0, "DiffviewDiffUnifiedDeleteInline", { bg = "#6a2a32" })
+      vim.api.nvim_set_hl(0, "DiffviewDiffAddInline", { bg = "#2e4326" })
+      vim.api.nvim_set_hl(0, "DiffviewDiffDeleteInline", {
+        bg = "#552020",
+        fg = "#ff8080",
+        strikethrough = true,
+      })
+    end
+    inline_colours()
+    vim.api.nvim_create_autocmd("ColorScheme", { callback = inline_colours })
     ```
-  - `DiffviewDiffTextInline` does not track later overrides to
-    `DiffText`: its bg is derived only at `setup()` and on each
-    `ColorScheme`, and Neovim emits no event for a standalone
-    `DiffText` change. Override `DiffviewDiffTextInline` directly
-    instead.
+  - The inline groups do not track later overrides to the groups they
+    derive from: their bg is derived only at `setup()` and on each
+    `ColorScheme`, and Neovim emits no event for a standalone highlight
+    change. Override the inline groups directly instead.
 - **Better diff display (changes shown as add+delete instead of modification):**
   - Set Neovim's `diffopt` to use a better algorithm:
     - `vim.opt.diffopt:append { "algorithm:histogram" }`

@@ -213,19 +213,17 @@ describe("diffview.scene.inline_diff", function()
       assert.are.same({}, virt_line_counts(extmarks(bufnr)))
     end)
 
-    it("marks modified lines with DiffChange and char-level DiffviewDiffTextInline", function()
+    it("marks modified lines with DiffAdd and char-level DiffviewDiffUnifiedAddInline", function()
       local bufnr = fresh_buf({ "hello wonderful world" })
       inline_diff.render(bufnr, { "hello world" }, { "hello wonderful world" })
 
       local hls = line_hls(extmarks(bufnr))
-      assert.are.same({ { row = 0, hl = "DiffviewDiffChange" } }, hls)
+      assert.are.same({ { row = 0, hl = "DiffviewDiffAdd" } }, hls)
 
-      -- Expect at least one char-level DiffviewDiffTextInline range covering
-      -- "wonderful ". The unified style overlays the `DiffText`-derived group
-      -- (not `DiffviewDiffAddInline`) so the change contrasts with the
-      -- `DiffviewDiffChange` backdrop, matching the side-by-side diff.
-      local ranges = char_ranges(extmarks(bufnr), "DiffviewDiffTextInline")
-      assert.is_true(#ranges > 0, "expected DiffviewDiffTextInline extmarks")
+      -- Expect at least one char-level DiffviewDiffUnifiedAddInline range
+      -- covering "wonderful ".
+      local ranges = char_ranges(extmarks(bufnr), "DiffviewDiffUnifiedAddInline")
+      assert.is_true(#ranges > 0, "expected DiffviewDiffUnifiedAddInline extmarks")
 
       -- Unified style echoes the old line above the modification.
       local vls = virt_line_counts(extmarks(bufnr))
@@ -241,7 +239,7 @@ describe("diffview.scene.inline_diff", function()
       local hls = line_hls(extmarks(bufnr))
       local vls = virt_line_counts(extmarks(bufnr))
 
-      assert.are.same({ { row = 0, hl = "DiffviewDiffChange" } }, hls)
+      assert.are.same({ { row = 0, hl = "DiffviewDiffAdd" } }, hls)
       -- Old line "first" appears above the first paired row.
       assert.are.same({ { row = 0, count = 1, above = true } }, vls)
     end)
@@ -252,7 +250,7 @@ describe("diffview.scene.inline_diff", function()
 
       local hls = line_hls(extmarks(bufnr))
       assert.are.same({
-        { row = 0, hl = "DiffviewDiffChange" },
+        { row = 0, hl = "DiffviewDiffAdd" },
         { row = 1, hl = "DiffviewDiffAdd" },
       }, hls)
     end)
@@ -430,7 +428,7 @@ describe("diffview.scene.inline_diff", function()
     end)
   end)
 
-  describe("DiffviewDiffTextInline highlight", function()
+  describe("DiffviewDiffUnifiedAddInline highlight", function()
     local hl = require("diffview.hl")
     local saved
 
@@ -444,7 +442,7 @@ describe("diffview.scene.inline_diff", function()
           groups[name] = api.nvim_get_hl(0, { name = name, link = true })
         end
       end
-      for _, name in ipairs({ "DiffAdd", "DiffChange", "DiffText" }) do
+      for _, name in ipairs({ "DiffAdd", "DiffChange", "DiffText", "DiffDelete" }) do
         groups[name] = api.nvim_get_hl(0, { name = name, link = true })
       end
       return groups
@@ -463,22 +461,24 @@ describe("diffview.scene.inline_diff", function()
 
     -- Configure a "tokyonight-like" palette: `DiffAdd` and `DiffChange` share
     -- a near-identical dark background while `DiffText` is distinct. This is
-    -- the exact shape that hid char-level changes when the unified overlay
-    -- derived from `DiffAdd` over the `DiffChange` paired row.
+    -- the shape that hid char-level changes when the unified overlay derived
+    -- from the same group as the row beneath it (#205).
     before_each(function()
       saved = snapshot()
       api.nvim_set_hl(0, "DiffAdd", { bg = "#2a4556" })
       api.nvim_set_hl(0, "DiffChange", { bg = "#252a3f" })
       api.nvim_set_hl(0, "DiffText", { bg = "#394b70" })
+      api.nvim_set_hl(0, "DiffDelete", { fg = "#ff8080", bg = "#3f2d3d" })
       -- Link the source `Diffview*` groups explicitly rather than relying on
       -- `hl.setup()`'s default links: a `default` link no-ops when the group
       -- already exists (as it does after the plugin's own setup), which would
       -- leave these unlinked and the derived backgrounds nil.
       api.nvim_set_hl(0, "DiffviewDiffAdd", { link = "DiffAdd" })
-      api.nvim_set_hl(0, "DiffviewDiffChange", { link = "DiffChange" })
       api.nvim_set_hl(0, "DiffviewDiffText", { link = "DiffText" })
+      api.nvim_set_hl(0, "DiffviewDiffDelete", { link = "DiffDelete" })
       api.nvim_set_hl(0, "DiffviewDiffAddInline", {})
-      api.nvim_set_hl(0, "DiffviewDiffTextInline", {})
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", {})
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedDeleteInline", {})
       hl.setup()
     end)
 
@@ -487,42 +487,44 @@ describe("diffview.scene.inline_diff", function()
     end)
 
     it("inherits bg from DiffviewDiffText and omits fg", function()
-      local got = api.nvim_get_hl(0, { name = "DiffviewDiffTextInline", link = false })
-      local diff_text = api.nvim_get_hl(0, { name = "DiffviewDiffText", link = false })
+      local got = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false })
 
       -- fg must be absent so tree-sitter foreground composes through the
       -- priority-200 extmark (otherwise it would stomp the syntax fg).
       assert.is_nil(got.fg)
-      assert.are.equal(diff_text.bg, got.bg)
+      assert.are.equal(0x394b70, got.bg)
     end)
 
-    it("contrasts with the DiffChange backdrop when DiffAdd matches DiffChange", function()
-      -- Regression for issue #205: with a colourscheme whose `DiffAdd` and
-      -- `DiffChange` backgrounds are near-identical (tokyonight), deriving
-      -- the unified char overlay from `DiffAdd` made it blend into the
-      -- paired `DiffviewDiffChange` row. Deriving from `DiffText` restores
-      -- the contrast the built-in side-by-side diff has.
-      local text_inline = api.nvim_get_hl(0, { name = "DiffviewDiffTextInline", link = false })
-      local change = api.nvim_get_hl(0, { name = "DiffviewDiffChange", link = false })
-
-      assert.is_not_nil(text_inline.bg)
-      assert.are_not.equal(change.bg, text_inline.bg)
-      assert.are.equal(0x394b70, text_inline.bg)
+    it("derives DiffviewDiffUnifiedDeleteInline from DiffviewDiffText and omits fg", function()
+      local got = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedDeleteInline", link = false })
+      assert.is_nil(got.fg)
+      assert.are.equal(0x394b70, got.bg)
     end)
 
-    it("falls back to DiffAdd when the colourscheme defines no DiffText bg", function()
-      -- A scheme that defines `DiffAdd`/`DiffChange` but leaves `DiffText`
-      -- empty must not regress to an invisible overlay: fall back to the
-      -- `DiffAdd`-derived background (the pre-`DiffText` default) so the
-      -- change stays visible.
+    it("contrasts with the rows it sits on by default", function()
+      -- Regression for #205: an overlay derived from the same group as the
+      -- row beneath it is invisible. Deriving from `DiffText` keeps the
+      -- changed chars visible on both the new and the echoed old line.
+      local function bg(name)
+        return api.nvim_get_hl(0, { name = name, link = false }).bg
+      end
+      assert.are_not.equal(bg("DiffviewDiffAdd"), bg("DiffviewDiffUnifiedAddInline"))
+      assert.are_not.equal(bg("DiffviewDiffDelete"), bg("DiffviewDiffUnifiedDeleteInline"))
+    end)
+
+    it("falls back to DiffAdd and DiffDelete when DiffText has no bg", function()
+      -- A scheme that leaves `DiffText` empty must not regress to an empty
+      -- overlay: each side falls back to the colour of its own line.
       api.nvim_set_hl(0, "DiffText", {})
       api.nvim_set_hl(0, "DiffviewDiffText", { link = "DiffText" })
       hl.setup()
 
-      local got = api.nvim_get_hl(0, { name = "DiffviewDiffTextInline", link = false })
-      local diff_add = api.nvim_get_hl(0, { name = "DiffviewDiffAdd", link = false })
-      assert.is_nil(got.fg)
-      assert.are.equal(diff_add.bg, got.bg)
+      local add = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false })
+      local del = api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedDeleteInline", link = false })
+      assert.is_nil(add.fg)
+      assert.is_nil(del.fg)
+      assert.are.equal(0x2a4556, add.bg)
+      assert.are.equal(0x3f2d3d, del.bg)
     end)
 
     it("refreshes on re-setup instead of pinning the first colourscheme's value", function()
@@ -530,40 +532,104 @@ describe("diffview.scene.inline_diff", function()
       -- once set they never tracked later `ColorScheme` events (a `default`
       -- highlight is a no-op when the group already exists). A colourscheme
       -- switch -- modelled here as a new `DiffText` background plus a fresh
-      -- `hl.setup()`, WITHOUT clearing the group first -- must update the
-      -- derived background rather than keep the stale one.
-      assert.are.equal(
-        0x394b70,
-        api.nvim_get_hl(0, { name = "DiffviewDiffTextInline", link = false }).bg
-      )
-
+      -- `hl.setup()`, WITHOUT clearing the groups first -- must update the
+      -- derived backgrounds rather than keep the stale ones.
       api.nvim_set_hl(0, "DiffText", { bg = "#88ccff" })
       api.nvim_set_hl(0, "DiffviewDiffText", { link = "DiffText" })
       hl.setup()
 
       assert.are.equal(
         0x88ccff,
-        api.nvim_get_hl(0, { name = "DiffviewDiffTextInline", link = false }).bg
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false }).bg
+      )
+      assert.are.equal(
+        0x88ccff,
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedDeleteInline", link = false }).bg
       )
     end)
 
-    it("renders the unified char overlay with a bg distinct from the modified row", function()
-      -- End-to-end: a modified line in the unified style overlays
-      -- `DiffviewDiffTextInline` on the changed chars, and its resolved
-      -- background must differ from the `DiffviewDiffChange` paired row.
-      local bufnr = fresh_buf({ "hello wonderful world" })
-      inline_diff.render(bufnr, { "hello world" }, { "hello wonderful world" })
+    it("keeps a user value across setup() and a source change", function()
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#3a4a3a" })
+      api.nvim_set_hl(0, "DiffText", { bg = "#88ccff" })
+      api.nvim_set_hl(0, "DiffviewDiffText", { link = "DiffText" })
+      hl.setup()
 
-      local row_bg = api.nvim_get_hl(0, { name = "DiffviewDiffChange", link = false }).bg
-      local overlay_bg
-      for _, m in ipairs(extmarks(bufnr)) do
-        if m[4] and m[4].hl_group == "DiffviewDiffTextInline" then
-          overlay_bg = api.nvim_get_hl(0, { name = m[4].hl_group, link = false }).bg
-        end
-      end
+      assert.are.same(
+        { bg = 0x3a4a3a },
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = true })
+      )
+    end)
 
-      assert.is_not_nil(overlay_bg)
-      assert.are_not.equal(row_bg, overlay_bg)
+    it("keeps a user link", function()
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { link = "Search" })
+      hl.setup()
+
+      assert.are.same(
+        { link = "Search" },
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = true })
+      )
+    end)
+
+    it("re-derives a group that was cleared", function()
+      -- `:hi clear` on a colourscheme change empties every group, user
+      -- overrides included; diffview then rebuilds its default.
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#3a4a3a" })
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", {})
+      hl.setup()
+
+      assert.are.equal(
+        0x394b70,
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false }).bg
+      )
+    end)
+
+    it("keeps a value set before the first setup() and from any ColorScheme autocmd", function()
+      -- Run in a fresh Neovim so the first `setup()` really is the first,
+      -- and so `:colorscheme` doesn't touch this process's groups. The user
+      -- autocmd is registered before diffview's, so it runs first.
+      local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h:h:h")
+      local script = table.concat({
+        "vim.opt.rtp:prepend(" .. vim.inspect(root) .. ")",
+        "local name = 'DiffviewDiffUnifiedAddInline'",
+        "local function bg() return vim.api.nvim_get_hl(0, { name = name }).bg end",
+        "vim.api.nvim_set_hl(0, name, { bg = '#3a4a3a' })",
+        "local hl = require('diffview.hl')",
+        "hl.setup()",
+        "local first = bg()",
+        "vim.api.nvim_create_autocmd('ColorScheme', { callback = function()",
+        "  vim.api.nvim_set_hl(0, name, { bg = '#4a3a4a' })",
+        "end })",
+        "vim.api.nvim_create_autocmd('ColorScheme', { callback = hl.setup })",
+        "vim.cmd.colorscheme('habamax')",
+        "io.stdout:write(string.format('%06x %06x', first, bg()))",
+      }, "\n")
+      local cmd = { vim.v.progpath, "--clean", "--headless", "-l", "-" }
+      local res = vim.system(cmd, { stdin = script, text = true }):wait()
+      assert.are.equal(0, res.code, res.stderr)
+      assert.are.equal("3a4a3a 4a3a4a", res.stdout)
+    end)
+
+    it("keeps tracking the colourscheme after the module is reloaded", function()
+      -- Regression: the record of what diffview last wrote lived in a
+      -- module-local table, so reloading `diffview.hl` emptied it and every
+      -- derived group then looked like a user override and stopped updating.
+      -- Run in a fresh Neovim so dropping the module from `package.loaded`
+      -- doesn't leave this process holding two copies of it.
+      local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h:h:h")
+      local script = table.concat({
+        "vim.opt.rtp:prepend(" .. vim.inspect(root) .. ")",
+        "local name = 'DiffviewDiffUnifiedAddInline'",
+        "vim.api.nvim_set_hl(0, 'DiffText', { bg = '#394b70' })",
+        "require('diffview.hl').setup()",
+        "package.loaded['diffview.hl'] = nil",
+        "vim.api.nvim_set_hl(0, 'DiffText', { bg = '#88ccff' })",
+        "require('diffview.hl').setup()",
+        "io.stdout:write(string.format('%06x', vim.api.nvim_get_hl(0, { name = name }).bg))",
+      }, "\n")
+      local cmd = { vim.v.progpath, "--clean", "--headless", "-l", "-" }
+      local res = vim.system(cmd, { stdin = script, text = true }):wait()
+      assert.are.equal(0, res.code, res.stderr)
+      assert.are.equal("88ccff", res.stdout)
     end)
 
     -- Regression: a single `hl_group + hl_eol` backdrop spanning the whole
@@ -580,9 +646,9 @@ describe("diffview.scene.inline_diff", function()
       local backdrops = {}
       for _, m in ipairs(marks) do
         local d = m[4] or {}
-        if d.hl_group == "DiffviewDiffTextInline" and not d.hl_eol then
+        if d.hl_group == "DiffviewDiffUnifiedAddInline" and not d.hl_eol then
           overlay = { row = m[2], start = m[3], finish = d.end_col }
-        elseif d.hl_group == "DiffviewDiffChange" then
+        elseif d.hl_group == "DiffviewDiffAdd" then
           backdrops[#backdrops + 1] = {
             row = m[2],
             start = m[3],
@@ -593,8 +659,8 @@ describe("diffview.scene.inline_diff", function()
         end
       end
 
-      assert.is_not_nil(overlay, "expected a DiffviewDiffTextInline overlay")
-      assert.is_true(#backdrops > 0, "expected DiffviewDiffChange backdrop segments")
+      assert.is_not_nil(overlay, "expected a DiffviewDiffUnifiedAddInline overlay")
+      assert.is_true(#backdrops > 0, "expected DiffviewDiffAdd backdrop segments")
 
       -- No backdrop segment may overlap the overlay range; that overlap is
       -- the exact configuration that lets the compositor's row-bg quirk
@@ -631,13 +697,13 @@ describe("diffview.scene.inline_diff", function()
       assert.are.equal(1, eol_count)
     end)
 
-    -- Regression: a user override of `DiffviewDiffTextInline { bg = ... }`
+    -- Regression: a user override of `DiffviewDiffUnifiedAddInline { bg = ... }`
     -- has to survive on the changed-char cells. Before the gap-backdrop
     -- fix the priority-99 row backdrop sat under the priority-200 overlay
     -- and the compositor preferred the backdrop's `bg`, so the override
     -- never showed.
-    it("preserves a user-set `bg` on DiffviewDiffTextInline at the overlay cells", function()
-      api.nvim_set_hl(0, "DiffviewDiffTextInline", { bg = "#ffffff" })
+    it("preserves a user-set `bg` on DiffviewDiffUnifiedAddInline at the overlay cells", function()
+      api.nvim_set_hl(0, "DiffviewDiffUnifiedAddInline", { bg = "#ffffff" })
 
       local bufnr = fresh_buf({ "hello wonderful world" })
       inline_diff.render(bufnr, { "hello world" }, { "hello wonderful world" })
@@ -649,7 +715,7 @@ describe("diffview.scene.inline_diff", function()
       local overlay
       for _, m in ipairs(marks) do
         local d = m[4] or {}
-        if d.hl_group == "DiffviewDiffTextInline" and not d.hl_eol then
+        if d.hl_group == "DiffviewDiffUnifiedAddInline" and not d.hl_eol then
           overlay = { row = m[2], start = m[3], finish = d.end_col }
           break
         end
@@ -657,18 +723,243 @@ describe("diffview.scene.inline_diff", function()
       assert.is_not_nil(overlay)
       assert.are.equal(
         0xffffff,
-        api.nvim_get_hl(0, { name = "DiffviewDiffTextInline", link = false }).bg
+        api.nvim_get_hl(0, { name = "DiffviewDiffUnifiedAddInline", link = false }).bg
       )
 
       for _, m in ipairs(marks) do
         local d = m[4] or {}
-        if d.hl_group == "DiffviewDiffChange" and m[2] == overlay.row then
+        if d.hl_group == "DiffviewDiffAdd" and m[2] == overlay.row then
           assert.is_true(
             d.end_col <= overlay.start or m[3] >= overlay.finish,
             "backdrop must not overlap the overlay carrying the user bg"
           )
         end
       end
+    end)
+  end)
+
+  describe("changed chars on echoed old lines", function()
+    local DEL = "DiffviewDiffDelete"
+    local lua_parser_available = pcall(vim.treesitter.get_string_parser, "local x = 1\n", "lua")
+    local DEL_INLINE = "DiffviewDiffUnifiedDeleteInline"
+
+    -- Flatten a virt_line into `{ text, hls }` pairs where `hls` is always
+    -- a list, so plain and stacked chunks compare the same way.
+    local function normalize(line)
+      local out = {}
+      for _, ch in ipairs(line) do
+        local hls = type(ch[2]) == "table" and ch[2] or { ch[2] }
+        out[#out + 1] = { ch[1], hls }
+      end
+      return out
+    end
+
+    it("highlights a replaced word on the echoed old line", function()
+      local bufnr = fresh_buf({ "local bar = 1" })
+      inline_diff.render(bufnr, { "local foo = 1" }, { "local bar = 1" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "local ", { DEL } },
+        { "foo", { DEL, DEL_INLINE } },
+        { " = 1", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("narrows a typo fix to the changed chars", function()
+      local bufnr = fresh_buf({ "x receive y" })
+      inline_diff.render(bufnr, { "x recieve y" }, { "x receive y" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      local marked = {}
+      for _, ch in ipairs(normalize(lines[1])) do
+        if ch[2][2] == DEL_INLINE then
+          marked[#marked + 1] = ch[1]
+        end
+      end
+      -- The char refinement marks only the moved `i`, never the whole word.
+      assert.are.same({ "i" }, marked)
+    end)
+
+    it("marks a pure in-line deletion on the old line", function()
+      local bufnr = fresh_buf({ "foo(a)" })
+      inline_diff.render(bufnr, { "foo(a, b)" }, { "foo(a)" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "foo(a", { DEL } },
+        { ", b", { DEL, DEL_INLINE } },
+        { ")", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("leaves dissimilar (skipped) and unpaired old lines unmarked", function()
+      local bufnr = fresh_buf({ "completely different text here" })
+      inline_diff.render(
+        bufnr,
+        { "alpha beta gamma delta epsilon", "extra old line" },
+        { "completely different text here" },
+        { deletion_treesitter = false }
+      )
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(2, #lines)
+      for _, line in ipairs(lines) do
+        assert.are.same({ { line[1][1], { DEL } } }, normalize(line))
+      end
+    end)
+
+    it("does not mark old lines in overleaf style", function()
+      local bufnr = fresh_buf({ "local bar = 1" })
+      inline_diff.render(bufnr, { "local foo = 1" }, { "local bar = 1" }, {
+        style = "overleaf",
+        deletion_treesitter = false,
+      })
+
+      for _, line in ipairs(virt_line_chunks(extmarks(bufnr))) do
+        for _, ch in ipairs(normalize(line)) do
+          assert.is_false(vim.tbl_contains(ch[2], DEL_INLINE))
+        end
+      end
+    end)
+
+    it("keeps the full_width pad under del_hl only", function()
+      local bufnr = fresh_buf({ "local bar = 1" })
+      inline_diff.render(bufnr, { "local foo = 1" }, { "local bar = 1" }, {
+        deletion_treesitter = false,
+        deletion_highlight = "full_width",
+        winid = api.nvim_get_current_win(),
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      local chunks = normalize(lines[1])
+      assert.are.same({ "foo", { DEL, DEL_INLINE } }, chunks[2])
+      local last = chunks[#chunks]
+      assert.is_truthy(last[1]:match("^ +$"))
+      assert.are.same({ DEL }, last[2])
+    end)
+
+    if lua_parser_available then
+      it("stacks the changed group between del_hl and TS captures", function()
+        local bufnr = fresh_buf({ "local bar = 1" })
+        api.nvim_set_option_value("filetype", "lua", { buf = bufnr })
+        inline_diff.render(bufnr, { "local foo = 1" }, { "local bar = 1" })
+
+        local lines = virt_line_chunks(extmarks(bufnr))
+        assert.are.equal(1, #lines)
+        local saw = false
+        for _, ch in ipairs(normalize(lines[1])) do
+          if ch[1] == "foo" then
+            saw = true
+            assert.are.equal(DEL, ch[2][1])
+            assert.are.equal(DEL_INLINE, ch[2][2])
+            assert.is_true(#ch[2] > 2, "expected TS captures above the changed group")
+          else
+            assert.is_false(vim.tbl_contains(ch[2], DEL_INLINE))
+          end
+        end
+        assert.is_true(saw)
+      end)
+    end
+
+    it("leaves a changed indent unmarked under the hanging extent", function()
+      local bufnr = fresh_buf({ "  foo(b)" })
+      inline_diff.render(bufnr, { "    foo(a)" }, { "  foo(b)" }, {
+        deletion_treesitter = false,
+        deletion_highlight = "hanging",
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "    ", {} },
+        { "foo(", { DEL } },
+        { "a", { DEL, DEL_INLINE } },
+        { ")", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("leaves an all-whitespace line unmarked under the hanging extent", function()
+      local bufnr = fresh_buf({ "  " })
+      inline_diff.render(bufnr, { "    " }, { "  " }, {
+        deletion_treesitter = false,
+        deletion_highlight = "hanging",
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({ { "    ", { DEL } } }, normalize(lines[1]))
+    end)
+
+    it("marks whole multibyte chars", function()
+      local bufnr = fresh_buf({ "cafe u x" })
+      inline_diff.render(bufnr, { "café ü x" }, { "cafe u x" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "caf", { DEL } },
+        { "é", { DEL, DEL_INLINE } },
+        { " ", { DEL } },
+        { "ü", { DEL, DEL_INLINE } },
+        { " x", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("narrows a change inside a coalesced hex run", function()
+      local bufnr = fresh_buf({ "x = 'abc1234ef5f7890'" })
+      inline_diff.render(bufnr, { "x = 'abc1234ef567890'" }, { "x = 'abc1234ef5f7890'" }, {
+        deletion_treesitter = false,
+      })
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(1, #lines)
+      assert.are.same({
+        { "x = 'abc1234ef5", { DEL } },
+        { "6", { DEL, DEL_INLINE } },
+        { "7890'", { DEL } },
+      }, normalize(lines[1]))
+    end)
+
+    it("offsets refinements in later hunks by their own start", function()
+      local bufnr = fresh_buf({ "call(receive, separate)", "a = bar.receive()" })
+      inline_diff.render(
+        bufnr,
+        { "call(recieve, seperate)", "a = foo.recieve()" },
+        { "call(receive, separate)", "a = bar.receive()" },
+        { deletion_treesitter = false }
+      )
+
+      local lines = virt_line_chunks(extmarks(bufnr))
+      assert.are.equal(2, #lines)
+      -- Two refined hunks on one line.
+      assert.are.same({
+        { "call(rec", { DEL } },
+        { "i", { DEL, DEL_INLINE } },
+        { "eve, sep", { DEL } },
+        { "e", { DEL, DEL_INLINE } },
+        { "rate)", { DEL } },
+      }, normalize(lines[1]))
+      -- A whole-word hunk followed by a refined one.
+      assert.are.same({
+        { "a = ", { DEL } },
+        { "foo", { DEL, DEL_INLINE } },
+        { ".rec", { DEL } },
+        { "i", { DEL, DEL_INLINE } },
+        { "eve()", { DEL } },
+      }, normalize(lines[2]))
     end)
   end)
 
@@ -1479,7 +1770,7 @@ describe("diffview.scene.inline_diff", function()
       for _, m in ipairs(marks) do
         local d = m[4]
         -- Unified style overlays the `DiffText`-derived group on changed chars.
-        if d.hl_group == "DiffviewDiffTextInline" then
+        if d.hl_group == "DiffviewDiffUnifiedAddInline" then
           out.hl = out.hl + 1
         end
         if d.virt_text and d.virt_text_pos == "inline" then
@@ -1493,7 +1784,7 @@ describe("diffview.scene.inline_diff", function()
       local bufnr = fresh_buf({ "hello brave world" })
       inline_diff.render(bufnr, { "hello world" }, { "hello brave world" })
       local t = text_extmarks(bufnr)
-      assert.is_true(t.hl > 0, "expected DiffviewDiffTextInline on added chars for similar lines")
+      assert.is_true(t.hl > 0, "expected DiffviewDiffUnifiedAddInline on added chars")
     end)
 
     it("skips char-level highlights when lines are too dissimilar (unified)", function()
@@ -1508,7 +1799,7 @@ describe("diffview.scene.inline_diff", function()
       assert.are.equal(
         0,
         t.hl,
-        "expected no DiffviewDiffTextInline fragments on dissimilar pairing"
+        "expected no DiffviewDiffUnifiedAddInline fragments on dissimilar pairing"
       )
     end)
 
@@ -1552,7 +1843,7 @@ describe("diffview.scene.inline_diff", function()
       local new_line = '  "x": { "commit": "cf4c30892644f01ebfb1e248eeca9e259856f9dc" }'
       local bufnr = fresh_buf({ new_line })
       inline_diff.render(bufnr, { old_line }, { new_line })
-      local cr = char_ranges(extmarks(bufnr), "DiffviewDiffTextInline")
+      local cr = char_ranges(extmarks(bufnr), "DiffviewDiffUnifiedAddInline")
       assert.are.equal(1, #cr)
       local hash_start = string.find(new_line, "cf4c3089", 1, true) - 1
       assert.are.equal(0, cr[1].row)
@@ -1593,13 +1884,13 @@ describe("diffview.scene.inline_diff", function()
 
     it("refines 1:1 word replacements with char-level precision", function()
       -- "recieve" → "receive" is one word-level 1:1 pair, so the sub-diff
-      -- kicks in. Unified char highlights (DiffviewDiffTextInline) should cover
+      -- kicks in. Unified char highlights (DiffviewDiffUnifiedAddInline) should cover
       -- only the moved letter rather than the whole word.
       local bufnr = fresh_buf({ "receive" })
       inline_diff.render(bufnr, { "recieve" }, { "receive" })
 
-      local ranges = char_ranges(extmarks(bufnr), "DiffviewDiffTextInline")
-      assert.is_true(#ranges > 0, "expected char-level DiffviewDiffTextInline inside the word")
+      local ranges = char_ranges(extmarks(bufnr), "DiffviewDiffUnifiedAddInline")
+      assert.is_true(#ranges > 0, "expected DiffviewDiffUnifiedAddInline inside the word")
       for _, r in ipairs(ranges) do
         assert.is_true(
           r.finish - r.start < #"receive",
