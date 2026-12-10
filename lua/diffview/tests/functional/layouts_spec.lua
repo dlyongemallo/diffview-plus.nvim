@@ -1709,12 +1709,17 @@ describe("diffview.scene.layouts.diff_1_inline diffopt forwarding", function()
   local Diff1Inline_mod = require("diffview.scene.layouts.diff_1_inline")
   local effective_diffopt = Diff1Inline_mod._test.effective_diffopt
   local inline_diff = require("diffview.scene.inline_diff")
+  local view_mod = require("diffview.scene.view")
+  -- `vim.opt.diffopt:get()` changed shape in Neovim 0.13 (array of entries
+  -- to a parsed map keyed by flag name); funnel every read through the
+  -- raw-string split so the save/restore stays version-stable.
+  local get_diffopt_list = view_mod._test.get_diffopt_list
   local api = vim.api
 
   local orig_diffopt
 
   before_each(function()
-    orig_diffopt = vim.deepcopy(vim.opt.diffopt:get())
+    orig_diffopt = vim.deepcopy(get_diffopt_list())
   end)
 
   after_each(function()
@@ -1816,11 +1821,15 @@ describe("diffview.scene.layouts.diff_1_inline folding", function()
   local Diff1Inline = require("diffview.scene.layouts.diff_1_inline").Diff1Inline
   local config = require("diffview.config")
   local inline_diff = require("diffview.scene.inline_diff")
+  -- `vim.opt.diffopt:get()` changed shape in Neovim 0.13 (array of entries
+  -- to a parsed map keyed by flag name); use the raw-string split helper so
+  -- the save/restore round-trips as an array on every supported version.
+  local get_diffopt_list = require("diffview.scene.view")._test.get_diffopt_list
   local api = vim.api
 
   it("keeps deletion anchors visible and preserves manual opens on repaint", function()
     local original_config = vim.deepcopy(config.get_config())
-    local original_diffopt = vim.deepcopy(vim.opt.diffopt:get())
+    local original_diffopt = vim.deepcopy(get_diffopt_list())
     local old = {}
     for i = 1, 20 do
       old[i] = "line " .. i

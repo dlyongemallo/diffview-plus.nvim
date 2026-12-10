@@ -3,6 +3,13 @@ local config = require("diffview.config")
 local connector_ribbons = require("diffview.scene.connector_ribbons")
 local session = require("diffview.session")
 local view_mod = require("diffview.scene.view")
+-- `vim.opt.diffopt:get()` changed shape in Neovim 0.13 (array of entries
+-- to a parsed map keyed by flag name) and `vim.opt.diffopt:remove(x)`
+-- with a single string became a no-op on the same version. Funnel reads
+-- through the raw-string split and removals through the helper so
+-- assertions stay version-stable across the CI matrix.
+local get_diffopt_list = view_mod._test.get_diffopt_list
+local remove_diffopt_entries = view_mod._test.remove_diffopt_entries
 local Diff1 = require("diffview.scene.layouts.diff_1").Diff1
 local Diff2Hor = require("diffview.scene.layouts.diff_2_hor").Diff2Hor
 local Diff2HorPinned = require("diffview.scene.layouts.diff_2_hor_pinned").Diff2HorPinned
@@ -841,7 +848,7 @@ describe("diffview.scene.connector_ribbons", function()
     it(
       "renders ribbons for live diff buffers, clears for nulled pairs, and bounces focus past dividers",
       function()
-        vim.opt.diffopt:remove("filler")
+        remove_diffopt_entries("filler")
         config.setup({
           view = {
             connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
@@ -930,7 +937,7 @@ describe("diffview.scene.connector_ribbons", function()
     )
 
     it("updates ribbons on scroll and recreates dividers cleanly on layout recover", function()
-      vim.opt.diffopt:remove("filler")
+      remove_diffopt_entries("filler")
       config.setup({
         view = {
           connector_ribbons = { enabled = true, style = "sextant", width = 4 },
@@ -1057,7 +1064,7 @@ describe("diffview.scene.connector_ribbons", function()
         assert.is_truthy(warnings[1]:find("filler", 1, true))
 
         -- Removing and re-adding `filler` resets the one-shot guard.
-        vim.opt.diffopt:remove("filler")
+        remove_diffopt_entries("filler")
         layout.ribbons:invalidate()
         layout.ribbons:render()
         eq(1, #warnings)
@@ -1076,7 +1083,7 @@ describe("diffview.scene.connector_ribbons", function()
     end)
 
     it("automatically refreshes ribbons when folds open without changing topline", function()
-      vim.opt.diffopt:remove("filler")
+      remove_diffopt_entries("filler")
       config.setup({
         view = {
           connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
@@ -1157,7 +1164,7 @@ describe("diffview.scene.connector_ribbons", function()
     it(
       "names divider buffers with diffview:// so session cleanup closes stale divider tabs",
       function()
-        vim.opt.diffopt:remove("filler")
+        remove_diffopt_entries("filler")
         config.setup({
           view = {
             connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
@@ -1205,7 +1212,7 @@ describe("diffview.scene.connector_ribbons", function()
     it(
       "unregisters the fold decoration provider on destroy, clamps narrow widths, and skips inactive tabs",
       function()
-        vim.opt.diffopt:remove("filler")
+        remove_diffopt_entries("filler")
         config.setup({
           view = {
             connector_ribbons = { enabled = true, style = "halfblock", width = 4 },
@@ -1280,7 +1287,7 @@ describe("diffview.scene.connector_ribbons", function()
     )
 
     it("renders width=1 directly over the single separator with no extra split", function()
-      vim.opt.diffopt:remove("filler")
+      remove_diffopt_entries("filler")
       config.setup({
         view = {
           connector_ribbons = { enabled = true, style = "halfblock", width = 1 },
@@ -1338,7 +1345,7 @@ describe("diffview.scene.connector_ribbons", function()
     it(
       "normalises width=2 (and clamped-to-2) to 1 column so pane content is never occluded",
       function()
-        vim.opt.diffopt:remove("filler")
+        remove_diffopt_entries("filler")
         config.setup({
           view = {
             connector_ribbons = { enabled = true, style = "halfblock", width = 2 },
@@ -1408,7 +1415,7 @@ describe("diffview.scene.connector_ribbons", function()
     it(
       "excludes nulled windows from 3-way hunk computation so surviving panes diff cleanly",
       function()
-        vim.opt.diffopt:remove("filler")
+        remove_diffopt_entries("filler")
         config.setup({
           view = {
             connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
@@ -1536,7 +1543,7 @@ describe("diffview.scene.connector_ribbons", function()
     )
 
     it("closes the overlay instead of stretching when an intervening split is opened", function()
-      vim.opt.diffopt:remove("filler")
+      remove_diffopt_entries("filler")
       config.setup({
         view = {
           connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
@@ -1603,7 +1610,7 @@ describe("diffview.scene.connector_ribbons", function()
     it(
       "falls back to separator-only ribbons without E36 when winminwidth prevents backing splits",
       function()
-        vim.opt.diffopt:remove("filler")
+        remove_diffopt_entries("filler")
         config.setup({
           view = {
             connector_ribbons = { enabled = true, style = "halfblock", width = 3 },
@@ -1715,26 +1722,26 @@ describe("diffview.scene.connector_ribbons", function()
         }
 
         view_mod._test.apply_diffopt(fake_view)
-        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
 
         -- Swapping to a vertical layout restores `filler`.
         fake_view.cur_layout = { ribbon_pairs = {} }
         view_mod._test.sync_diffopt(fake_view)
-        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
 
         -- Swapping back to a horizontal layout strips `filler` again.
         fake_view.cur_layout = { ribbon_pairs = { { "a", "b" } } }
         view_mod._test.sync_diffopt(fake_view)
-        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
 
         -- Disabling ribbons at runtime and calling `sync_diffopt` restores `filler`.
         config.setup({ view = { connector_ribbons = { enabled = false } } })
         view_mod._test.sync_diffopt(fake_view)
-        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
 
         -- Leaving or closing restores the original `'diffopt'`.
         view_mod._test.restore_diffopt(fake_view)
-        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
       end
     )
 
@@ -1754,8 +1761,8 @@ describe("diffview.scene.connector_ribbons", function()
       }
 
       view_mod._test.apply_diffopt(fake_view)
-      assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
-      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "algorithm:histogram"))
+      assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
+      assert.is_true(vim.tbl_contains(get_diffopt_list(), "algorithm:histogram"))
 
       -- Clearing `config.diffopt` at runtime and syncing restores saved options.
       config.setup({
@@ -1763,8 +1770,8 @@ describe("diffview.scene.connector_ribbons", function()
         view = { connector_ribbons = { enabled = false } },
       })
       view_mod._test.sync_diffopt(fake_view)
-      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
-      assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "algorithm:histogram"))
+      assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
+      assert.is_false(vim.tbl_contains(get_diffopt_list(), "algorithm:histogram"))
       assert.is_nil(fake_view._saved_diffopt)
     end)
 
@@ -1812,9 +1819,9 @@ describe("diffview.scene.connector_ribbons", function()
         end,
       }
       view_mod._test.apply_diffopt(fake_view)
-      assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+      assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
       view_mod._test.restore_diffopt(fake_view)
-      assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+      assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
     end)
 
     it("does not emit a spurious filler warning across DiffviewOpen and tab switches", function()
@@ -1850,19 +1857,19 @@ describe("diffview.scene.connector_ribbons", function()
         local diffview = require("diffview")
         diffview.open()
         vim.wait(400)
-        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
 
         vim.cmd("tabprev")
         vim.wait(50)
-        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
 
         vim.cmd("tabnext")
         vim.wait(100)
-        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
 
         diffview.close()
         vim.wait(50)
-        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
         eq(0, #warnings)
       end)
 
@@ -1921,36 +1928,36 @@ describe("diffview.scene.connector_ribbons", function()
           diffview.open()
           vim.wait(400)
           -- In `diff1_inline`, `filler` and configured `linematch:60` remain active.
-          assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
-          assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
+          assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
+          assert.is_true(vim.tbl_contains(get_diffopt_list(), "linematch:60"))
 
           -- Cycle `diff1_inline` -> `diff2_horizontal` (`g<c-x>`): both `filler`
           -- and `linematch:*` are stripped so Neovim cannot draw ghost filler rows.
           actions.cycle_layout()
           vim.wait(300)
-          assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
-          assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
-          assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:40"))
+          assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
+          assert.is_false(vim.tbl_contains(get_diffopt_list(), "linematch:60"))
+          assert.is_false(vim.tbl_contains(get_diffopt_list(), "linematch:40"))
 
           -- Cycle `diff2_horizontal` -> `diff2_vertical`: restores `filler` and `linematch:60`.
           actions.cycle_layout()
           vim.wait(300)
-          assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
-          assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
+          assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
+          assert.is_true(vim.tbl_contains(get_diffopt_list(), "linematch:60"))
 
           -- Cycle back to `diff1_inline` and then `diff2_horizontal` again.
           actions.cycle_layout()
           vim.wait(300)
           actions.cycle_layout()
           vim.wait(300)
-          assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
-          assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
+          assert.is_false(vim.tbl_contains(get_diffopt_list(), "filler"))
+          assert.is_false(vim.tbl_contains(get_diffopt_list(), "linematch:60"))
 
           diffview.close()
           vim.wait(50)
-          assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
-          assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:40"))
-          assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:60"))
+          assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
+          assert.is_true(vim.tbl_contains(get_diffopt_list(), "linematch:40"))
+          assert.is_false(vim.tbl_contains(get_diffopt_list(), "linematch:60"))
           eq(0, #warnings)
         end)
 
@@ -1982,7 +1989,7 @@ describe("diffview.scene.connector_ribbons", function()
         }
 
         view_mod._test.apply_diffopt(fake_view)
-        local active = vim.opt.diffopt:get()
+        local active = get_diffopt_list()
         assert.is_false(vim.tbl_contains(active, "filler"))
         assert.is_false(vim.tbl_contains(active, "linematch:40"))
         assert.is_false(vim.tbl_contains(active, "linematch:60"))
@@ -2023,7 +2030,7 @@ describe("diffview.scene.connector_ribbons", function()
         -- Manual mid-session `linematch:80` is preserved across `restore_diffopt`.
         vim.opt.diffopt:append("linematch:80")
         view_mod._test.restore_diffopt(fake_view)
-        local after_manual = vim.opt.diffopt:get()
+        local after_manual = get_diffopt_list()
         assert.is_true(vim.tbl_contains(after_manual, "linematch:80"))
         assert.is_false(vim.tbl_contains(after_manual, "linematch:40"))
         assert.is_true(vim.tbl_contains(after_manual, "filler"))
@@ -2031,10 +2038,10 @@ describe("diffview.scene.connector_ribbons", function()
         -- Without manual edits, `restore_diffopt` restores the original `linematch:40`.
         vim.opt.diffopt = { "internal", "filler", "closeoff", "linematch:40" }
         view_mod._test.apply_diffopt(fake_view)
-        assert.is_false(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:40"))
+        assert.is_false(vim.tbl_contains(get_diffopt_list(), "linematch:40"))
         view_mod._test.restore_diffopt(fake_view)
-        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "linematch:40"))
-        assert.is_true(vim.tbl_contains(vim.opt.diffopt:get(), "filler"))
+        assert.is_true(vim.tbl_contains(get_diffopt_list(), "linematch:40"))
+        assert.is_true(vim.tbl_contains(get_diffopt_list(), "filler"))
       end
     )
 

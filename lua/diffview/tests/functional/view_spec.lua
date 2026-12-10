@@ -5,6 +5,13 @@ describe("diffview.scene.view", function()
   local View = view_mod.View
   local EventEmitter = require("diffview.events").EventEmitter
   local config = require("diffview.config")
+  -- `vim.opt.diffopt:get()` changed shape in Neovim 0.13 (array of entries
+  -- to a parsed map keyed by flag name) and `vim.opt.diffopt:remove(x)`
+  -- with a single string became a no-op on the same version. Funnel reads
+  -- through the raw-string split and removals through the helper so
+  -- assertions stay version-stable across the CI matrix.
+  local get_diffopt_list = view_mod._test.get_diffopt_list
+  local remove_diffopt_entries = view_mod._test.remove_diffopt_entries
 
   local orig_emitter
 
@@ -75,6 +82,29 @@ describe("diffview.scene.view", function()
     end)
   end)
 
+  -- Regression: `vim.opt.diffopt:get()` changed shape in Neovim 0.13 (array
+  -- to a flag-keyed map). Pin `get_diffopt_list` to the array shape so a
+  -- future refactor can't silently regress every downstream reader.
+  describe("get_diffopt_list helper", function()
+    local orig_diffopt
+
+    before_each(function()
+      orig_diffopt = vim.deepcopy(get_diffopt_list())
+    end)
+
+    after_each(function()
+      vim.opt.diffopt = vim.deepcopy(orig_diffopt)
+    end)
+
+    it("returns 'diffopt' as the raw array of comma-separated entries", function()
+      vim.opt.diffopt = { "internal", "filler", "linematch:30", "algorithm:patience" }
+      assert.are.same(
+        { "internal", "filler", "linematch:30", "algorithm:patience" },
+        get_diffopt_list()
+      )
+    end)
+  end)
+
   -- Regression: saved diffopt must be per-view so multiple views don't
   -- clobber each other's saved state.
   describe("per-view diffopt", function()
@@ -83,7 +113,7 @@ describe("diffview.scene.view", function()
 
     before_each(function()
       orig_config = vim.deepcopy(config.get_config())
-      orig_diffopt = vim.deepcopy(vim.opt.diffopt:get())
+      orig_diffopt = vim.deepcopy(get_diffopt_list())
       config.setup({ diffopt = { algorithm = "patience" } })
     end)
 
@@ -96,7 +126,7 @@ describe("diffview.scene.view", function()
       local view_a = View({ default_layout = {} })
       local view_b = View({ default_layout = {} })
 
-      local baseline = vim.opt.diffopt:get()
+      local baseline = get_diffopt_list()
 
       -- Simulate view A entering its tab.
       view_mod._test.apply_diffopt(view_a)
@@ -115,7 +145,7 @@ describe("diffview.scene.view", function()
 
       -- View B can still restore cleanly.
       view_mod._test.restore_diffopt(view_b)
-      assert.are.same(baseline, vim.opt.diffopt:get())
+      assert.are.same(baseline, get_diffopt_list())
     end)
 
     it("preserves mid-session manual diffopt edits to unrelated flags on restore", function()
@@ -127,10 +157,10 @@ describe("diffview.scene.view", function()
 
       -- User toggles unrelated flags mid-session (e.g., `:set diffopt+=iwhite`).
       vim.opt.diffopt:append("iwhite")
-      vim.opt.diffopt:remove("filler")
+      remove_diffopt_entries("filler")
 
       view_mod._test.restore_diffopt(view)
-      local opts = vim.opt.diffopt:get()
+      local opts = get_diffopt_list()
       assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
       assert.is_false(vim.tbl_contains(opts, "linematch:60"))
       assert.is_true(vim.tbl_contains(opts, "iwhite"))
@@ -145,11 +175,11 @@ describe("diffview.scene.view", function()
       view_mod._test.apply_diffopt(view)
 
       -- User manually changes `algorithm` mid-session, leaving `linematch` untouched.
-      vim.opt.diffopt:remove("algorithm:histogram")
+      remove_diffopt_entries("algorithm:histogram")
       vim.opt.diffopt:append("algorithm:patience")
 
       view_mod._test.restore_diffopt(view)
-      local opts = vim.opt.diffopt:get()
+      local opts = get_diffopt_list()
       assert.is_true(vim.tbl_contains(opts, "algorithm:patience"))
       assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
       assert.is_true(vim.tbl_contains(opts, "linematch:30"))
@@ -170,7 +200,7 @@ describe("diffview.scene.view", function()
       vim.opt.diffopt:append({ "algorithm:patience", "context:5", "linematch:80" })
 
       view_mod._test.restore_diffopt(view)
-      local opts = vim.opt.diffopt:get()
+      local opts = get_diffopt_list()
       assert.is_true(vim.tbl_contains(opts, "algorithm:patience"))
       assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
       assert.is_true(vim.tbl_contains(opts, "context:5"))
@@ -180,8 +210,8 @@ describe("diffview.scene.view", function()
       assert.is_false(vim.tbl_contains(opts, "linematch:30"))
 
       -- Removing the manual entries afterward must not expose leaked Diffview overrides.
-      vim.opt.diffopt:remove({ "algorithm:patience", "context:5", "linematch:80" })
-      opts = vim.opt.diffopt:get()
+      remove_diffopt_entries({ "algorithm:patience", "context:5", "linematch:80" })
+      opts = get_diffopt_list()
       assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
       assert.is_false(vim.tbl_contains(opts, "context:3"))
       assert.is_false(vim.tbl_contains(opts, "linematch:60"))
@@ -197,7 +227,7 @@ describe("diffview.scene.view", function()
       vim.opt.diffopt:append("icase")
 
       view_mod._test.restore_diffopt(view)
-      local opts = vim.opt.diffopt:get()
+      local opts = get_diffopt_list()
       assert.is_false(vim.tbl_contains(opts, "context:60"))
       assert.is_true(vim.tbl_contains(opts, "icase"))
 
@@ -217,7 +247,7 @@ describe("diffview.scene.view", function()
       view_mod._test.apply_diffopt(view)
 
       view_mod._test.restore_diffopt(view)
-      local opts = vim.opt.diffopt:get()
+      local opts = get_diffopt_list()
       assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
       assert.is_true(vim.tbl_contains(opts, "icase"))
     end)
@@ -233,12 +263,12 @@ describe("diffview.scene.view", function()
 
       -- Replace `algorithm`, append an alternative `context`, and remove `iwhite`,
       -- leaving `linematch` untouched.
-      vim.opt.diffopt:remove({ "algorithm:histogram", "iwhite" })
+      remove_diffopt_entries({ "algorithm:histogram", "iwhite" })
       vim.opt.diffopt:append({ "algorithm:patience", "context:5" })
 
       -- Reapplying on the same view must not overwrite the user's manual edits.
       view_mod._test.apply_diffopt(view)
-      local opts = vim.opt.diffopt:get()
+      local opts = get_diffopt_list()
       assert.is_true(vim.tbl_contains(opts, "algorithm:patience"))
       assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
       assert.is_true(vim.tbl_contains(opts, "context:5"))
@@ -247,7 +277,7 @@ describe("diffview.scene.view", function()
 
       -- Restoring preserves the manual edits and restores untouched keys.
       view_mod._test.restore_diffopt(view)
-      opts = vim.opt.diffopt:get()
+      opts = get_diffopt_list()
       assert.is_true(vim.tbl_contains(opts, "algorithm:patience"))
       assert.is_false(vim.tbl_contains(opts, "algorithm:histogram"))
       assert.is_true(vim.tbl_contains(opts, "context:5"))
@@ -264,7 +294,7 @@ describe("diffview.scene.view", function()
 
     before_each(function()
       orig_config = vim.deepcopy(config.get_config())
-      orig_diffopt = vim.deepcopy(vim.opt.diffopt:get())
+      orig_diffopt = vim.deepcopy(get_diffopt_list())
     end)
 
     after_each(function()
@@ -283,24 +313,24 @@ describe("diffview.scene.view", function()
     end
 
     it("applies linematch:N when configured", function()
-      vim.opt.diffopt:remove(vim.tbl_filter(function(v)
+      remove_diffopt_entries(vim.tbl_filter(function(v)
         return v:match("^linematch:")
-      end, vim.opt.diffopt:get()))
+      end, get_diffopt_list()))
       config.setup({ diffopt = { linematch = 60 } })
 
       local view = View({ default_layout = {} })
       view_mod._test.apply_diffopt(view)
 
-      assert.are.equal(60, find_linematch(vim.opt.diffopt:get()))
+      assert.are.equal(60, find_linematch(get_diffopt_list()))
 
       view_mod._test.restore_diffopt(view)
-      assert.is_nil(find_linematch(vim.opt.diffopt:get()))
+      assert.is_nil(find_linematch(get_diffopt_list()))
     end)
 
     it("replaces an existing linematch:N entry", function()
-      vim.opt.diffopt:remove(vim.tbl_filter(function(v)
+      remove_diffopt_entries(vim.tbl_filter(function(v)
         return v:match("^linematch:")
-      end, vim.opt.diffopt:get()))
+      end, get_diffopt_list()))
       vim.opt.diffopt:append({ "linematch:30" })
       config.setup({ diffopt = { linematch = 60 } })
 
@@ -310,29 +340,29 @@ describe("diffview.scene.view", function()
       -- Only the configured value should remain (no duplicate).
       local matches = vim.tbl_filter(function(v)
         return v:match("^linematch:")
-      end, vim.opt.diffopt:get())
+      end, get_diffopt_list())
       assert.are.equal(1, #matches)
-      assert.are.equal(60, find_linematch(vim.opt.diffopt:get()))
+      assert.are.equal(60, find_linematch(get_diffopt_list()))
 
       -- Restoring brings back the pre-view value.
       view_mod._test.restore_diffopt(view)
-      assert.are.equal(30, find_linematch(vim.opt.diffopt:get()))
+      assert.are.equal(30, find_linematch(get_diffopt_list()))
     end)
 
     it("leaves linematch untouched when not configured", function()
-      vim.opt.diffopt:remove(vim.tbl_filter(function(v)
+      remove_diffopt_entries(vim.tbl_filter(function(v)
         return v:match("^linematch:")
-      end, vim.opt.diffopt:get()))
+      end, get_diffopt_list()))
       vim.opt.diffopt:append({ "linematch:45" })
       config.setup({ diffopt = { algorithm = "patience" } })
 
       local view = View({ default_layout = {} })
       view_mod._test.apply_diffopt(view)
 
-      assert.are.equal(45, find_linematch(vim.opt.diffopt:get()))
+      assert.are.equal(45, find_linematch(get_diffopt_list()))
 
       view_mod._test.restore_diffopt(view)
-      assert.are.equal(45, find_linematch(vim.opt.diffopt:get()))
+      assert.are.equal(45, find_linematch(get_diffopt_list()))
     end)
   end)
 
@@ -345,7 +375,7 @@ describe("diffview.scene.view", function()
 
     before_each(function()
       orig_config = vim.deepcopy(config.get_config())
-      orig_diffopt = vim.deepcopy(vim.opt.diffopt:get())
+      orig_diffopt = vim.deepcopy(get_diffopt_list())
     end)
 
     after_each(function()
@@ -354,28 +384,28 @@ describe("diffview.scene.view", function()
     end)
 
     it("does not strip iwhiteall/iwhiteeol when iwhite is configured", function()
-      vim.opt.diffopt:remove({ "iwhite", "iwhiteall", "iwhiteeol" })
+      remove_diffopt_entries({ "iwhite", "iwhiteall", "iwhiteeol" })
       vim.opt.diffopt:append({ "iwhiteall", "iwhiteeol" })
       config.setup({ diffopt = { iwhite = true } })
 
       local view = View({ default_layout = {} })
       view_mod._test.apply_diffopt(view)
 
-      local opts = vim.opt.diffopt:get()
+      local opts = get_diffopt_list()
       assert.is_true(vim.tbl_contains(opts, "iwhite"))
       assert.is_true(vim.tbl_contains(opts, "iwhiteall"))
       assert.is_true(vim.tbl_contains(opts, "iwhiteeol"))
     end)
 
     it("removes only the exact flag when disabled", function()
-      vim.opt.diffopt:remove({ "iwhite", "iwhiteall", "iwhiteeol" })
+      remove_diffopt_entries({ "iwhite", "iwhiteall", "iwhiteeol" })
       vim.opt.diffopt:append({ "iwhite", "iwhiteall", "iwhiteeol" })
       config.setup({ diffopt = { iwhite = false } })
 
       local view = View({ default_layout = {} })
       view_mod._test.apply_diffopt(view)
 
-      local opts = vim.opt.diffopt:get()
+      local opts = get_diffopt_list()
       assert.is_false(vim.tbl_contains(opts, "iwhite"))
       assert.is_true(vim.tbl_contains(opts, "iwhiteall"))
       assert.is_true(vim.tbl_contains(opts, "iwhiteeol"))
