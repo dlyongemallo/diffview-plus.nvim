@@ -214,6 +214,18 @@ function FileEntry:convert_layout(target_layout)
     }) --[[@as vcs.File ]]
   end
 
+  -- Snapshot the old layout's owned files before building the new one. Any
+  -- file the new layout doesn't adopt (e.g. the forced-rebuild b in the
+  -- substituted branch below, or a slot whose `get_file_for` returns nil
+  -- while the old layout still owned a file there, like
+  -- `Diff1Raw.get_file_for("b")` with `_b_substituted`) would otherwise be
+  -- orphaned: a loaded buffer on it would survive entry teardown with no
+  -- `FileEntry` path back to it. Deferring the destroy via `_extra_owned`
+  -- (rather than tearing down here) matches the lifecycle used by
+  -- `with_layout`'s `fallback_for_shared` path and avoids racing any
+  -- in-flight async work captured on the dropped File.
+  local old_owned = self.layout:owned_files()
+
   -- When substituting to Diff1Raw with the b-side rewritten to revs.a
   -- (status `D`), the previous layout's b-file carries the wrong rev; force
   -- a rebuild. Drop the unwindowed a-slot entirely, matching the
@@ -236,6 +248,22 @@ function FileEntry:convert_layout(target_layout)
     d = self.layout:get_file_for("d") or create_file(self.revs.d, "d"),
     b_substituted = b_substituted,
   })
+
+  -- Push every old-owned File the new layout doesn't own into `_extra_owned`
+  -- so `FileEntry:destroy` tears down its buffer. Using the new layout's
+  -- `owned_files` as the reuse set (rather than the raw `a_file`/`b_file`
+  -- locals) also catches cases where a slot is passed into the new
+  -- constructor but silently dropped by the subclass.
+  local kept = {}
+  for _, f in ipairs(self.layout:owned_files()) do
+    kept[f] = true
+  end
+  for _, f in ipairs(old_owned) do
+    if not kept[f] then
+      self._extra_owned[#self._extra_owned + 1] = f
+    end
+  end
+
   self:update_merge_context()
 end
 

@@ -57,6 +57,9 @@ describe("diffview.scene.file_entry", function()
           files = function()
             return {}
           end,
+          owned_files = function()
+            return {}
+          end,
         }
       end,
     })

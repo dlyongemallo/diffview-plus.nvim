@@ -317,6 +317,133 @@ describe("view.one_sided_layout", function()
     end)
   end)
 
+  -- `FileEntry:convert_layout` rebuilds slots via `create_file` whenever the
+  -- old layout's `get_file_for(sym)` returns nil. When that nil hides a file
+  -- the old layout actually owned (e.g. `Diff1Raw.get_file_for("b")` with
+  -- `_b_substituted`, or the forced-rebuild b in the substituted branch), the
+  -- old File is dropped from the layout graph; a buffer on it would outlive
+  -- the entry. The fix snapshots `old_owned` before reassigning `self.layout`
+  -- and funnels any file the new `owned_files()` doesn't cover into
+  -- `_extra_owned` so `FileEntry:destroy` can tear it down.
+  describe("FileEntry:convert_layout orphan cleanup", function()
+    local Diff2Ver = require("diffview.scene.layouts.diff_2_ver").Diff2Ver
+
+    it(
+      "re-substituting Diff1Raw on status D moves the old substituted b to _extra_owned",
+      function()
+        config.setup({ view = { one_sided_layout = "raw" } })
+        local entry = make_entry("D")
+        assert.equals(Diff1Raw, entry.layout.class)
+        assert.is_true(entry.layout._b_substituted)
+
+        local old_b = entry.layout.b.file
+        helpers.eq(0, #entry._extra_owned)
+
+        entry:convert_layout(Diff2Hor)
+
+        -- Re-substitution produced a fresh Diff1Raw with a new windowed b.
+        assert.equals(Diff1Raw, entry.layout.class)
+        assert.is_true(entry.layout._b_substituted)
+        assert.are_not.equal(old_b, entry.layout.b.file)
+
+        -- The previous substituted b is now parked for teardown on
+        -- `FileEntry:destroy`.
+        assert.is_true(vim.tbl_contains(entry._extra_owned, old_b))
+      end
+    )
+
+    it("destroying an entry tears down the orphaned substituted b", function()
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("D")
+      local old_b = entry.layout.b.file
+
+      local destroyed = false
+      old_b.destroy = function(_, _)
+        destroyed = true
+      end
+
+      entry:convert_layout(Diff2Hor)
+      entry:destroy()
+
+      assert.is_true(destroyed)
+    end)
+
+    it("cycling Diff1Raw back to Diff2 under default parks the substituted b", function()
+      -- Entry starts as substituted Diff1Raw (status D, raw). Flipping
+      -- the option to `"default"` disables re-substitution at cycle
+      -- time, so the ELSE branch rebuilds a natural b via `create_file`
+      -- (Diff1Raw.get_file_for("b") returns nil while _b_substituted).
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local entry = make_entry("D")
+      assert.is_true(entry.layout._b_substituted)
+      local old_b = entry.layout.b.file
+
+      config.setup({ view = { one_sided_layout = "default" } })
+      entry:convert_layout(Diff2Hor)
+
+      assert.equals(Diff2Hor, entry.layout.class)
+      assert.is_true(vim.tbl_contains(entry._extra_owned, old_b))
+    end)
+
+    it("Diff2 → Diff2 cycle with a reused b leaves _extra_owned empty", function()
+      config.setup({ view = { one_sided_layout = "default" } })
+      local entry = make_entry("M", { layout_class = Diff2Hor })
+      helpers.eq(0, #entry._extra_owned)
+
+      local old_a = entry.layout.a.file
+      local old_b = entry.layout.b.file
+
+      entry:convert_layout(Diff2Ver)
+
+      assert.equals(Diff2Ver, entry.layout.class)
+      helpers.eq(0, #entry._extra_owned)
+      -- Both windowed files are carried through by `get_file_for`.
+      assert.equals(old_a, entry.layout.a.file)
+      assert.equals(old_b, entry.layout.b.file)
+    end)
+
+    it("Diff1Inline → Diff2 cycle for a modified file leaves _extra_owned empty", function()
+      -- `Diff1Inline:get_file_for("a")` exposes the unwindowed a_file, so
+      -- the Diff2 target reuses it rather than minting a fresh one.
+      config.setup({ view = { one_sided_layout = "default" } })
+      local entry = make_entry("M", { layout_class = Diff1Inline })
+      local old_a = entry.layout.a_file
+      local old_b = entry.layout.b.file
+
+      entry:convert_layout(Diff2Hor)
+
+      assert.equals(Diff2Hor, entry.layout.class)
+      helpers.eq(0, #entry._extra_owned)
+      assert.equals(old_a, entry.layout.a.file)
+      assert.equals(old_b, entry.layout.b.file)
+    end)
+
+    it("pinned-layout cycle keeps the view-owned shared b out of _extra_owned", function()
+      -- The pinned b is listed in `shared_symbols`, so `Layout:owned_files`
+      -- skips it in both old and new layouts: the view owns it. The fix
+      -- must not drag it through `_extra_owned` and hand its teardown back
+      -- to the entry.
+      config.setup({ view = { one_sided_layout = "raw" } })
+      local shared = {
+        path = "foo.txt",
+        absolute_path = vim.fn.tempname() .. "-not-used",
+      } --[[@as vcs.File ]]
+      local entry = make_entry("M", {
+        layout_class = Diff2HorPinned,
+        revs = { a = commit_rev(), b = local_rev() },
+        pinned_b_file = shared,
+      })
+      assert.equals(shared, entry.layout.b.file)
+      helpers.eq(0, #entry._extra_owned)
+
+      entry:convert_layout(Diff2VerPinned)
+
+      assert.equals(Diff2VerPinned, entry.layout.class)
+      assert.equals(shared, entry.layout.b.file)
+      assert.is_false(vim.tbl_contains(entry._extra_owned, shared))
+    end)
+  end)
+
   describe("Diff1Inline old-side binary gating", function()
     -- Minimal `self` for `_load_old_lines`: an a-side file plus a b-side
     -- window. The mock adapter records each `is_binary` probe.
