@@ -2543,118 +2543,125 @@ describe("diffview.scene.connector_ribbons", function()
 
         -- Shared buffer displayed in two differently-sized wrapped panes (3-way layout)
         -- computes independent final-row gap underlines per window with no cross-leakage.
-        local multi_tab, multi_pivot = open_scratch_tab()
-        local shared_anchor = string.rep("x", 81)
-        local shared_buf = make_buf({ shared_anchor, "plain" })
-        local mid_buf = make_buf({ shared_anchor, "inserted", "plain" })
-        local mlayout = Diff3Hor({
-          a = {
-            is_valid = function()
-              return false
-            end,
-          },
-          b = {
-            is_valid = function()
-              return false
-            end,
-          },
-          c = {
-            is_valid = function()
-              return false
-            end,
-          },
-        })
-        mlayout.open_files = noop_async
-        mlayout:create(multi_pivot)
-        api.nvim_win_set_buf(mlayout.a.id, shared_buf)
-        api.nvim_win_set_buf(mlayout.b.id, mid_buf)
-        api.nvim_win_set_buf(mlayout.c.id, shared_buf)
-        mlayout.a.is_nulled = function()
-          return false
-        end
-        mlayout.b.is_nulled = function()
-          return false
-        end
-        mlayout.c.is_nulled = function()
-          return false
-        end
-        for _, wid in ipairs({ mlayout.a.id, mlayout.b.id, mlayout.c.id }) do
-          vim.wo[wid].wrap = true
-          vim.wo[wid].number = false
-          vim.wo[wid].signcolumn = "no"
-        end
-        api.nvim_win_set_width(mlayout.a.id, 20)
-        api.nvim_win_set_width(mlayout.c.id, 30)
-        vim.cmd("redraw!")
+        -- This path exercises the per-window namespace API; on Neovim 0.10 (no
+        -- `nvim_win_add_ns`/`nvim__ns_set`), `_render_gutter` deliberately skips
+        -- window-dependent wrapped underlines on shared buffers rather than
+        -- misprojecting across panes, so the per-window assertions below cannot hold.
+        local win_scope_supported = api.nvim_win_add_ns ~= nil or api["nvim__ns_set"] ~= nil
+        if win_scope_supported then
+          local multi_tab, multi_pivot = open_scratch_tab()
+          local shared_anchor = string.rep("x", 81)
+          local shared_buf = make_buf({ shared_anchor, "plain" })
+          local mid_buf = make_buf({ shared_anchor, "inserted", "plain" })
+          local mlayout = Diff3Hor({
+            a = {
+              is_valid = function()
+                return false
+              end,
+            },
+            b = {
+              is_valid = function()
+                return false
+              end,
+            },
+            c = {
+              is_valid = function()
+                return false
+              end,
+            },
+          })
+          mlayout.open_files = noop_async
+          mlayout:create(multi_pivot)
+          api.nvim_win_set_buf(mlayout.a.id, shared_buf)
+          api.nvim_win_set_buf(mlayout.b.id, mid_buf)
+          api.nvim_win_set_buf(mlayout.c.id, shared_buf)
+          mlayout.a.is_nulled = function()
+            return false
+          end
+          mlayout.b.is_nulled = function()
+            return false
+          end
+          mlayout.c.is_nulled = function()
+            return false
+          end
+          for _, wid in ipairs({ mlayout.a.id, mlayout.b.id, mlayout.c.id }) do
+            vim.wo[wid].wrap = true
+            vim.wo[wid].number = false
+            vim.wo[wid].signcolumn = "no"
+          end
+          api.nvim_win_set_width(mlayout.a.id, 20)
+          api.nvim_win_set_width(mlayout.c.id, 30)
+          vim.cmd("redraw!")
 
-        mlayout.ribbons:invalidate()
-        mlayout.ribbons:render()
-        -- Headless Neovim needs a second `redraw!` after a ribbon render that
-        -- opens or repositions float overlays before `screenpos`/`screenattr`
-        -- reflect the composited frame; a single `redraw!` paints the pre-float
-        -- layout and leaves the overlay cells unread.
-        vim.cmd("redraw!")
-        vim.cmd("redraw!")
+          mlayout.ribbons:invalidate()
+          mlayout.ribbons:render()
+          -- Headless Neovim needs a second `redraw!` after a ribbon render that
+          -- opens or repositions float overlays before `screenpos`/`screenattr`
+          -- reflect the composited frame; a single `redraw!` paints the pre-float
+          -- layout and leaves the overlay cells unread.
+          vim.cmd("redraw!")
+          vim.cmd("redraw!")
 
-        -- Pane `a` (width 20 -> 5 rows, final row starts at byte 80) keeps col 61 plain and col 81 underlined.
-        local a_plain = vim.fn.screenpos(mlayout.a.id, 2, 1)
-        local a_c61 = vim.fn.screenpos(mlayout.a.id, 1, 61)
-        local a_c81 = vim.fn.screenpos(mlayout.a.id, 1, 81)
-        eq(vim.fn.screenattr(a_plain.row, a_plain.col), vim.fn.screenattr(a_c61.row, a_c61.col))
-        assert.are_not.equal(
-          vim.fn.screenattr(a_plain.row, a_plain.col),
-          vim.fn.screenattr(a_c81.row, a_c81.col)
-        )
+          -- Pane `a` (width 20 -> 5 rows, final row starts at byte 80) keeps col 61 plain and col 81 underlined.
+          local a_plain = vim.fn.screenpos(mlayout.a.id, 2, 1)
+          local a_c61 = vim.fn.screenpos(mlayout.a.id, 1, 61)
+          local a_c81 = vim.fn.screenpos(mlayout.a.id, 1, 81)
+          eq(vim.fn.screenattr(a_plain.row, a_plain.col), vim.fn.screenattr(a_c61.row, a_c61.col))
+          assert.are_not.equal(
+            vim.fn.screenattr(a_plain.row, a_plain.col),
+            vim.fn.screenattr(a_c81.row, a_c81.col)
+          )
 
-        -- Pane `c` (width 30 -> 3 rows, final row starts at byte 60) keeps col 31 plain and col 61 underlined.
-        local c_plain = vim.fn.screenpos(mlayout.c.id, 2, 1)
-        local c_c31 = vim.fn.screenpos(mlayout.c.id, 1, 31)
-        local c_c61 = vim.fn.screenpos(mlayout.c.id, 1, 61)
-        eq(vim.fn.screenattr(c_plain.row, c_plain.col), vim.fn.screenattr(c_c31.row, c_c31.col))
-        assert.are_not.equal(
-          vim.fn.screenattr(c_plain.row, c_plain.col),
-          vim.fn.screenattr(c_c61.row, c_c61.col)
-        )
+          -- Pane `c` (width 30 -> 3 rows, final row starts at byte 60) keeps col 31 plain and col 61 underlined.
+          local c_plain = vim.fn.screenpos(mlayout.c.id, 2, 1)
+          local c_c31 = vim.fn.screenpos(mlayout.c.id, 1, 31)
+          local c_c61 = vim.fn.screenpos(mlayout.c.id, 1, 61)
+          eq(vim.fn.screenattr(c_plain.row, c_plain.col), vim.fn.screenattr(c_c31.row, c_c31.col))
+          assert.are_not.equal(
+            vim.fn.screenattr(c_plain.row, c_plain.col),
+            vim.fn.screenattr(c_c61.row, c_c61.col)
+          )
 
-        -- Switching pane `c` away from `shared_buf` retires its per-window
-        -- namespace and must clear all extmarks from `shared_buf` so marks never
-        -- leak into unrelated windows displaying `shared_buf`.
-        local c_win_ns = mlayout.ribbons._gutter_win_ns[mlayout.c.id]
-        assert.is_not_nil(c_win_ns)
-        local other_buf = make_buf({ shared_anchor, "plain" })
-        api.nvim_win_set_buf(mlayout.c.id, other_buf)
-        mlayout.ribbons:invalidate()
-        mlayout.ribbons:render()
-        assert.is_nil(mlayout.ribbons._gutter_win_ns[mlayout.c.id])
-        eq(0, #api.nvim_buf_get_extmarks(shared_buf, c_win_ns, 0, -1, {}))
+          -- Switching pane `c` away from `shared_buf` retires its per-window
+          -- namespace and must clear all extmarks from `shared_buf` so marks never
+          -- leak into unrelated windows displaying `shared_buf`.
+          local c_win_ns = mlayout.ribbons._gutter_win_ns[mlayout.c.id]
+          assert.is_not_nil(c_win_ns)
+          local other_buf = make_buf({ shared_anchor, "plain" })
+          api.nvim_win_set_buf(mlayout.c.id, other_buf)
+          mlayout.ribbons:invalidate()
+          mlayout.ribbons:render()
+          assert.is_nil(mlayout.ribbons._gutter_win_ns[mlayout.c.id])
+          eq(0, #api.nvim_buf_get_extmarks(shared_buf, c_win_ns, 0, -1, {}))
 
-        -- Wrapped anchor whose trailing `listchars=eol:$` overflows onto a final
-        -- empty display row underlines only that overflow row, leaving row 1 plain.
-        local eol_buf = make_buf({ string.rep("z", 20), "plain" })
-        local eol_mid = make_buf({ string.rep("z", 20), "inserted", "plain" })
-        api.nvim_win_set_buf(mlayout.a.id, eol_buf)
-        api.nvim_win_set_buf(mlayout.b.id, eol_mid)
-        api.nvim_win_set_buf(mlayout.c.id, eol_mid)
-        vim.wo[mlayout.a.id].list = true
-        vim.wo[mlayout.a.id].listchars = "eol:$"
-        api.nvim_win_set_width(mlayout.a.id, 20)
-        vim.cmd("redraw!")
-        mlayout.ribbons:invalidate()
-        mlayout.ribbons:render()
-        vim.cmd("redraw!")
-        local eol_plain = vim.fn.screenpos(mlayout.a.id, 2, 1)
-        local eol_r1 = vim.fn.screenpos(mlayout.a.id, 1, 1)
-        eq(
-          vim.fn.screenattr(eol_plain.row, eol_plain.col),
-          vim.fn.screenattr(eol_r1.row, eol_r1.col)
-        )
-        assert.are_not.equal(
-          vim.fn.screenattr(eol_plain.row, eol_plain.col),
-          vim.fn.screenattr(eol_r1.row + 1, eol_r1.col)
-        )
+          -- Wrapped anchor whose trailing `listchars=eol:$` overflows onto a final
+          -- empty display row underlines only that overflow row, leaving row 1 plain.
+          local eol_buf = make_buf({ string.rep("z", 20), "plain" })
+          local eol_mid = make_buf({ string.rep("z", 20), "inserted", "plain" })
+          api.nvim_win_set_buf(mlayout.a.id, eol_buf)
+          api.nvim_win_set_buf(mlayout.b.id, eol_mid)
+          api.nvim_win_set_buf(mlayout.c.id, eol_mid)
+          vim.wo[mlayout.a.id].list = true
+          vim.wo[mlayout.a.id].listchars = "eol:$"
+          api.nvim_win_set_width(mlayout.a.id, 20)
+          vim.cmd("redraw!")
+          mlayout.ribbons:invalidate()
+          mlayout.ribbons:render()
+          vim.cmd("redraw!")
+          local eol_plain = vim.fn.screenpos(mlayout.a.id, 2, 1)
+          local eol_r1 = vim.fn.screenpos(mlayout.a.id, 1, 1)
+          eq(
+            vim.fn.screenattr(eol_plain.row, eol_plain.col),
+            vim.fn.screenattr(eol_r1.row, eol_r1.col)
+          )
+          assert.are_not.equal(
+            vim.fn.screenattr(eol_plain.row, eol_plain.col),
+            vim.fn.screenattr(eol_r1.row + 1, eol_r1.col)
+          )
 
-        mlayout:destroy()
-        close_tab(multi_tab)
+          mlayout:destroy()
+          close_tab(multi_tab)
+        end -- if win_scope_supported
 
         layout:destroy()
         eq(0, #api.nvim_buf_get_extmarks(buf_a, ns, 0, -1, {}))
