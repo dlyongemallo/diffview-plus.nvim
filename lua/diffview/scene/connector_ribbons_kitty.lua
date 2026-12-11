@@ -680,6 +680,10 @@ local function refresh_tmux_client()
     if rgen ~= tmux_refresh_gen then
       return
     end
+    -- Advance the generation so a late timer or subprocess callback for this
+    -- refresh cannot run `apply_fn` twice (e.g., a queued `vim.system`
+    -- callback firing after the timeout path already downgraded).
+    tmux_refresh_gen = tmux_refresh_gen + 1
     cleanup_tmux_refresh_handles()
     tmux_refresh_inflight = false
     if gen ~= probe_generation or not in_tmux_env then
