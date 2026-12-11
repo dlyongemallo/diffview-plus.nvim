@@ -118,7 +118,10 @@ function FileHistoryPanel:open()
     vim.cmd("wincmd =")
   end
   if self.cur_item[2] then
-    self:highlight_item(self.cur_item[2])
+    -- Layout-swap rebuild (e.g., `M -> A`) re-enters `open` while the user
+    -- may have folded `cur_item`'s entry with `h`. Preserve that fold here;
+    -- user navigation (`]c`, `select_next_entry`, etc.) still auto-reveals.
+    self:highlight_item(self.cur_item[2], { preserve_folds = true })
   end
 end
 
@@ -684,10 +687,18 @@ function FileHistoryPanel:next_file()
 end
 
 ---@param item LogEntry|FileEntry
-function FileHistoryPanel:highlight_item(item)
+---@param opts? { preserve_folds?: boolean } When `preserve_folds` is set and
+---`item` is a FileEntry inside a folded LogEntry, park the cursor on the
+---entry row instead of expanding the entry. Used by rebuild paths (e.g.,
+---`open()` during a layout swap) so an implicit re-highlight does not undo
+---an explicit `h`. Default false: user-initiated navigation (`]c`,
+---`select_next_entry`, etc.) retains the auto-reveal behaviour.
+function FileHistoryPanel:highlight_item(item, opts)
   if not (self:is_open() and self:buf_loaded()) then
     return
   end
+
+  opts = opts or {}
 
   local target_row
   if item:instanceof(LogEntry.__get()) then
@@ -704,7 +715,7 @@ function FileHistoryPanel:highlight_item(item)
       local i = utils.vec_indexof(entry.files --[[@as FileEntry[] ]], item)
 
       if i ~= -1 then
-        if self.single_file then
+        if self.single_file or (opts.preserve_folds and entry.folded) then
           target_row = comp_struct.comp.lstart + 1
         else
           if entry.folded then
