@@ -828,3 +828,144 @@ describe("file_history state preservation", function()
     eq("c.txt", panel.cur_item[2].path)
   end)
 end)
+
+describe("highlight_item preserve_folds", function()
+  local FileHistoryPanel =
+    require("diffview.scene.views.file_history.file_history_panel").FileHistoryPanel
+
+  ---Build a panel stub whose `highlight_item` records cursor placements.
+  ---`lstart` is fixed at 5 (0-based), so the entry row = 6 and file rows = 6 + i.
+  ---Patches `vim.api.nvim_win_set_cursor` with exception-safe restore via the
+  ---returned `teardown`, which both the happy path and any propagating error
+  ---must call.
+  ---@param entry table
+  ---@param opts? { expect_fold_change?: boolean }  When unset (the default),
+  ---`render`/`redraw` trap as regressions.
+  ---@return table panel
+  ---@return table[] calls  `{ win, pos }` records of `nvim_win_set_cursor`.
+  ---@return table item  the FileEntry stub to highlight.
+  ---@return function teardown  restores `nvim_win_set_cursor`.
+  local function recording_panel(entry, opts)
+    opts = opts or {}
+    local item = vim.tbl_extend("force", fh_file("a.txt"), {
+      instanceof = function()
+        return false
+      end,
+    })
+    entry.files = { item }
+
+    local calls = {}
+    local panel = setmetatable({
+      single_file = false,
+      entries = { entry },
+      components = {
+        log = {
+          entries = {
+            { comp = { context = entry, lstart = 5 } },
+          },
+        },
+      },
+      is_open = function()
+        return true
+      end,
+      buf_loaded = function()
+        return true
+      end,
+      cursor_winids = function()
+        return { vim.api.nvim_get_current_win() }
+      end,
+      render = function()
+        if not opts.expect_fold_change then
+          error("render() must not run when the entry stays folded")
+        end
+      end,
+      redraw = function()
+        if not opts.expect_fold_change then
+          error("redraw() must not run when the entry stays folded")
+        end
+      end,
+    }, { __index = FileHistoryPanel })
+
+    local orig = vim.api.nvim_win_set_cursor
+    vim.api.nvim_win_set_cursor = function(win, pos)
+      calls[#calls + 1] = { win = win, pos = pos }
+    end
+
+    local teardown = function()
+      vim.api.nvim_win_set_cursor = orig
+    end
+
+    return panel, calls, item, teardown
+  end
+
+  ---Run `body` with the patched panel; always restore the global, then
+  ---rethrow if `body` raised. Mirrors `panel_spec.lua:1082` and
+  ---`pin_local_spec.lua:982`.
+  ---@param panel table
+  ---@param teardown function
+  ---@param body fun(panel: table)
+  local function with_panel(panel, teardown, body)
+    local ok, err = pcall(body, panel)
+    teardown()
+    if not ok then
+      error(err)
+    end
+  end
+
+  it("preserve_folds parks on the entry row without expanding", function()
+    local entry = fh_entry("aaa", true, {})
+    local panel, calls, item, teardown = recording_panel(entry)
+
+    with_panel(panel, teardown, function(p)
+      p:highlight_item(item, { preserve_folds = true })
+    end)
+
+    -- Entry stays collapsed and the cursor lands on the entry row (lstart 5
+    -- -> row 6), not on the file row.
+    eq(true, entry.folded)
+    eq(1, #calls)
+    eq(6, calls[1].pos[1])
+  end)
+
+  it("default (no opts) still expands and lands on the file row", function()
+    local entry = fh_entry("aaa", true, {})
+    local panel, calls, item, teardown = recording_panel(entry, { expect_fold_change = true })
+
+    with_panel(panel, teardown, function(p)
+      p:highlight_item(item)
+    end)
+
+    -- Preserves the pre-PR behaviour for user navigation callers.
+    eq(false, entry.folded)
+    eq(1, #calls)
+    eq(7, calls[1].pos[1])
+  end)
+
+  it("preserve_folds lands on the file row when the entry is already open", function()
+    local entry = fh_entry("aaa", false, {})
+    local panel, calls, item, teardown = recording_panel(entry)
+
+    with_panel(panel, teardown, function(p)
+      p:highlight_item(item, { preserve_folds = true })
+    end)
+
+    -- First file of the entry: lstart 5 + i 1 + 1 = row 7.
+    eq(false, entry.folded)
+    eq(1, #calls)
+    eq(7, calls[1].pos[1])
+  end)
+
+  it("preserve_folds keeps single_file behaviour unchanged", function()
+    local entry = fh_entry("aaa", true, {})
+    local panel, calls, item, teardown = recording_panel(entry)
+    panel.single_file = true
+
+    with_panel(panel, teardown, function(p)
+      p:highlight_item(item, { preserve_folds = true })
+    end)
+
+    -- single_file mode: row = lstart + 1 regardless of fold state.
+    eq(1, #calls)
+    eq(6, calls[1].pos[1])
+  end)
+end)
