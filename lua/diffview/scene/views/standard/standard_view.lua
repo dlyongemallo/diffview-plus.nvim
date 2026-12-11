@@ -520,10 +520,12 @@ end
 function StandardView:_stage_layout(layout)
   local staged = self.layouts[layout.class]
   if staged then
+    staged.ribbons_enabled = self._connector_ribbons_enabled
     return staged
   end
 
   staged = layout:clone()
+  staged.ribbons_enabled = self._connector_ribbons_enabled
   self.layouts[layout.class] = staged
 
   staged.pivot_producer = function()
@@ -659,6 +661,14 @@ StandardView.use_entry = async.void(function(self, entry, is_cancelled)
     new_layout.emitter = entry.layout.emitter
     self._staged_layout = new_layout
 
+    -- Capture the outgoing layout's ribbons (if any) so we can suspend their
+    -- autocmd-driven refreshes while `sync_diffopt` juggles `'diffopt'` for
+    -- the incoming layout. Without this, restoring `filler`/`linematch:*`
+    -- for a non-ribbon incoming layout fires `OptionSet` on the still-live
+    -- outgoing instance, schedules a render, and emits a spurious filler
+    -- warning before `old_layout:destroy()` tears the instance down.
+    local old_ribbons = old_layout and old_layout.ribbons or nil
+
     -- Guard the staging phase: if `use_entry` or `create` errors
     -- part-way through, any windows `create_wins` already made would
     -- linger as orphans and the half-built `new_layout` would stay in
@@ -691,12 +701,22 @@ StandardView.use_entry = async.void(function(self, entry, is_cancelled)
         self.cur_entry = old_entry
       end
       self:sync_diffopt(self.cur_layout)
+      -- Revert the suspend from below so the outgoing layout keeps responding
+      -- to `OptionSet`/`WinScrolled` after the swap aborts. Only resume when
+      -- the layout still owns the same ribbon instance (not replaced by a
+      -- concurrent `set_ribbons_enabled`/destroy).
+      if old_ribbons and old_layout and old_layout.ribbons == old_ribbons then
+        old_ribbons:resume()
+      end
     end
 
     -- Apply the incoming layout's `'diffopt'` overrides (e.g., stripping
     -- `filler` when swapping from `diff1_inline`/`diff1_raw`/`diff2_vertical`
     -- into a horizontal ribbon layout) before `new_layout:create()` opens diff
     -- buffers and renders ribbons.
+    if old_ribbons then
+      old_ribbons:suspend()
+    end
     self:sync_diffopt(new_layout)
 
     -- Check between `use_entry` and `create`. `Layout.use_entry` on a

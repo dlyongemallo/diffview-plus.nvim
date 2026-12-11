@@ -143,10 +143,11 @@ DEFAULT CONFIG                                  *diffview.defaults*
       -- diff panes (`diff2_horizontal*`, `diff3_horizontal`, `diff3_mixed`,
       -- `diff4_mixed`). Temporarily strips `filler` and any `linematch:*`
       -- entries from the global `'diffopt'` while a ribbon layout is active
-      -- (restored on tab leave/close).
+      -- (restored on tab leave/close). Experimental: defaults and the set
+      -- of supported `style` values may still change.
       connector_ribbons = {
         enabled = false,
-        style = "halfblock",  -- "halfblock" or "sextant".
+        style = "halfblock",  -- "halfblock", "sextant", "wedge", "kitty", or "auto".
         width = 3,            -- Total width in columns (1 to 12).
       },
     },

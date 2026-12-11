@@ -104,6 +104,7 @@ local pl = lazy.access(utils, "path") --[[@as PathLib ]]
 ---@field refresh_files fun(opts?: DiffviewRefreshFilesOpts)
 ---@field scroll_view fun(distance: number): fun()
 ---@field set_layout fun(layout_name: LayoutName): fun()
+---@field toggle_connector_ribbons fun()
 ---@field view_windo fun(cmd: string|fun(layout_name: string, symbol: string)): fun()
 local M = setmetatable({}, {
   __index = function(_, k)
@@ -1136,6 +1137,16 @@ function M.set_layout(layout_name)
       end
     end
   end
+end
+
+---Toggle connector ribbons live on the current view, updating divider slots
+---and `'diffopt'` (`filler`) immediately without closing or reopening Diffview.
+function M.toggle_connector_ribbons()
+  local view = lib.get_current_view()
+  if not (view and view.toggle_connector_ribbons) then
+    return
+  end
+  view:toggle_connector_ribbons()
 end
 
 ---@class DiffviewRefreshFilesOpts
