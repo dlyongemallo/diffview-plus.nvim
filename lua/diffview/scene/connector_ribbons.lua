@@ -1732,18 +1732,19 @@ function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
               local gcol = gap_cols[lnum]
               local line_hl = gcol ~= nil and get_gap_line_hl_group(m.gap) or nil
               local num_hl = get_gutter_hl_group(m.color, gcol == 0 and m.gap or nil)
+              -- Ranged `number_hl_group` includes `end_row`, even at column 0.
+              if num_hl then
+                api.nvim_buf_set_extmark(buf, ns, lnum - 1, 0, {
+                  number_hl_group = num_hl,
+                  priority = 90,
+                })
+              end
               if line_hl then
                 api.nvim_buf_set_extmark(buf, ns, lnum - 1, gcol, {
-                  number_hl_group = num_hl,
                   end_row = lnum,
                   end_col = 0,
                   hl_group = line_hl,
                   hl_eol = true,
-                  priority = 90,
-                })
-              elseif num_hl then
-                api.nvim_buf_set_extmark(buf, ns, lnum - 1, 0, {
-                  number_hl_group = num_hl,
                   priority = 90,
                 })
               end
@@ -1852,18 +1853,19 @@ function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
           local gcol = gap_cols[lnum]
           local line_hl = gcol ~= nil and get_gap_line_hl_group(m.gap) or nil
           local num_hl = get_gutter_hl_group(m.color, gcol == 0 and m.gap or nil)
+          -- Ranged `number_hl_group` includes `end_row`, even at column 0.
+          if num_hl then
+            api.nvim_buf_set_extmark(buf, self._gutter_ns, lnum - 1, 0, {
+              number_hl_group = num_hl,
+              priority = 90,
+            })
+          end
           if line_hl then
             api.nvim_buf_set_extmark(buf, self._gutter_ns, lnum - 1, gcol, {
-              number_hl_group = num_hl,
               end_row = lnum,
               end_col = 0,
               hl_group = line_hl,
               hl_eol = true,
-              priority = 90,
-            })
-          elseif num_hl then
-            api.nvim_buf_set_extmark(buf, self._gutter_ns, lnum - 1, 0, {
-              number_hl_group = num_hl,
               priority = 90,
             })
           end

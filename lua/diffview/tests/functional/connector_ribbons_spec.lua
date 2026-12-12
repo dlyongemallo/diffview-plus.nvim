@@ -2171,20 +2171,23 @@ describe("diffview.scene.connector_ribbons", function()
 
         -- `buf_a` lines 2 (`change`) and 3 (`delete`) get gutter tints, plus line 4
         -- (`tail`) gets a 0-line gap underline anchoring the EOF addition `added`.
-        eq(3, #marks_a)
+        eq(4, #marks_a)
         eq(1, marks_a[1][2]) -- 0-indexed row 1 (line 2)
         assert.is_truthy(marks_a[1][4].number_hl_group:match("^DiffviewRibbonGutter_"))
         eq(2, marks_a[2][2]) -- 0-indexed row 2 (line 3)
         assert.is_truthy(marks_a[2][4].number_hl_group:match("^DiffviewRibbonGutter_"))
         eq(3, marks_a[3][2]) -- 0-indexed row 3 (line 4, gap anchor)
-        assert.is_truthy(marks_a[3][4].hl_group:match("^DiffviewRibbonGap_"))
-        assert.is_true(marks_a[3][4].hl_eol)
+        assert.is_truthy(marks_a[3][4].number_hl_group:match("^DiffviewRibbonGutter_"))
+        eq(3, marks_a[4][2])
+        assert.is_truthy(marks_a[4][4].hl_group:match("^DiffviewRibbonGap_"))
+        assert.is_true(marks_a[4][4].hl_eol)
 
-        -- `buf_b` lines 2 (`change`) and 4 (`add`) get gutter extmarks.
-        eq(2, #marks_b)
+        -- `buf_b` line 2 combines a change tint and deletion anchor; line 4 gets an add tint.
+        eq(3, #marks_b)
         eq(1, marks_b[1][2])
-        eq(3, marks_b[2][2])
-        assert.is_truthy(marks_b[2][4].number_hl_group:match("^DiffviewRibbonGutter_"))
+        eq(1, marks_b[2][2])
+        eq(3, marks_b[3][2])
+        assert.is_truthy(marks_b[3][4].number_hl_group:match("^DiffviewRibbonGutter_"))
 
         -- Unchanged line 1 has no gutter extmark.
         eq(0, #api.nvim_buf_get_extmarks(buf_a, ns, { 0, 0 }, { 0, -1 }, {}))
@@ -2394,10 +2397,12 @@ describe("diffview.scene.connector_ribbons", function()
         local marks_b = api.nvim_buf_get_extmarks(buf_b, ns, 0, -1, { details = true })
         local by_row_a, by_row_b = {}, {}
         for _, m in ipairs(marks_a) do
-          by_row_a[m[2] + 1] = m[4]
+          local row = m[2] + 1
+          by_row_a[row] = vim.tbl_extend("force", by_row_a[row] or {}, m[4])
         end
         for _, m in ipairs(marks_b) do
-          by_row_b[m[2] + 1] = m[4]
+          local row = m[2] + 1
+          by_row_b[row] = vim.tbl_extend("force", by_row_b[row] or {}, m[4])
         end
 
         -- Left line 1 (`a1`) anchors pure addition `new_add` with a composable green double underline.
@@ -2428,6 +2433,39 @@ describe("diffview.scene.connector_ribbons", function()
         eq(0x1f2f4a, combo_num_hl.bg)
         assert.is_true(combo_num_hl.underdouble)
         eq(0x4a1f1f, combo_num_hl.sp)
+
+        -- Anchor underlines and combined tints must stop before the next line's gutter.
+        local saved_winopts = {}
+        for _, win in ipairs({ layout.a.id, layout.b.id }) do
+          saved_winopts[win] = {}
+          for _, opt in ipairs({
+            "number",
+            "relativenumber",
+            "signcolumn",
+            "cursorline",
+            "cursorcolumn",
+          }) do
+            saved_winopts[win][opt] = vim.wo[win][opt]
+          end
+          vim.wo[win].number = true
+          vim.wo[win].relativenumber = true
+          vim.wo[win].signcolumn = "yes"
+          vim.wo[win].cursorline = false
+          vim.wo[win].cursorcolumn = false
+        end
+        vim.cmd("redraw!")
+        local function number_attr(win, lnum)
+          local pos = vim.fn.screenpos(win, lnum, 1)
+          return vim.fn.screenattr(pos.row, pos.col - 2)
+        end
+        eq(number_attr(layout.a.id, 4), number_attr(layout.a.id, 2))
+        eq(number_attr(layout.b.id, 4), number_attr(layout.b.id, 6))
+        assert.are_not.equal(number_attr(layout.b.id, 4), number_attr(layout.b.id, 5))
+        for win, opts in pairs(saved_winopts) do
+          for opt, value in pairs(opts) do
+            vim.wo[win][opt] = value
+          end
+        end
 
         -- Composable gap underline preserves lower-priority `line_hl_group` backgrounds
         -- (e.g., breakpoint or GitSigns line highlights) instead of clobbering them.
@@ -2551,8 +2589,8 @@ describe("diffview.scene.connector_ribbons", function()
         if win_scope_supported then
           local multi_tab, multi_pivot = open_scratch_tab()
           local shared_anchor = string.rep("x", 81)
-          local shared_buf = make_buf({ shared_anchor, "plain" })
-          local mid_buf = make_buf({ shared_anchor, "inserted", "plain" })
+          local shared_buf = make_buf({ shared_anchor, "plain", "reference" })
+          local mid_buf = make_buf({ shared_anchor, "inserted", "plain", "reference" })
           local mlayout = Diff3Hor({
             a = {
               is_valid = function()
@@ -2621,6 +2659,45 @@ describe("diffview.scene.connector_ribbons", function()
             vim.fn.screenattr(c_plain.row, c_plain.col),
             vim.fn.screenattr(c_c61.row, c_c61.col)
           )
+
+          -- Per-window namespaces also keep empty and non-empty anchors off the next gutter.
+          for _, win in ipairs({ mlayout.a.id, mlayout.c.id }) do
+            vim.wo[win].wrap = false
+            vim.wo[win].number = true
+            vim.wo[win].relativenumber = false
+            vim.wo[win].signcolumn = "yes"
+            vim.wo[win].cursorline = false
+            vim.wo[win].cursorcolumn = false
+          end
+          for _, anchor in ipairs({ shared_anchor, "" }) do
+            api.nvim_buf_set_lines(shared_buf, 0, -1, false, { anchor, "plain", "reference" })
+            api.nvim_buf_set_lines(
+              mid_buf,
+              0,
+              -1,
+              false,
+              { anchor, "inserted", "plain", "reference" }
+            )
+            mlayout.ribbons:invalidate()
+            mlayout.ribbons:render()
+            vim.cmd("redraw!")
+            vim.cmd("redraw!")
+            for _, win in ipairs({ mlayout.a.id, mlayout.c.id }) do
+              eq(number_attr(win, 3), number_attr(win, 2))
+              assert.are_not.equal(number_attr(win, 3), number_attr(win, 1))
+              local pos = vim.fn.screenpos(win, 1, 1)
+              local plain = vim.fn.screenpos(win, 2, 1)
+              assert.are_not.equal(
+                vim.fn.screenattr(plain.row, plain.col),
+                vim.fn.screenattr(pos.row, pos.col)
+              )
+            end
+          end
+          for _, win in ipairs({ mlayout.a.id, mlayout.c.id }) do
+            vim.wo[win].wrap = true
+            vim.wo[win].number = false
+            vim.wo[win].signcolumn = "no"
+          end
 
           -- Switching pane `c` away from `shared_buf` retires its per-window
           -- namespace and must clear all extmarks from `shared_buf` so marks never
