@@ -349,9 +349,9 @@ end
 ---Create a temporary adapter to get relevant completions
 ---@return VCSAdapter?
 function M.get_adapter()
-  local cfile = pl:vim_expand("%")
+  local cfile = pl:convert(api.nvim_buf_get_name(0))
   local top_indicators =
-    utils.vec_join(vim.bo.buftype == "" and pl:absolute(cfile) or nil, pl:realpath("."))
+    utils.vec_join(vim.bo.buftype == "" and cfile ~= "" and cfile or nil, pl:realpath("."))
 
   local err, adapter = vcs.get_adapter({ top_indicators = top_indicators })
 
