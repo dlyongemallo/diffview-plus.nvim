@@ -262,19 +262,20 @@ Window.open_file = async.void(function(self, is_cancelled)
   vim.wo[self.id].winfixbuf = conf.view.winfixbuf
 
   local view = lib.get_current_view()
-  local disable_diagnostics = false
+  local view_conf
 
   if self.file.kind == "conflicting" then
-    disable_diagnostics = conf.view.merge_tool.disable_diagnostics
+    view_conf = conf.view.merge_tool
   elseif view and FileHistoryView.__get():ancestorof(view) then
-    disable_diagnostics = conf.view.file_history.disable_diagnostics
+    view_conf = conf.view.file_history
   else
-    disable_diagnostics = conf.view.default.disable_diagnostics
+    view_conf = conf.view.default
   end
 
   self.file:attach_buffer(false, {
     keymaps = config.get_layout_keymaps(self.parent),
-    disable_diagnostics = disable_diagnostics,
+    disable_diagnostics = view_conf.disable_diagnostics,
+    disable_codelens = view_conf.disable_codelens,
     saved_keymaps = {},
   })
 

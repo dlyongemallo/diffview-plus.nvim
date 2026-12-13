@@ -341,6 +341,7 @@ M.defaults = {
     ---@class DiffviewStandardViewTypeConfig
     ---@field layout DiffviewStandardLayout|DiffviewInferredLayout
     ---@field disable_diagnostics boolean
+    ---@field disable_codelens boolean
     ---@field winbar_info boolean
     ---@field focus_diff boolean
     ---@field pin_local? boolean
@@ -348,6 +349,7 @@ M.defaults = {
     ---@class DiffviewMergeViewTypeConfig
     ---@field layout DiffviewMergeLayout|DiffviewInferredLayout
     ---@field disable_diagnostics boolean
+    ---@field disable_codelens boolean
     ---@field winbar_info boolean
     ---@field focus_diff boolean
     ---@field confirm_delete boolean
@@ -355,6 +357,7 @@ M.defaults = {
     ---@class DiffviewStandardViewTypeConfig.user
     ---@field layout? DiffviewStandardLayout|DiffviewInferredLayout Layout to use for this view type. See `|diffview-config-view.x.layout|`.
     ---@field disable_diagnostics? boolean Temporarily disable diagnostics for diff buffers while in the view.
+    ---@field disable_codelens? boolean Temporarily disable LSP code lenses for diff buffers while in the view (Neovim 0.12+).
     ---@field winbar_info? boolean See `|diffview-config-view.x.winbar_info|`.
     ---@field focus_diff? boolean Focus the main diff window on open instead of the file panel.
     ---@field pin_local? boolean File-history only: pin the b-window to the working-tree LOCAL buffer across log navigation, so you can browse history while diffing each commit against your live file. Per-invocation, `--pin-local` enables and `--pin-local=false` disables (overriding any value set here). For git, `--base=<rev>` is an alternative that pins to a fixed commit instead. See `|diffview-config-view.file_history.pin_local|`.
@@ -362,6 +365,7 @@ M.defaults = {
     ---@class DiffviewMergeViewTypeConfig.user
     ---@field layout? DiffviewMergeLayout|DiffviewInferredLayout Layout to use for this view type. See `|diffview-config-view.x.layout|`.
     ---@field disable_diagnostics? boolean Temporarily disable diagnostics for diff buffers while in the view.
+    ---@field disable_codelens? boolean Temporarily disable LSP code lenses for diff buffers while in the view (Neovim 0.12+).
     ---@field winbar_info? boolean See `|diffview-config-view.x.winbar_info|`.
     ---@field focus_diff? boolean Focus the main diff window on open instead of the file panel.
     ---@field confirm_delete? boolean Prompt before deleting the working-copy file when `conflict_choose_side` picks the deleted side of a modify/delete conflict. See `|diffview-config-view.merge_tool.confirm_delete|`.
@@ -370,12 +374,14 @@ M.defaults = {
     default = {
       layout = "diff2_horizontal",
       disable_diagnostics = false,
+      disable_codelens = true,
       winbar_info = false,
       focus_diff = false,
     },
     merge_tool = {
       layout = "diff3_horizontal",
       disable_diagnostics = true,
+      disable_codelens = true,
       winbar_info = true,
       focus_diff = false,
       confirm_delete = true,
@@ -383,6 +389,7 @@ M.defaults = {
     file_history = {
       layout = "diff2_horizontal",
       disable_diagnostics = false,
+      disable_codelens = true,
       winbar_info = false,
       focus_diff = false,
       pin_local = false,
@@ -1669,7 +1676,7 @@ function M.setup(user_config)
     validate.enum(view[kind], "layout", layouts_for_kind[kind], d.view[kind].layout, {
       path = ("view.%s.layout"):format(kind),
     })
-    for _, flag in ipairs({ "disable_diagnostics", "winbar_info", "focus_diff" }) do
+    for _, flag in ipairs({ "disable_diagnostics", "disable_codelens", "winbar_info", "focus_diff" }) do
       validate.boolean(view[kind], flag, d.view[kind][flag], {
         path = ("view.%s.%s"):format(kind, flag),
       })

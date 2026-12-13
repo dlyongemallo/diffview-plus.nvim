@@ -87,6 +87,7 @@ DEFAULT CONFIG                                  *diffview.defaults*
         -- Config for changed files, and staged files in diff views.
         layout = "diff2_horizontal",
         disable_diagnostics = false,  -- Temporarily disable diagnostics for diff buffers while in the view.
+        disable_codelens = true,      -- Temporarily disable LSP code lenses for diff buffers while in the view (Neovim 0.12+).
         winbar_info = false,          -- See |diffview-config-view.x.winbar_info|
         focus_diff = false,           -- Focus the main diff window on open instead of the file panel.
       },
@@ -94,6 +95,7 @@ DEFAULT CONFIG                                  *diffview.defaults*
         -- Config for conflicted files in diff views during a merge or rebase.
         layout = "diff3_horizontal",
         disable_diagnostics = true,   -- Temporarily disable diagnostics for diff buffers while in the view.
+        disable_codelens = true,      -- Temporarily disable LSP code lenses for diff buffers while in the view (Neovim 0.12+).
         winbar_info = true,           -- See |diffview-config-view.x.winbar_info|
         focus_diff = false,           -- Focus the main diff window on open instead of the file panel.
         confirm_delete = true,        -- See |diffview-config-view.merge_tool.confirm_delete|
@@ -102,6 +104,7 @@ DEFAULT CONFIG                                  *diffview.defaults*
         -- Config for changed files in file history views.
         layout = "diff2_horizontal",
         disable_diagnostics = false,  -- Temporarily disable diagnostics for diff buffers while in the view.
+        disable_codelens = true,      -- Temporarily disable LSP code lenses for diff buffers while in the view (Neovim 0.12+).
         winbar_info = false,          -- See |diffview-config-view.x.winbar_info|
         focus_diff = false,           -- Focus the main diff window on open instead of the file panel.
         pin_local = false,            -- See |diffview-config-view.file_history.pin_local|

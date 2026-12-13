@@ -14,6 +14,7 @@ local fmt = string.format
 local pl = lazy.access(utils, "path") --[[@as PathLib ]]
 
 local api = vim.api
+local HAS_NVIM_0_12 = vim.fn.has("nvim-0.12") == 1
 local M = {}
 
 ---@alias git.FileDataProducer fun(kind: vcs.FileKind, path: string, pos: "left"|"right"): string[]
@@ -834,6 +835,7 @@ local function prepare_attach_opt(t1, t2)
   local res = vim.tbl_extend("keep", t1, {
     keymaps = {},
     disable_diagnostics = false,
+    disable_codelens = false,
   })
 
   for k, v in pairs(t2) do
@@ -855,7 +857,87 @@ end
 ---@field keymaps? table
 ---@field saved_keymaps table<string, table> Original buffer keymaps saved before overwriting.
 ---@field disable_diagnostics boolean
----@field null_owners? table<vcs.File, boolean>
+---@field disable_codelens? boolean
+---@field codelens_restore? "global"|"buffer" How to restore LSP code lenses on detach: `"global"` honours the current global setting, `"buffer"` restores a buffer-local override.
+---@field owners? table<vcs.File, boolean>
+
+local CODELENS_AUGROUP_NAME = "diffview_codelens_guard"
+---@type integer?
+local codelens_autocmd_id = nil
+
+---Disable LSP code lenses on `bufnr` if they are currently enabled, recording
+---whether enablement was inherited globally or set per buffer so
+---`detach_buffer` restores them without overriding a later global disable.
+---@param bufnr integer
+---@param state vcs.File.AttachState
+local function disable_codelens_if_enabled(bufnr, state)
+  -- Wrap the indexed access so `pcall` also covers lazy-loading `vim.lsp`.
+  pcall(function()
+    local codelens = vim.lsp.codelens
+    if
+      codelens
+      and type(codelens.is_enabled) == "function"
+      and type(codelens.enable) == "function"
+      and codelens.is_enabled({ bufnr = bufnr })
+    then
+      local restore = codelens.is_enabled() and "global" or "buffer"
+      codelens.enable(false, { bufnr = bufnr })
+      if not state.codelens_restore then
+        state.codelens_restore = restore
+      end
+    end
+  end)
+end
+
+---Return whether any currently attached buffer suppresses LSP code lenses.
+---@return boolean
+local function has_codelens_disabled_buf()
+  for bufnr, st in pairs(File.attached) do
+    if st.disable_codelens and api.nvim_buf_is_valid(bufnr) then
+      return true
+    end
+  end
+  return false
+end
+
+---Keep a single shared `LspAttach` guard active while at least one attached
+---buffer suppresses code lenses, and delete it once none remain.
+local function sync_codelens_autocmd()
+  if not HAS_NVIM_0_12 then
+    return
+  end
+
+  if has_codelens_disabled_buf() then
+    if not codelens_autocmd_id then
+      local group = api.nvim_create_augroup(CODELENS_AUGROUP_NAME, { clear = true })
+      codelens_autocmd_id = api.nvim_create_autocmd("LspAttach", {
+        group = group,
+        callback = function()
+          local function suppress_attached()
+            for bufnr, st in pairs(File.attached) do
+              if st.disable_codelens and api.nvim_buf_is_valid(bufnr) then
+                disable_codelens_if_enabled(bufnr, st)
+              end
+            end
+          end
+          -- First turn catches synchronous `LspAttach` and `on_attach`
+          -- handlers; second turn catches handlers that defer enablement via
+          -- `vim.schedule` / `vim.schedule_wrap` (including a client's
+          -- `on_attach`, which Neovim invokes after `LspAttach`). Watching all
+          -- `LspAttach` events also catches handlers on unrelated buffers that
+          -- enable code lenses globally.
+          vim.schedule(function()
+            suppress_attached()
+            vim.schedule(suppress_attached)
+          end)
+        end,
+      })
+    end
+  elseif codelens_autocmd_id then
+    pcall(api.nvim_del_autocmd, codelens_autocmd_id)
+    codelens_autocmd_id = nil
+  end
+end
 
 ---Save any existing buffer-local keymap for the given mode and lhs before
 ---diffview overwrites it, so we can restore it on detach.
@@ -944,6 +1026,13 @@ function File:attach_buffer(force, opt)
         vim.diagnostic.enable(false, { bufnr = self.bufnr })
       end
 
+      -- Code lenses (Neovim 0.12+): virtual lines above definitions misalign
+      -- side-by-side diff panes. Disable only if currently enabled so we do
+      -- not turn them on for users who never enabled them.
+      if HAS_NVIM_0_12 and state.disable_codelens and api.nvim_buf_is_valid(self.bufnr) then
+        disable_codelens_if_enabled(self.bufnr, state)
+      end
+
       -- Inlay hints: Always disable for non-LOCAL buffers to prevent
       -- "Invalid 'col': out of range" errors. Inlay hint positions are
       -- computed for the current file version, which may differ from the
@@ -957,6 +1046,7 @@ function File:attach_buffer(force, opt)
       end
 
       File.attached[self.bufnr] = state
+      sync_codelens_autocmd()
 
       -- Keymaps are registered asynchronously (after buffer creation and
       -- content loading). Fire BufReadPost once so plugins like which-key.nvim
@@ -985,15 +1075,17 @@ function File:attach_buffer(force, opt)
       end
     end
 
-    -- Missing/binary sides share the null buffer. Record each attaching
-    -- File as an owner so `detach_buffer` only releases the shared state
-    -- once the last owner is gone. Tracked outside the setup block so a
-    -- future caller that reuses matching opt (or none) still registers.
-    if self.bufnr == File.NULL_FILE.bufnr and self ~= File.NULL_FILE then
+    -- Record each attaching `File` as an owner so `detach_buffer` ignores
+    -- stale `File` instances (e.g., an inactive view tearing down a shared
+    -- LOCAL buffer) and only releases shared state (including the null buffer)
+    -- once the last owner detaches. Tracked outside the setup block so a
+    -- caller reusing matching opt (or none) still registers. `File.NULL_FILE`
+    -- itself is excluded because it attaches on demand and is never detached.
+    if self ~= File.NULL_FILE then
       local st = File.attached[self.bufnr]
       if st then
-        st.null_owners = st.null_owners or {}
-        st.null_owners[self] = true
+        st.owners = st.owners or {}
+        st.owners[self] = true
       end
     end
   end
@@ -1004,9 +1096,12 @@ function File:detach_buffer()
     local state = File.attached[self.bufnr]
 
     if state then
-      if state.null_owners then
-        state.null_owners[self] = nil
-        if next(state.null_owners) then
+      if state.owners then
+        if not state.owners[self] then
+          return
+        end
+        state.owners[self] = nil
+        if next(state.owners) then
           return
         end
       end
@@ -1038,6 +1133,23 @@ function File:detach_buffer()
         vim.diagnostic.enable(true, { bufnr = self.bufnr })
       end
 
+      -- Code lenses (Neovim 0.12+): restore code lenses only if diffview
+      -- disabled them.
+      if HAS_NVIM_0_12 and state.codelens_restore and api.nvim_buf_is_valid(self.bufnr) then
+        pcall(function()
+          local codelens = vim.lsp.codelens
+          if codelens and type(codelens.enable) == "function" then
+            if state.codelens_restore == "global" then
+              if type(codelens.is_enabled) == "function" then
+                codelens.enable(codelens.is_enabled(), { bufnr = self.bufnr })
+              end
+            else
+              codelens.enable(true, { bufnr = self.bufnr })
+            end
+          end
+        end)
+      end
+
       -- Re-enable inlay hints for non-LOCAL buffers (if they were disabled).
       if self.rev and self.rev.type ~= RevType.LOCAL then
         pcall(function()
@@ -1046,6 +1158,7 @@ function File:detach_buffer()
       end
 
       File.attached[self.bufnr] = nil
+      sync_codelens_autocmd()
     end
   end
 end
