@@ -68,7 +68,7 @@ local function is_stale_diffview_buf(bufnr, live_tabs)
   if not is_diffview_buf(bufnr) or vim.b[bufnr].diffview_loaded then
     return false
   end
-  if is_null_buf(bufnr) then
+  if is_null_buf(bufnr) or vim.bo[bufnr].modified then
     return false
   end
   for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
@@ -79,39 +79,76 @@ local function is_stale_diffview_buf(bufnr, live_tabs)
   return true
 end
 
----Wipe leftover diffview buffers and close any tabpage that held only
----diffview windows. Safe to call when no such buffers exist.
----
----`stale_local_paths` are absolute paths of LOCAL files the prior
----diffview session created. Their buffers count as stale for the
----tab-classification pass but are *unlisted*, not wiped: third-party
----plugins (LSP, gitsigns, ...) may hold scheduled callbacks against the
----bufnr that would hit `E680` if it disappeared. Modified buffers are
----left alone so the user's edits stay visible.
----@param stale_local_paths? string[]
-local function cleanup(stale_local_paths)
-  stale_local_paths = stale_local_paths or {}
+---Session files recreate splits in window order and omit floats.
+---@param tab integer
+local function splits(tab)
+  return vim.tbl_filter(function(win)
+    return api.nvim_win_get_config(win).relative == ""
+  end, api.nvim_tabpage_list_wins(tab))
+end
 
-  local stale_local_bufs = {}
-  for _, path in ipairs(stale_local_paths) do
-    local bufnr = vim.fn.bufnr(path)
-    if bufnr > 0 and api.nvim_buf_is_valid(bufnr) and not vim.bo[bufnr].modified then
-      stale_local_bufs[bufnr] = true
+---Match all saved buffer names in order before trusting any positions.
+---Only called on tabs already identified by stale Diffview UI.
+---@param tab integer
+---@param saved table[]
+local function close_saved_windows(tab, saved)
+  local wins = splits(tab)
+  if #wins ~= #saved then
+    return
+  end
+  for i, win in ipairs(wins) do
+    local name = api.nvim_buf_get_name(api.nvim_win_get_buf(win))
+    if type(saved[i]) ~= "table" or saved[i].name ~= name then
+      return
     end
   end
+  for i, win in ipairs(wins) do
+    if saved[i].owned == true and api.nvim_win_is_valid(win) then
+      local buf = api.nvim_win_get_buf(win)
+      if
+        (vim.bo[buf].buftype == "" or is_null_buf(buf))
+        and api.nvim_buf_get_name(buf) == saved[i].name
+        and not vim.bo[buf].modified
+      then
+        pcall(api.nvim_win_close, win, false)
+      end
+    end
+  end
+end
 
-  -- Tabs hosting a live Diffview view are excluded entirely.
+---Only unlist hidden, unmodified buffers. A user can open an independent
+---split or tab even for a file originally created by Diffview. Keep the
+---buffer valid for third-party plugins with outstanding callbacks.
+---@param paths string[]
+local function unlist_stale_locals(paths)
+  for _, path in ipairs(paths) do
+    local buf = vim.fn.bufnr(path)
+    if
+      buf > 0
+      and api.nvim_buf_get_name(buf) == path
+      and not vim.bo[buf].modified
+      and #vim.fn.win_findbuf(buf) == 0
+    then
+      vim.bo[buf].buflisted = false
+    end
+  end
+end
+
+---Wipe leftover diffview buffers and close tabs that held only review windows.
+---@param stale_local_paths? string[]
+---@param entries? diffview.session.ViewEntry[]
+local function cleanup(stale_local_paths, entries)
   local live_tabs = live_tab_set()
-
-  local function is_stale(bufnr)
-    return is_stale_diffview_buf(bufnr, live_tabs) or stale_local_bufs[bufnr] == true
+  local saved = {}
+  for _, entry in ipairs(entries or {}) do
+    if type(entry.windows) == "table" and type(entry.tabpage_order) == "number" then
+      saved[entry.tabpage_order] = entry.windows
+    end
   end
 
   -- Seed `tab_has_other` only from stale `diffview://` buffers. A stale
   -- LOCAL can also appear in a user-owned tab opened during the same
   -- session, and seeding from those would auto-close that user tab.
-  -- LOCAL staleness still factors into the second pass so it doesn't
-  -- keep a diffview tab alive.
   local tab_has_other = {}
   for _, bufnr in ipairs(api.nvim_list_bufs()) do
     if is_stale_diffview_buf(bufnr, live_tabs) then
@@ -124,23 +161,27 @@ local function cleanup(stale_local_paths)
     end
   end
   for tab in pairs(tab_has_other) do
+    local windows = saved[api.nvim_tabpage_get_number(tab)]
+    if windows then
+      close_saved_windows(tab, windows)
+    end
     for _, win in ipairs(api.nvim_tabpage_list_wins(tab)) do
       local b = api.nvim_win_get_buf(win)
-      -- The `diffview://null` singleton is diffview UI but isn't "stale";
-      -- counting it as "other" would strand orphan null-buffer tabs.
-      if not is_stale(b) and not is_null_buf(b) then
+      -- Legacy v1 sidecars only identified LOCALs by created_paths.
+      local legacy_local = not next(saved)
+        and not vim.bo[b].modified
+        and vim.tbl_contains(stale_local_paths or {}, api.nvim_buf_get_name(b))
+      if not is_stale_diffview_buf(b, live_tabs) and not is_null_buf(b) and not legacy_local then
         tab_has_other[tab] = true
         break
       end
     end
   end
 
-  -- Wipe `diffview://` buffers; only unlist stale LOCALs (see docstring).
+  -- Wipe stale UI before closing any remaining placeholder tabs.
   for _, bufnr in ipairs(api.nvim_list_bufs()) do
     if is_stale_diffview_buf(bufnr, live_tabs) then
       pcall(api.nvim_buf_delete, bufnr, { force = true })
-    elseif stale_local_bufs[bufnr] then
-      vim.bo[bufnr].buflisted = false
     end
   end
 
@@ -154,6 +195,7 @@ local function cleanup(stale_local_paths)
       end
     end
   end
+  unlist_stale_locals(stale_local_paths or {})
 end
 
 M.cleanup = cleanup
@@ -196,6 +238,7 @@ end
 ---@field args string[] Original command-line args as passed to `lib.*`.
 ---@field range? integer[] `{line1, line2}` for `:DiffviewFileHistory` ranges.
 ---@field tabpage_order integer Sort key so restored views come back in their original tab order.
+---@field windows? { name: string, owned?: boolean }[] Saved splits in window order.
 ---@field selected_file? string Repo-relative path of the active file (`DiffviewOpen` only).
 ---@field cursor_map? table<string, table> Repo-relative path → the cursor and viewport of every file visited at save time. The loose type is deliberate: this is whatever the sidecar holds. `sanitize_cursor_map` turns it into `StandardView.CarryState`s on read.
 ---@field toplevel? string Repo root, for debugging.
@@ -240,6 +283,26 @@ local function capture_view(view)
     range = rec.range,
     tabpage_order = tabpage_order(view.tabpage),
   }
+
+  -- A LOCAL buffer may predate the review or also appear in a user
+  -- split. Record which actual layout windows display their own file.
+  if view.cur_layout and view.cur_layout.windows then
+    local layout = {}
+    for _, win in ipairs(view.cur_layout.windows) do
+      if win.id and win.file then
+        layout[win.id] = win.file
+      end
+    end
+    entry.windows = vim.tbl_map(function(win)
+      local buf = api.nvim_win_get_buf(win)
+      local name = api.nvim_buf_get_name(buf)
+      local file = layout[win]
+      -- A missing comparison side uses the shared null buffer. Its
+      -- window can be closed without wiping the singleton.
+      local owned = file and file.bufnr == buf and (file.absolute_path == name or is_null_buf(buf))
+      return { name = name, owned = owned or nil }
+    end, splits(view.tabpage))
+  end
 
   if view.adapter and view.adapter.ctx then
     entry.toplevel = view.adapter.ctx.toplevel
@@ -383,19 +446,6 @@ local function read_sidecar()
     end
   end
   return entries, created_paths
-end
-
----Unlist LOCAL buffers the prior diffview session created so they drop
----out of `:ls`/`:bnext` and the next `:mksession`. Modified buffers are
----skipped. Why unlist and not wipe: see `cleanup`'s docstring.
----@param paths string[] Absolute paths captured at save time.
-local function unlist_stale_locals(paths)
-  for _, path in ipairs(paths) do
-    local bufnr = vim.fn.bufnr(path)
-    if bufnr > 0 and api.nvim_buf_is_valid(bufnr) and not vim.bo[bufnr].modified then
-      vim.bo[bufnr].buflisted = false
-    end
-  end
 end
 
 -- Re-entry guard. `lib.diffview_open` runs adapter bootstraps that pump
@@ -597,8 +647,8 @@ function M.setup()
     -- window). The next tick drops into `[No Name]` instead.
     callback = function()
       vim.schedule(function()
-        local _, created_paths = read_sidecar()
-        cleanup(created_paths)
+        local entries, created_paths = read_sidecar()
+        cleanup(created_paths, entries)
         -- Defer restore so TabClosed/WinClosed autocmds queued by
         -- cleanup fire before any view is created.
         vim.schedule(M.restore)
