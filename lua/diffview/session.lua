@@ -590,12 +590,32 @@ end
 function M.setup()
   local group = api.nvim_create_augroup("diffview_session", { clear = true })
 
+  -- Keep the sidecar paired with the last :mksession, even if the user
+  -- later opens or closes reviews. ExitPre precedes session managers'
+  -- VimLeavePre handlers. Scripted exits can skip ExitPre, so remember
+  -- explicit writes and loads as well.
+  local function session_stamp()
+    local path = vim.v.this_session
+    local stat = path ~= "" and vim.uv.fs_stat(path)
+    if stat then
+      return { path, stat.ino, stat.size, stat.mtime }
+    end
+  end
+
+  local observed
+  local function remember_session()
+    observed = session_stamp()
+  end
+
+  api.nvim_create_autocmd("ExitPre", { group = group, callback = remember_session })
+
   api.nvim_create_autocmd("SessionLoadPost", {
     group = group,
     -- Defer past the autocmd context: deleting the cursor's buffer
     -- inside the autocmd hits `E814` (would leave only the autocmd
     -- window). The next tick drops into `[No Name]` instead.
     callback = function()
+      remember_session()
       vim.schedule(function()
         local _, created_paths = read_sidecar()
         cleanup(created_paths)
@@ -617,15 +637,22 @@ function M.setup()
   -- the payload in a `g:` variable so it rides inside the session file.
   api.nvim_create_autocmd("VimLeave", {
     group = group,
-    callback = M.save,
+    callback = function()
+      local current = session_stamp()
+      if current and not vim.deep_equal(current, observed) then
+        M.save()
+      end
+    end,
   })
 
-  -- Catch interactive `:mksession` outside any session-manager exit
-  -- hook. A duplicate save on exit is harmless.
+  -- Catch interactive `:mksession` outside any session-manager exit hook.
   if vim.fn.exists("##SessionWritePost") ~= 0 then
     api.nvim_create_autocmd("SessionWritePost", {
       group = group,
-      callback = M.save,
+      callback = function()
+        remember_session()
+        M.save()
+      end,
     })
   end
 end
