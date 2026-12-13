@@ -168,8 +168,9 @@ function M.init()
 end
 
 ---@param args string[]
-function M.open(args)
-  local view = lib.diffview_open(args)
+---@param literal_cpath? string Already resolved worktree root.
+function M.open(args, literal_cpath)
+  local view = lib.diffview_open(args, literal_cpath)
   if view and not (view.tabpage and api.nvim_tabpage_is_valid(view.tabpage)) then
     view:open()
   end

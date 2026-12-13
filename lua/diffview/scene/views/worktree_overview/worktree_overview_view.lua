@@ -1091,7 +1091,7 @@ function WorktreeOverviewView:enter_selected()
   -- the rev arg we build below is Git-shorthand (`<base>...HEAD`), so
   -- `diffview.open` must not re-select a Jujutsu / Hg / P4 adapter in a
   -- colocated repo (which `preferred_adapter = "jj"` would otherwise do).
-  local args = { "--adapter=git", "-C=" .. entry.path }
+  local args = { "--adapter=git" }
   if base then
     -- If `HEAD` is reachable from `base` (equal, or behind it with no unique
     -- commits), the `base...HEAD` range collapses to empty AND the DiffView
@@ -1139,7 +1139,7 @@ function WorktreeOverviewView:enter_selected()
   -- (focus a session, re-arm a status provider) in time for the DiffView.
   DiffviewGlobal.emitter:emit("worktree_overview_entered", self, entry)
 
-  require("diffview").open(args)
+  require("diffview").open(args, entry.path)
 end
 
 ---@override
