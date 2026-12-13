@@ -35,7 +35,11 @@ local function setup_repo(case_name)
     run({ "git", "add", "conflict.txt" }, repo)
     run({ "git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main" }, repo)
 
-    local merge = run({ "git", "merge", "--no-edit", "side" }, repo, { allow_nonzero = true })
+    local merge = run(
+      { "git", "-c", "merge.conflictStyle=merge", "merge", "--no-edit", "side" },
+      repo,
+      { allow_nonzero = true }
+    )
     assert.is_true(merge.code ~= 0)
 
     return repo, "conflict.txt"
@@ -129,4 +133,80 @@ describe("diffview.vcs.adapters.git merge conflict matrix", function()
       end)
     )
   end
+end)
+
+describe("choosing BASE from conflict markers", function()
+  local actions = require("diffview.actions")
+  local api = vim.api
+  local repo, view, buf, win, original_notify, warnings
+
+  before_each(function()
+    repo = setup_repo("modify_modify")
+    view = require("diffview.lib").diffview_open({ "-C=" .. repo })
+    view:open()
+    assert.is_true(vim.wait(5000, function()
+      local main = view.cur_layout:get_main_win()
+      win = main.id
+      buf = api.nvim_win_get_buf(win)
+      return api.nvim_buf_get_name(buf) == repo .. "/conflict.txt"
+    end))
+    api.nvim_set_current_win(win)
+    original_notify, warnings = vim.notify, {}
+    vim.notify = function(message, level)
+      if level == vim.log.levels.WARN then
+        table.insert(warnings, message)
+      end
+    end
+  end)
+
+  after_each(function()
+    vim.notify = original_notify
+    if buf and api.nvim_buf_is_valid(buf) then
+      vim.bo[buf].modified = false
+    end
+    test_utils.close_view(view)
+    vim.fn.delete(repo, "rf")
+  end)
+
+  local function lines()
+    return api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+
+  it("refuses a two-sided conflict but still permits explicit deletion", function()
+    api.nvim_win_set_cursor(win, { 2, 0 })
+    local original = lines()
+    actions.conflict_choose("base")()
+    test_utils.eq(original, lines())
+    assert.is_false(vim.bo[buf].modified)
+    assert.matches("BASE", warnings[1])
+    actions.conflict_choose("none")()
+    test_utils.eq({ "" }, lines())
+  end)
+
+  local diff3 =
+    { "<<<<<<< HEAD", "main", "||||||| base", "ancestor", "=======", "side", ">>>>>>> side" }
+
+  it("checks the last conflict before editing the first", function()
+    api.nvim_buf_set_lines(buf, 0, 0, false, diff3)
+    local tick = api.nvim_buf_get_changedtick(buf)
+    async.await(actions.conflict_choose_all("base")())
+    test_utils.eq(tick, api.nvim_buf_get_changedtick(buf))
+    assert.matches("BASE", warnings[1])
+    async.await(actions.conflict_choose_all("none")())
+    test_utils.eq({ "" }, lines())
+  end)
+
+  it("accepts both empty and populated diff3 ancestors", function()
+    local empty = vim.deepcopy(diff3)
+    table.remove(empty, 4)
+    local content = vim.list_extend(empty, diff3)
+    api.nvim_buf_set_lines(buf, 0, -1, false, content)
+    api.nvim_win_set_cursor(win, { 2, 0 })
+    actions.conflict_choose("base")()
+    test_utils.eq(diff3, lines())
+    api.nvim_buf_set_lines(buf, 0, -1, false, content)
+    async.await(actions.conflict_choose_all("base")())
+    test_utils.eq({ "ancestor" }, lines())
+    test_utils.eq({}, warnings)
+  end)
 end)

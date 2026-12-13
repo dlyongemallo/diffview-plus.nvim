@@ -779,7 +779,9 @@ function M.parse_conflicts(lines, winid)
       data.ours.content = utils.vec_slice(lines, data.ours.first + 1, data.ours.last)
     end
 
-    if data.base.first and data.base.last and data.base.first < data.base.last then
+    -- Adjacent ancestor and separator markers describe an empty BASE.
+    -- Leave content nil only when the region is unavailable.
+    if data.base.first and data.base.last and data.base.first <= data.base.last then
       data.base.content = utils.vec_slice(lines, data.base.first + 1, data.base.last)
     end
 
