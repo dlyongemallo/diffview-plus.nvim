@@ -2133,6 +2133,8 @@ conflict_choose({version})                      *diffview-actions-conflict_choos
         versions of the conflict. Choosing `'none'` effectively deletes the
         entire conflict region. Choosing `'all'` effectively deletes only the
         conflict markers and leaves all the content.
+        For Git conflicts, 'base' requires ancestor markers (diff3 or zdiff3).
+        An explicitly empty ancestor is a valid choice.
 
         Parameters: ~
             {version} `'ours'|'theirs'|'base'|'all'|'none'`
@@ -2145,6 +2147,7 @@ conflict_choose_all({version})                  *diffview-actions-conflict_choos
         Replace all merge conflicts in the current file at once. Choosing `'none'`
         deletes all the conflict region entirely. Choosing `'all'` effectively
         deletes only the conflict markers and leaves all the content.
+        If any conflict lacks BASE, choosing 'base' leaves the file unchanged.
 
         Parameters: ~
             {version} `'ours'|'theirs'|'base'|'all'|'none'`

@@ -668,6 +668,16 @@ local function diff_copy_target(kind)
   end
 end
 
+---@param conflict ConflictRegion
+---@return boolean
+local function has_base(conflict)
+  if not conflict.base.content then
+    utils.warn("Cannot choose BASE without ancestor markers. Use diff3 or zdiff3 conflict style.")
+    return false
+  end
+  return true
+end
+
 ---@param view DiffView
 ---@param target "ours"|"theirs"|"base"|"all"|"none"
 local function resolve_all_conflicts(view, target)
@@ -677,6 +687,14 @@ local function resolve_all_conflicts(view, target)
     ---@cast bufnr integer
     local lines = api.nvim_buf_get_lines(bufnr, 0, -1, false)
     local conflicts = vcs_utils.parse_conflicts(lines, main.id)
+
+    if target == "base" then
+      for _, conflict in ipairs(conflicts) do
+        if not has_base(conflict) then
+          return
+        end
+      end
+    end
 
     if next(conflicts) then
       local content
@@ -772,6 +790,9 @@ function M.conflict_choose(target)
           elseif target == "theirs" then
             content = cur.theirs.content
           elseif target == "base" then
+            if not has_base(cur) then
+              return
+            end
             content = cur.base.content
           elseif target == "all" then
             content = utils.vec_join(cur.ours.content, cur.base.content, cur.theirs.content)
