@@ -7,7 +7,6 @@ local LogEntry = lazy.access("diffview.vcs.log_entry", "LogEntry") ---@type LogE
 local Panel = lazy.access("diffview.ui.panel", "Panel") ---@type Panel|LazyModule
 local PerfTimer = lazy.access("diffview.perf", "PerfTimer") ---@type PerfTimer|LazyModule
 local Signal = lazy.access("diffview.control", "Signal") ---@type Signal|LazyModule
-local WorkPool = lazy.access("diffview.control", "WorkPool") ---@type WorkPool|LazyModule
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local debounce = lazy.require("diffview.debounce") ---@module "diffview.debounce"
 local oop = lazy.require("diffview.oop") ---@module "diffview.oop"
@@ -37,7 +36,7 @@ local perf_update = PerfTimer("[FileHistoryPanel] update")
 ---@field log_options ConfigLogOptions
 ---@field cur_item FileHistoryPanel.CurItem
 ---@field single_file boolean
----@field work_pool WorkPool
+---@field streams table<AsyncListStream, true>
 ---@field shutdown Signal
 ---@field updating boolean
 ---@field render_data RenderData
@@ -86,7 +85,7 @@ function FileHistoryPanel:init(opt)
   self.entries = opt.entries
   self.cur_item = {}
   self.single_file = opt.entries[1] and opt.entries[1].single_file
-  self.work_pool = WorkPool()
+  self.streams = {}
   self.shutdown = Signal()
   self.updating = false
   self.option_panel = FHOptionPanel(self, self.adapter.flags)
@@ -130,7 +129,11 @@ end
 FileHistoryPanel.destroy = async.sync_void(function(self)
   self.shutdown:send()
 
-  await(self.work_pool)
+  -- Wake consumers blocked on their first record. Closing the stream also
+  -- forwards cancellation to the adapter, without waiting for process exit.
+  for stream in pairs(self.streams) do
+    stream:close(self.shutdown:new_consumer())
+  end
   await(async.scheduler())
 
   for _, entry in ipairs(self.entries) do
@@ -296,8 +299,10 @@ end
 ---@param self FileHistoryPanel
 ---@param callback function
 FileHistoryPanel.update_entries = async.wrap(function(self, callback)
+  if self.shutdown:check() then
+    return callback(nil, JobStatus.KILLED)
+  end
   perf_update:reset()
-  local checkout = self.work_pool:check_in()
 
   -- Snapshot fold/cursor state before the rebuild so a refresh that doesn't
   -- change the history (`R`, `FugitiveChanged`) keeps the user's expanded
@@ -357,6 +362,13 @@ FileHistoryPanel.update_entries = async.wrap(function(self, callback)
       single_file = scope.single_file,
     })
 
+    if self.shutdown:check() then
+      if synth then
+        synth:destroy()
+      end
+      return callback(nil, JobStatus.KILLED)
+    end
+
     if synth then
       self.entries[#self.entries + 1] = synth
       self.single_file = synth.single_file
@@ -368,6 +380,12 @@ FileHistoryPanel.update_entries = async.wrap(function(self, callback)
     layout_opt = layout_opt,
   })
 
+  -- Adapter setup can pump the event loop before returning its stream.
+  if self.shutdown:check() then
+    stream:close(self.shutdown:new_consumer())
+    return callback(nil, JobStatus.KILLED)
+  end
+  self.streams[stream] = true
   self:sync()
 
   local render = debounce.throttle_render(15, function()
@@ -391,19 +409,19 @@ FileHistoryPanel.update_entries = async.wrap(function(self, callback)
     vim.cmd("redraw")
   end)
 
-  local ret = {}
+  local ret = { nil, JobStatus.KILLED }
 
   for _, item in stream:iter() do
     if self.shutdown:check() then
-      stream:close(self.shutdown:new_consumer())
-      ret = { nil, JobStatus.KILLED }
       break
     end
 
     ---@type JobStatus, LogEntry?, string?
     local status, entry, msg = unpack(item, 1, 3)
 
-    if status == JobStatus.ERROR then
+    if status == JobStatus.KILLED then
+      break
+    elseif status == JobStatus.ERROR then
       utils.err(fmt("Updating file history failed! Error message: %s", msg), true)
       ret = { nil, JobStatus.ERROR, msg }
       break
@@ -430,10 +448,13 @@ FileHistoryPanel.update_entries = async.wrap(function(self, callback)
     end
   end
 
+  self.streams[stream] = nil
   await(async.scheduler())
   self.updating = false
 
-  if not self.shutdown:check() then
+  if self.shutdown:check() then
+    return callback(nil, JobStatus.KILLED)
+  elseif ret[2] ~= JobStatus.KILLED then
     -- Restore the pre-refresh folds and focused file. `set_file` loads the
     -- diff; on first open restore is a no-op and the bootstrap's diff stands.
     local restore_file = self:_restore_state(prev_state)
@@ -445,7 +466,6 @@ FileHistoryPanel.update_entries = async.wrap(function(self, callback)
     vim.cmd("redraw")
   end
 
-  checkout:send()
   callback(unpack(ret, 1, 3))
 end)
 

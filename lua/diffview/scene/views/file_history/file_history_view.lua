@@ -64,11 +64,20 @@ function FileHistoryView:post_open()
     name = ("diffview://%s/log/%d/%s"):format(self.adapter.ctx.dir, self.tabpage, "commit_log"),
   })
 
+  local function closed()
+    return self.closing:check() or not api.nvim_tabpage_is_valid(self.tabpage)
+  end
+
   vim.schedule(function()
+    if closed() then
+      return
+    end
     self:file_safeguard()
 
-    ---@diagnostic disable-next-line: unused-local
-    self.panel:update_entries(function(entries, status)
+    self.panel:update_entries(function(_, status)
+      if closed() then
+        return
+      end
       if status < JobStatus.ERROR and not self.panel:cur_file() then
         local file = self.panel:next_file()
         if file then
