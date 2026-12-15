@@ -1051,7 +1051,9 @@ end
 ---Open a DiffView scoped to the worktree on the cursor line.
 ---Builds a fresh git adapter at that worktree's toplevel so base probing
 ---sees that worktree's refs (branch state can differ across worktrees),
----then delegates to `diffview.open` via `-C=<path>`. When a default base
+---then delegates to `diffview.open`, passing the Git-resolved worktree path
+---as `literal_cpath` so bracketed names aren't re-expanded as globs by the
+---`-C` flag parser. When a default base
 ---resolves, the diff is scoped to `<base>...HEAD` (merge-base to HEAD) so
 ---only commits unique to the branch show up; otherwise the DiffView opens
 ---with no rev arg, falling back to working-tree-vs-HEAD.
