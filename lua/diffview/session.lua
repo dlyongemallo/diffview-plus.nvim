@@ -194,6 +194,7 @@ end
 ---@class diffview.session.ViewEntry
 ---@field kind "diffview_open"|"file_history"
 ---@field args string[] Original command-line args as passed to `lib.*`.
+---@field literal_cpath? string Worktree root from Git, already expanded.
 ---@field range? integer[] `{line1, line2}` for `:DiffviewFileHistory` ranges.
 ---@field tabpage_order integer Sort key so restored views come back in their original tab order.
 ---@field selected_file? string Repo-relative path of the active file (`DiffviewOpen` only).
@@ -238,6 +239,7 @@ local function capture_view(view)
     kind = rec.kind,
     args = rec.args,
     range = rec.range,
+    literal_cpath = rec.literal_cpath,
     tabpage_order = tabpage_order(view.tabpage),
   }
 
@@ -442,7 +444,8 @@ local function restore_diffview_entry(lib, entry)
   if type(entry.args) ~= "table" then
     return
   end
-  local create_ok, view = pcall(lib.diffview_open, entry.args)
+  local root = type(entry.literal_cpath) == "string" and entry.literal_cpath or nil
+  local create_ok, view = pcall(lib.diffview_open, entry.args, root)
   if not create_ok then
     warn_failed(view)
     return
@@ -574,13 +577,15 @@ end
 ---@param kind "diffview_open"|"file_history"
 ---@param args string[]
 ---@param range? integer[]
-function M.record_view(view, kind, args, range)
+---@param literal_cpath? string
+function M.record_view(view, kind, args, range, literal_cpath)
   if not view then
     return
   end
   view._session_record = {
     kind = kind,
     args = vim.deepcopy(args or {}),
+    literal_cpath = literal_cpath,
     range = range and vim.deepcopy(range) or nil,
   }
 end

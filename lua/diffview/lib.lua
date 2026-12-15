@@ -56,7 +56,9 @@ function M.find_existing_view(adapter, rev_arg, path_args, left, right)
   return nil
 end
 
-function M.diffview_open(args)
+---@param args string[]
+---@param literal_cpath? string Bypass command-line expansion for paths from Git.
+function M.diffview_open(args, literal_cpath)
   local default_args = config.get_config().default_args.DiffviewOpen
   local argo = arg_parser.parse(utils.flatten({ default_args, args }))
   local rev_arg = argo.args[1]
@@ -72,7 +74,7 @@ function M.diffview_open(args)
   local err, adapter = vcs.get_adapter({
     cmd_ctx = {
       path_args = argo.post_args,
-      cpath = argo:get_flag("C", { no_empty = true, expand = true }) --[[@as string? ]],
+      cpath = literal_cpath or argo:get_flag("C", { no_empty = true, expand = true }) --[[@as string? ]],
       -- `--adapter=<kind>` pins the search to one adapter (`config_key`)
       -- so a caller that assembled a Git-flavoured rev arg is not
       -- re-dispatched to Jujutsu/Hg in a colocated repo. See
@@ -129,7 +131,7 @@ function M.diffview_open(args)
   table.insert(M.views, v)
   -- Record at the canonical creation site so every caller (user
   -- commands, `M.restore`, third-party plugins) gets session coverage.
-  session.record_view(v, "diffview_open", args)
+  session.record_view(v, "diffview_open", args, nil, literal_cpath)
   logger:debug("DiffView instantiation successful!")
 
   return v
