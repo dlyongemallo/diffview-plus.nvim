@@ -188,6 +188,9 @@ PR review, merge conflicts, file history, and more.
 - **[gitgraph.nvim](https://github.com/isakbm/gitgraph.nvim)** — Draws
   a commit graph and can open the commit (or a visual range) under the
   cursor in `diffview+`. See [RECIPES.md](RECIPES.md) for setup.
+- **[vim-flog](https://github.com/rbong/vim-flog)** — A persistent
+  commit-graph split whose commits (or a marked range) you can open in
+  `diffview+`. See [RECIPES.md](RECIPES.md) for setup.
 - **[Neogit](https://github.com/NeogitOrg/neogit)** — Git porcelain with
   built-in diffview integration (`integrations = { diffview = true }`).
 
