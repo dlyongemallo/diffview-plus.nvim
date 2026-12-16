@@ -1111,6 +1111,18 @@ view.x.disable_diagnostics
         diagnostics are automatically enabled again when leaving or closing
         the view's tab page.
 
+                                                *diffview-config-view.merge_tool.confirm_delete*
+view.merge_tool.confirm_delete
+        Type: `boolean`, Default: `true`
+
+        When |diffview-actions-conflict_choose_side| picks the deleted side of
+        a modify/delete conflict, prompt (defaulting to No) before deleting
+        the working-copy file. Set to `false` to skip the prompt and delete
+        immediately, e.g., when resolving many modify/delete conflicts in a
+        batch.
+
+        Has no effect when copying content from a non-deleted side.
+
 view.foldlevel                                  *diffview-config-view.foldlevel*
         Type: `integer`, Default: `0`
 
@@ -2162,8 +2174,26 @@ conflict_choose_side({version})                 *diffview-actions-conflict_choos
         this does not parse conflict markers; it overwrites the buffer with
         the side's lines verbatim. Useful when the merge driver did not emit
         conflict markers (e.g., modify/delete conflicts, or jj with
-        `merge-tool-edits-conflict-markers = false`); accepting a side whose
-        path was empty effectively accepts the delete.
+        `merge-tool-edits-conflict-markers = false`).
+
+        For a modify/delete conflict, picking the side that deleted the file
+        removes the working-copy path, resolves the conflict, removes the
+        file's buffer, and refreshes the view. For git, this runs `git rm -f`
+        (staging the deletion and clearing the unmerged index entry) and saves
+        regular-file contents into the object database with an undo hint. For
+        jj, this unlinks the working-copy file so the next jj command
+        snapshots the deletion (undo with `:!jj op undo`). Mercurial is not
+        currently supported and warns without modifying the file.
+
+        If the merged buffer has unsaved edits, the delete is refused. Save or
+        `:bd!` to discard, then retry.
+
+        Before removing the file, a confirmation prompt appears (defaulting to
+        No). Set `view.merge_tool.confirm_delete = false` to skip the prompt;
+        see |diffview-config-view.merge_tool.confirm_delete|.
+
+        Picking a side whose rev is a null-tree sentinel (e.g., BASE on a jj
+        merge with no fork point) is refused, since that side has no content.
 
         Parameters: ~
             {version} `'ours'|'theirs'|'base'`

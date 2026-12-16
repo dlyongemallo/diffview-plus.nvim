@@ -5,6 +5,22 @@ CHANGELOG
 
 NOTE: Breaking changes and notable feature additions are listed here.
 
+                                                *diffview.changelog-modify-delete-conflicts*
+
+ISSUE: https://github.com/dlyongemallo/diffview.nvim/issues/282
+
+`conflict_choose_side` now handles modify/delete conflicts. Picking the
+deleted side removes the working-copy file, resolves the conflict (via
+`git rm -f` for git, or unlinking the working copy for jj so the next
+snapshot records the deletion), removes the file buffer, and refreshes the
+view. Missing conflict sides are detected directly from the VCS (`git
+ls-files -u -z` for git, batched `jj file list` for jj) and rendered as null
+buffers.
+
+A confirmation prompt (defaulting to No) fires before removing the file;
+configure with |diffview-config-view.merge_tool.confirm_delete| (default
+`true`). Deleting is refused when the merged buffer has unsaved edits.
+
                                                 *diffview.changelog-connector-ribbons*
 
 Opt-in connector ribbons draw coloured curves in a narrow divider between

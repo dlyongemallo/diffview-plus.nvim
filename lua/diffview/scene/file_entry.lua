@@ -62,6 +62,7 @@ end
 ---@field _lfs_prev_stats? GitStats # Pointer-level stats cached when `lfs_smudge` was last flipped on; restored on toggle-off so the file panel reverts cleanly.
 ---@field _lfs_toggle_gen? integer # Monotonic counter bumped by every `gl` press; stale toggle coroutines compare against their captured generation on resume and bail without mutating.
 ---@field _extra_owned vcs.File[] # Files this entry owns that aren't reachable through `layout:owned_files()` (e.g. one-off nulled fallbacks built for a window whose symbol is in `shared_symbols`).
+---@field nulled_sides? table<string, boolean> # Per-slot overrides for `vcs.File.nulled` (e.g., missing sides of a modify/delete conflict), preserved across `convert_layout`.
 local FileEntry = oop.create_class("FileEntry")
 
 ---@class FileEntry.init.Opt
@@ -75,6 +76,7 @@ local FileEntry = oop.create_class("FileEntry")
 ---@field kind vcs.FileKind
 ---@field commit? Commit
 ---@field merge_ctx? vcs.MergeContext
+---@field nulled_sides? table<string, boolean>
 ---@field _extra_owned? vcs.File[]
 
 ---FileEntry constructor
@@ -94,6 +96,7 @@ function FileEntry:init(opt)
   self.kind = opt.kind
   self.commit = opt.commit
   self.merge_ctx = opt.merge_ctx
+  self.nulled_sides = opt.nulled_sides
   self.active = false
   self.opened = false
   self.lfs_smudge = false
@@ -200,6 +203,13 @@ function FileEntry:convert_layout(target_layout)
 
   local function create_file(rev, symbol)
     local path = symbol == "a" and self.oldpath or self.path
+    local side_nulled = self.nulled_sides and self.nulled_sides[symbol]
+    local nulled_flag
+    if side_nulled ~= nil then
+      nulled_flag = side_nulled
+    else
+      nulled_flag = nulled_for(effective_class, using_raw, rev, self.status, symbol)
+    end
     return File({
       adapter = self.adapter,
       path = path,
@@ -207,7 +217,8 @@ function FileEntry:convert_layout(target_layout)
       commit = self.commit,
       get_data = get_data,
       rev = rev,
-      nulled = nulled_for(effective_class, using_raw, rev, self.status, symbol),
+      nulled = nulled_flag,
+      stage_verified = side_nulled ~= nil,
       lfs_smudge = self.lfs_smudge,
       lfs_tracked = lfs_tracked_by_path[path],
       lfs_force_route = self._lfs_force_route,
@@ -524,7 +535,13 @@ function FileEntry.with_layout(layout_class, opt)
       path = opt.path
     end
 
-    local nulled_flag = nulled_for(effective_class, using_raw, rev, opt.status, symbol)
+    local side_nulled = opt.nulled_sides and opt.nulled_sides[symbol]
+    local nulled_flag
+    if side_nulled ~= nil then
+      nulled_flag = side_nulled
+    else
+      nulled_flag = nulled_for(effective_class, using_raw, rev, opt.status, symbol)
+    end
 
     local file = File({
       adapter = opt.adapter,
@@ -534,6 +551,7 @@ function FileEntry.with_layout(layout_class, opt)
       get_data = opt.get_data,
       rev = rev,
       nulled = utils.sate(opt.nulled, nulled_flag),
+      stage_verified = side_nulled ~= nil,
     }) --[[@as vcs.File ]]
 
     if fallback_for_shared then
@@ -564,6 +582,7 @@ function FileEntry.with_layout(layout_class, opt)
     kind = opt.kind,
     commit = opt.commit,
     revs = opt.revs,
+    nulled_sides = opt.nulled_sides,
     _extra_owned = extra_owned,
     layout = effective_class({
       a = a_file,

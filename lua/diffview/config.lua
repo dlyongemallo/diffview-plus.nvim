@@ -350,6 +350,7 @@ M.defaults = {
     ---@field disable_diagnostics boolean
     ---@field winbar_info boolean
     ---@field focus_diff boolean
+    ---@field confirm_delete boolean
 
     ---@class DiffviewStandardViewTypeConfig.user
     ---@field layout? DiffviewStandardLayout|DiffviewInferredLayout Layout to use for this view type. See `|diffview-config-view.x.layout|`.
@@ -363,6 +364,7 @@ M.defaults = {
     ---@field disable_diagnostics? boolean Temporarily disable diagnostics for diff buffers while in the view.
     ---@field winbar_info? boolean See `|diffview-config-view.x.winbar_info|`.
     ---@field focus_diff? boolean Focus the main diff window on open instead of the file panel.
+    ---@field confirm_delete? boolean Prompt before deleting the working-copy file when `conflict_choose_side` picks the deleted side of a modify/delete conflict. See `|diffview-config-view.merge_tool.confirm_delete|`.
 
     ---@type DiffviewStandardViewTypeConfig
     default = {
@@ -376,6 +378,7 @@ M.defaults = {
       disable_diagnostics = true,
       winbar_info = true,
       focus_diff = false,
+      confirm_delete = true,
     },
     file_history = {
       layout = "diff2_horizontal",
@@ -1672,6 +1675,10 @@ function M.setup(user_config)
       })
     end
   end
+  -- `confirm_delete` is documented and defaulted only on `merge_tool`.
+  validate.boolean(view.merge_tool, "confirm_delete", d.view.merge_tool.confirm_delete, {
+    path = "view.merge_tool.confirm_delete",
+  })
   -- `pin_local` is documented and defaulted only on `file_history`.
   validate.boolean(view.file_history, "pin_local", d.view.file_history.pin_local, {
     path = "view.file_history.pin_local",

@@ -868,3 +868,39 @@ describe("config validation: hooks and keymaps", function()
     end)
   end)
 end)
+
+describe("view.merge_tool.confirm_delete", function()
+  local original
+  local utils = require("diffview.utils")
+  local orig_err
+  local orig_warn
+
+  before_each(function()
+    original = vim.deepcopy(config.get_config())
+    orig_err = utils.err
+    orig_warn = utils.warn
+    utils.err = function() end
+    utils.warn = function() end
+  end)
+
+  after_each(function()
+    config.setup(original)
+    utils.err = orig_err
+    utils.warn = orig_warn
+  end)
+
+  it("defaults to true", function()
+    local conf = setup_with({})
+    assert.is_true(conf.view.merge_tool.confirm_delete)
+  end)
+
+  it("survives setup() when set to false", function()
+    local conf = setup_with({ view = { merge_tool = { confirm_delete = false } } })
+    assert.is_false(conf.view.merge_tool.confirm_delete)
+  end)
+
+  it("rejects non-boolean values and falls back to the default", function()
+    local conf = setup_with({ view = { merge_tool = { confirm_delete = "nope" } } })
+    assert.is_true(conf.view.merge_tool.confirm_delete)
+  end)
+end)

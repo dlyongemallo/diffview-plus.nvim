@@ -4,6 +4,8 @@ local async = require("diffview.async")
 local lazy = require("diffview.lazy")
 
 local DiffView = lazy.access("diffview.scene.views.diff.diff_view", "DiffView") ---@type DiffView|LazyModule
+local EventName = lazy.access("diffview.events", "EventName") ---@type EventName|LazyModule
+local File = lazy.access("diffview.vcs.file", "File") ---@type vcs.File|LazyModule
 local FileHistoryView =
   lazy.access("diffview.scene.views.file_history.file_history_view", "FileHistoryView") ---@type FileHistoryView|LazyModule
 local HelpPanel = lazy.access("diffview.ui.panels.help_panel", "HelpPanel") ---@type HelpPanel|LazyModule
@@ -632,40 +634,45 @@ function M.scroll_view(distance)
 end
 
 ---@param kind "ours"|"theirs"|"base"|"local"
-local function diff_copy_target(kind)
+---@return vcs.File?
+local function diff_copy_target_file(kind)
   local view = lib.get_current_view() --[[@as DiffView|FileHistoryView ]]
-  local file = view.cur_entry
+  local entry = view.cur_entry
 
-  if file then
-    local layout = file.layout
-    local bufnr
+  if not entry then
+    return nil
+  end
 
-    if layout:instanceof(Diff3.__get()) then
-      ---@cast layout Diff3
-      if kind == "ours" then
-        bufnr = layout.a.file.bufnr
-      elseif kind == "theirs" then
-        bufnr = layout.c.file.bufnr
-      elseif kind == "local" then
-        bufnr = layout.b.file.bufnr
-      end
-    elseif layout:instanceof(Diff4.__get()) then
-      ---@cast layout Diff4
-      if kind == "ours" then
-        bufnr = layout.a.file.bufnr
-      elseif kind == "theirs" then
-        bufnr = layout.c.file.bufnr
-      elseif kind == "base" then
-        bufnr = layout.d.file.bufnr
-      elseif kind == "local" then
-        bufnr = layout.b.file.bufnr
-      end
+  local layout = entry.layout
+  if layout:instanceof(Diff3.__get()) then
+    ---@cast layout Diff3
+    if kind == "ours" then
+      return layout.a.file
+    elseif kind == "theirs" then
+      return layout.c.file
+    elseif kind == "local" then
+      return layout.b.file
     end
-
-    if bufnr then
-      return bufnr
+  elseif layout:instanceof(Diff4.__get()) then
+    ---@cast layout Diff4
+    if kind == "ours" then
+      return layout.a.file
+    elseif kind == "theirs" then
+      return layout.c.file
+    elseif kind == "base" then
+      return layout.d.file
+    elseif kind == "local" then
+      return layout.b.file
     end
   end
+
+  return nil
+end
+
+---@param kind "ours"|"theirs"|"base"|"local"
+local function diff_copy_target(kind)
+  local file = diff_copy_target_file(kind)
+  return file and file.bufnr
 end
 
 ---@param conflict ConflictRegion
@@ -813,11 +820,35 @@ function M.conflict_choose(target)
   end, "merge_only")
 end
 
+---Whether `rev` refers to a null-tree sentinel (e.g., BASE on a jj merge with
+---no fork point). A nulled `vcs.File` may reflect either a side that deleted
+---the file or this phantom state; `conflict_choose_side` honours the former
+---and refuses the latter.
+---@param rev Rev?
+---@param adapter VCSAdapter?
+---@return boolean
+local function is_null_tree_rev(rev, adapter)
+  if not rev or rev.type ~= RevType.COMMIT then
+    return false
+  end
+  local rev_class = adapter and adapter.Rev
+  if not (rev_class and rev_class.NULL_TREE_SHA) then
+    return false
+  end
+  return rev:object_name() == rev_class.NULL_TREE_SHA
+end
+
 ---Replace the entire MERGED buffer with the content of the OURS, THEIRS, or
 ---BASE side. Unlike `conflict_choose_all`, this does not parse conflict
 ---markers; it overwrites the whole buffer with the side's lines. Useful when
 ---the merge driver did not emit markers (e.g., modify/delete conflicts, or
 ---jj with `merge-tool-edits-conflict-markers = false`).
+---
+---When the picked side is `nulled` (e.g., the deleted side of a modify/delete
+---conflict), delegates to `adapter:accept_delete` to remove the file and
+---resolve the conflict, then refreshes the view. Refuses on a null-tree
+---sentinel or when the MERGED buffer has unsaved edits, and prompts for
+---confirmation when `view.merge_tool.confirm_delete` is enabled.
 ---@param target DiffviewConflictSideTarget
 ---@return AsyncFunc
 function M.conflict_choose_side(target)
@@ -838,7 +869,209 @@ function M.conflict_choose_side(target)
 
         if not item.active then
           await(view:set_file(item))
+          -- Revalidate after the yield: the user may have moved to
+          -- another tabpage, or a concurrent refresh may have replaced
+          -- the hovered entry in `view.files`, leaving `view.cur_entry`
+          -- pointing elsewhere. Acting on the wrong entry can delete
+          -- the wrong file when `confirm_delete = false`.
+          if lib.get_current_view() ~= view or view.cur_entry ~= item then
+            return
+          end
         end
+      end
+
+      local src_file = diff_copy_target_file(target)
+
+      if src_file and src_file.nulled then
+        if is_null_tree_rev(src_file.rev, src_file.adapter) then
+          utils.err(("Cannot pick '%s': that side has no content (empty tree)."):format(target))
+          return
+        end
+
+        local entry = view.cur_entry
+        if not entry then
+          return
+        end
+
+        -- Authorize deletion only when the VCS conflict probe explicitly
+        -- confirmed this side is absent; a pane nulled by a transient lookup
+        -- fallback must never trigger file removal.
+        local target_sym = target == "ours" and "a" or target == "theirs" and "c" or "d"
+        if not (entry.nulled_sides and entry.nulled_sides[target_sym] == true) then
+          utils.err(
+            (
+              "Cannot verify that '%s' deleted '%s'; refusing to delete. "
+              .. "Refresh the view and retry."
+            ):format(target, entry.path)
+          )
+          return
+        end
+
+        local abs_path = entry.absolute_path
+        local main_win = view.cur_layout and view.cur_layout:get_main_win()
+        local local_file = main_win and main_win.file
+        local null_bufnr = File.NULL_FILE and File.NULL_FILE.bufnr
+        local main_bufnr = local_file
+            and not local_file.nulled
+            and local_file.bufnr ~= null_bufnr
+            and local_file.bufnr
+          or nil
+        local path_bufnr = abs_path and utils.find_file_buffer(abs_path) or nil
+
+        local function is_modified(bn)
+          return bn
+            and api.nvim_buf_is_valid(bn)
+            and api.nvim_get_option_value("modified", { buf = bn })
+        end
+
+        local function buf_tick(bn)
+          return bn and api.nvim_buf_is_valid(bn) and api.nvim_buf_get_changedtick(bn) or nil
+        end
+
+        local function has_unsaved_edits()
+          local cur_path_bn = abs_path and utils.find_file_buffer(abs_path) or nil
+          return is_modified(main_bufnr) or is_modified(path_bufnr) or is_modified(cur_path_bn)
+        end
+
+        if has_unsaved_edits() then
+          utils.err(
+            (
+              "Merged buffer for '%s' has unsaved changes; refusing to "
+              .. "delete. Save or :bd! to discard, then retry."
+            ):format(entry.path)
+          )
+          return
+        end
+
+        local pre_main_tick = buf_tick(main_bufnr)
+        local pre_path_tick = buf_tick(path_bufnr)
+
+        if config.get_config().view.merge_tool.confirm_delete then
+          local choice = vim.fn.confirm(
+            ("Delete '%s' to accept the %s side's delete?"):format(entry.path, target:upper()),
+            "&Yes\n&No",
+            2,
+            "Question"
+          )
+          if choice ~= 1 then
+            return
+          end
+
+          -- `vim.fn.confirm` pumps the event loop; revalidate view, entry, and
+          -- buffer state before proceeding to touch the filesystem.
+          if lib.get_current_view() ~= view or view.cur_entry ~= entry then
+            utils.warn(
+              ("Aborted deletion of '%s': view state changed during prompt."):format(entry.path)
+            )
+            return
+          end
+          if
+            has_unsaved_edits()
+            or buf_tick(main_bufnr) ~= pre_main_tick
+            or buf_tick(path_bufnr) ~= pre_path_tick
+          then
+            utils.err(
+              (
+                "Merged buffer for '%s' changed during confirmation; "
+                .. "refusing to delete. Save or :bd! to discard, then retry."
+              ):format(entry.path)
+            )
+            return
+          end
+        end
+
+        local adapter = view.adapter or src_file.adapter
+        if not (adapter and adapter.accept_delete) then
+          return
+        end
+
+        -- Refresh snapshots right before `accept_delete` so we can detect any
+        -- edits or autosaves that land while the VCS command is running.
+        path_bufnr = abs_path and utils.find_file_buffer(abs_path) or path_bufnr
+        local pre_del_main_tick = buf_tick(main_bufnr)
+        local pre_del_path_tick = buf_tick(path_bufnr)
+
+        local ok, undo = await(adapter:accept_delete(entry.path, target))
+        if not ok then
+          return
+        end
+
+        await(async.scheduler())
+
+        local main_changed = is_modified(main_bufnr)
+          or (pre_del_main_tick ~= nil and buf_tick(main_bufnr) ~= pre_del_main_tick)
+        local remaining_bn = abs_path and utils.find_file_buffer(abs_path) or nil
+        local path_changed = is_modified(remaining_bn)
+          or (
+            pre_del_path_tick ~= nil
+            and remaining_bn == path_bufnr
+            and buf_tick(remaining_bn) ~= pre_del_path_tick
+          )
+
+        -- Revalidate that the window still belongs to the deleted entry before
+        -- detaching and routing it to null: navigation or a refresh while
+        -- `accept_delete` was in flight may have reused `main_win` for another
+        -- file. Also keep any buffer that changed during deletion.
+        local same_pane = view.cur_entry == entry
+          and main_win
+          and main_win:is_valid()
+          and main_win.file == local_file
+        if not main_changed then
+          if same_pane then
+            main_win:detach_file()
+            main_win:open_null()
+          elseif local_file and main_bufnr and local_file.detach_buffer then
+            local_file:detach_buffer()
+          end
+          if local_file and main_bufnr then
+            local_file.bufnr = nil
+            local_file.loaded = false
+          end
+
+          if main_bufnr and api.nvim_buf_is_valid(main_bufnr) then
+            utils.remove_buffer(false, main_bufnr)
+          end
+        end
+
+        remaining_bn = abs_path and utils.find_file_buffer(abs_path) or nil
+        if
+          remaining_bn
+          and remaining_bn ~= null_bufnr
+          and api.nvim_buf_is_valid(remaining_bn)
+          and not path_changed
+          and not is_modified(remaining_bn)
+        then
+          utils.remove_buffer(false, remaining_bn)
+        end
+
+        if main_changed or path_changed then
+          utils.warn(
+            ("Buffer for '%s' changed during deletion and was preserved."):format(entry.path),
+            true
+          )
+        end
+
+        local msg = ("Accepted %s deletion of '%s'.%s"):format(
+          target:upper(),
+          entry.path,
+          undo and (" Undo with " .. undo) or ""
+        )
+        utils.info(msg, true)
+
+        if view.update_files then
+          view:update_files(
+            nil,
+            vim.schedule_wrap(function()
+              if view.panel and view.panel.highlight_cur_file then
+                view.panel:highlight_cur_file()
+              end
+            end)
+          )
+        end
+        if view.emitter and adapter.has_staging and adapter:has_staging() then
+          view.emitter:emit(EventName.FILES_STAGED, view)
+        end
+        return
       end
 
       local main, bufnr = get_valid_main(view)
@@ -847,7 +1080,7 @@ function M.conflict_choose_side(target)
       end
       ---@cast bufnr integer
 
-      local src_bufnr = diff_copy_target(target)
+      local src_bufnr = src_file and src_file.bufnr
       if not (src_bufnr and api.nvim_buf_is_valid(src_bufnr)) then
         return
       end
