@@ -18,6 +18,9 @@ local M = {}
 -- are rejected on read.
 local SIDECAR_VERSION = 1
 
+-- A second load or save can supersede scheduled work even at the same path.
+local generation = 0
+
 ---Returns `true` if `bufnr` belongs to this plugin's UI.
 ---@param bufnr integer
 ---@return boolean
@@ -374,6 +377,8 @@ function M.save()
     return
   end
 
+  generation = generation + 1
+
   local ok, lib = pcall(require, "diffview.lib")
   if not ok then
     return
@@ -478,12 +483,30 @@ local function read_sidecar()
   return entries, created_paths
 end
 
--- Re-entry guard. `lib.diffview_open` runs adapter bootstraps that pump
--- the event loop via `vim.wait`, so a sibling `SessionLoadPost` firing
--- can schedule another `M.restore` during the wait. Those re-entrant
--- calls would see `bootstrap.done = true` and emit spurious "Not a repo"
--- errors. This collapses sibling firings to a single call.
+-- Adapter discovery pumps the event loop via vim.wait. Replay only the
+-- latest load after the current discovery has unwound.
 local restore_in_progress = false
+local pending_restore ---@type (fun())?
+
+---@return fun(): boolean
+local function load_guard()
+  local id, path = generation, vim.v.this_session
+  return function()
+    return id == generation and path == vim.v.this_session
+  end
+end
+
+-- Constructors register views before returning. Drop only an unopened
+-- view if a nested load won the race, never an existing live tab.
+local function superseded(lib, view, current)
+  if current() then
+    return false
+  end
+  if not view.tabpage then
+    lib.dispose_view(view)
+  end
+  return true
+end
 
 local function warn_failed(err)
   local ok, utils = pcall(require, "diffview.utils")
@@ -518,17 +541,18 @@ end
 
 ---@param lib any
 ---@param entry diffview.session.ViewEntry
-local function restore_diffview_entry(lib, entry)
+---@param current fun(): boolean
+local function restore_diffview_entry(lib, entry, current)
   if type(entry.args) ~= "table" then
     return
   end
   local root = type(entry.literal_cpath) == "string" and entry.literal_cpath or nil
-  local create_ok, view = pcall(lib.diffview_open, entry.args, root)
+  local create_ok, view = pcall(lib.diffview_open, entry.args, root, current)
   if not create_ok then
     warn_failed(view)
     return
   end
-  if not view then
+  if not view or superseded(lib, view, current) then
     return
   end
   -- Cursor positioning is owned by `cursor_map` + `file_open_new`;
@@ -551,17 +575,18 @@ end
 
 ---@param lib any
 ---@param entry diffview.session.ViewEntry
-local function restore_file_history_entry(lib, entry)
+---@param current fun(): boolean
+local function restore_file_history_entry(lib, entry, current)
   if type(entry.args) ~= "table" then
     return
   end
   local range = type(entry.range) == "table" and entry.range or nil
-  local create_ok, view = pcall(lib.file_history, range, entry.args)
+  local create_ok, view = pcall(lib.file_history, range, entry.args, current)
   if not create_ok then
     warn_failed(view)
     return
   end
-  if not view then
+  if not view or superseded(lib, view, current) then
     return
   end
   local cursor_map = sanitize_cursor_map(entry.cursor_map)
@@ -583,28 +608,18 @@ local function restore_file_history_entry(lib, entry)
   end
 end
 
----Re-open the diffview views captured in the sidecar associated with the
----current session, in approximately their original tab order.
-function M.restore()
+---@param entries diffview.session.ViewEntry[]
+---@param current fun(): boolean
+local function replay(entries, current)
+  if not current() or not enabled() or #entries == 0 then
+    return
+  end
   if restore_in_progress then
-    return
-  end
-  if not enabled() then
-    return
-  end
-  local entries, created_paths = read_sidecar()
-  if not entries then
-    return
-  end
-
-  -- Run unconditionally so callers that bypass `cleanup` still get the
-  -- buflist cleaned. `_create_local_buffer` re-lists the selected file
-  -- when the view opens.
-  if created_paths then
-    unlist_stale_locals(created_paths)
-  end
-
-  if #entries == 0 then
+    -- A newer load reached its second tick inside an adapter bootstrap.
+    -- Resume it once the old constructor has returned.
+    pending_restore = function()
+      replay(entries, current)
+    end
     return
   end
 
@@ -636,16 +651,37 @@ function M.restore()
   restore_in_progress = true
   local ok, err = pcall(function()
     for _, entry in ipairs(entries) do
+      if not current() then
+        break
+      end
       if entry.kind == "diffview_open" then
-        restore_diffview_entry(lib, entry)
+        restore_diffview_entry(lib, entry, current)
       elseif entry.kind == "file_history" then
-        restore_file_history_entry(lib, entry)
+        restore_file_history_entry(lib, entry, current)
       end
     end
   end)
   restore_in_progress = false
+  if pending_restore then
+    vim.schedule(pending_restore)
+    pending_restore = nil
+  end
   if not ok then
     warn_failed(err)
+  end
+end
+
+---Re-open the current session's saved views. Direct callers bypass
+---SessionLoadPost cleanup, so unlist stale LOCALs here as well.
+function M.restore()
+  if restore_in_progress or not enabled() then
+    return
+  end
+  local entries, created_paths = read_sidecar()
+  if entries then
+    local current = load_guard()
+    unlist_stale_locals(created_paths or {})
+    replay(entries, current)
   end
 end
 
@@ -699,12 +735,22 @@ function M.setup()
     -- window). The next tick drops into `[No Name]` instead.
     callback = function()
       remember_session()
+      -- A session script can emit SessionLoadPost for multiple buffers.
+      generation = generation + 1
+      local current = load_guard()
       vim.schedule(function()
+        if not current() then
+          return
+        end
         local entries, created_paths = read_sidecar()
         cleanup(created_paths, entries)
-        -- Defer restore so TabClosed/WinClosed autocmds queued by
-        -- cleanup fire before any view is created.
-        vim.schedule(M.restore)
+        -- Let TabClosed/WinClosed run before opening views. Use the
+        -- same sidecar as cleanup, even if another writer replaces it.
+        if entries then
+          vim.schedule(function()
+            replay(entries, current)
+          end)
+        end
       end)
     end,
   })
