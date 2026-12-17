@@ -257,9 +257,7 @@ local function resolve_git_overview_adapter()
   return nil, nil
 end
 
----Open the cross-worktree overview for the current repository.
----Skeleton: git-only, no base/stat collection yet; later passes extend it.
-function M.worktree_overview()
+local function discover_overview_adapter()
   -- Try `get_adapter` first so a worktree-rooted invocation remembers
   -- *which* worktree we were in; the overview stars that row. We fall
   -- through to the Git-specific resolver when `get_adapter` returns
@@ -274,6 +272,25 @@ function M.worktree_overview()
     local resolved
     resolved, hint = resolve_git_overview_adapter()
     adapter = resolved or adapter
+  end
+  return adapter, cwd_path, hint
+end
+
+---Open the cross-worktree overview for the current repository.
+function M.worktree_overview()
+  local git = config.get_config().git_cmd[1]
+  if vim.fn.executable(git) ~= 1 then
+    utils.warn(("DiffviewWorktreeOverview: configured git_cmd is not executable: %s"):format(git))
+    return
+  end
+
+  -- A successful executable check doesn't guarantee the OS can spawn
+  -- the command. Keep discovery failures separate from view errors.
+  local ok, adapter, cwd_path, hint = pcall(discover_overview_adapter)
+  if not ok then
+    logger:warn(tostring(adapter))
+    utils.warn(("DiffviewWorktreeOverview: failed to probe repositories with %s"):format(git))
+    return
   end
   if not adapter then
     if hint == "bare_no_linked" then
