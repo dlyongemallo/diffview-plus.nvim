@@ -299,7 +299,7 @@ Job.start = async.wrap(function(self, callback)
 
   self._started = true
 
-  local handle, pid
+  local handle
 
   -- The process-exit callback and the stdio EOF callbacks can fire in any
   -- order on the libuv loop. Closing the pipes from the exit callback (via
@@ -369,7 +369,10 @@ Job.start = async.wrap(function(self, callback)
     finalize()
   end
 
-  handle, pid = uv.spawn(self.command, {
+  -- `uv.spawn` returns `(handle, pid)` on success, `(nil, err_name, err_msg)`
+  -- on failure. Capture all three slots so the failure path can report why.
+  local pid_or_err_name, spawn_err_msg
+  handle, pid_or_err_name, spawn_err_msg = uv.spawn(self.command, {
     args = self.args,
     stdio = { self.p_in, self.p_out, self.p_err },
     cwd = self.cwd,
@@ -385,12 +388,31 @@ Job.start = async.wrap(function(self, callback)
   end)
 
   if not handle then
+    -- Spawn can fail when the `cwd` was removed between job creation and
+    -- spawn, or the executable is missing. Report through the normal
+    -- callback path instead of throwing, so a racing background refresh
+    -- against a torn-down repo surfaces as a job failure rather than a
+    -- coroutine panic that spews "Error executing luv callback" into
+    -- unrelated contexts.
     try_close(self.p_out, self.p_err, self.p_in)
-    error("Failed to spawn job!")
+    local err = fmt(
+      "Failed to spawn job: %s (%s)",
+      spawn_err_msg or "unknown error",
+      tostring(pid_or_err_name or "?")
+    )
+    self.code = -1
+    self._done = true
+    local log = not self.log_opt.silent and logger or logger.mock --[[@as Logger ]]
+    log:error(err)
+    for _, listener in ipairs(self.on_exit_listeners) do
+      listener(self, false, err)
+    end
+    callback(false, err)
+    return
   end
 
   self.handle = handle
-  self.pid = pid --[[@as integer ]]
+  self.pid = pid_or_err_name --[[@as integer ]]
 
   self:handle_reader(self.p_out, self.stdout, "out", on_eof)
   self:handle_reader(self.p_err, self.stderr, "err", on_eof)
