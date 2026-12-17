@@ -31,12 +31,6 @@ return function(view)
       if file then
         file.layout:detach_files()
       end
-
-      for _, entry in ipairs(view.panel.entries) do
-        for _, f in ipairs(entry.files) do
-          f.layout:restore_winopts()
-        end
-      end
     end,
     file_open_new = function(_, entry)
       -- See `DiffView`'s listener: drop bridged events from sibling

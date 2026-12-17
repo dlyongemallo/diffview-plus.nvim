@@ -47,6 +47,8 @@ end
 ---@field package _staged_layout? Layout # Incoming layout staged during a cross-class swap so `_null_layout` can cancel it.
 local StandardView = oop.create_class("StandardView", View.__get())
 
+StandardView.manages_scrollopt = true
+
 ---Exposed for the file-history walk, whose reads yield the same way the
 ---swap does and must stop for the same reasons.
 StandardView.swap_cancelled = swap_cancelled
@@ -446,9 +448,11 @@ function StandardView:init_layout()
   local curwin = api.nvim_get_current_win()
 
   self:use_layout(StandardView.get_temp_layout())
-  -- Apply per-view `'diffopt'` overrides (e.g., stripping `filler` for ribbon
-  -- layouts) before `cur_layout:create()` opens windows and renders ribbons.
+  -- Apply per-view global option overrides (e.g., `'diffopt'` and
+  -- `'scrollopt'`) before `cur_layout:create()` opens windows and renders
+  -- ribbons.
   self:apply_diffopt()
+  self:apply_scrollopt()
   self.cur_layout:create()
   vim.t[self.tabpage].diffview_view_initialized = true
 

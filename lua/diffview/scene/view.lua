@@ -9,6 +9,7 @@ local Diff4Mixed = lazy.access("diffview.scene.layouts.diff_4_mixed", "Diff4Mixe
 local EventEmitter = lazy.access("diffview.events", "EventEmitter") ---@type EventEmitter|LazyModule
 local File = lazy.access("diffview.vcs.file", "File") ---@type vcs.File|LazyModule
 local Signal = lazy.access("diffview.control", "Signal") ---@type Signal|LazyModule
+local Window = lazy.access("diffview.scene.window", "Window") ---@type Window|LazyModule
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local oop = lazy.require("diffview.oop") ---@module "diffview.oop"
 local utils = lazy.require("diffview.utils") ---@module "diffview.utils"
@@ -347,6 +348,49 @@ local function sync_diffopt(view, layout)
   apply_diffopt(view, layout)
 end
 
+-- Global `'scrollopt'` value applied while a diffing view's tabpage is active.
+local DIFF_SCROLLOPT = "ver,hor,jump"
+
+---Apply Diffview's process-global `'scrollopt'` override while `view`'s
+---tabpage is active, saving the user's original value once per visit and
+---preserving any manual mid-session user edits.
+---@param view View
+local function apply_scrollopt(view)
+  if not view.manages_scrollopt then
+    return
+  end
+  if view.tabpage and not view:is_cur_tabpage() then
+    return
+  end
+
+  if view._saved_scrollopt == nil then
+    view._saved_scrollopt = vim.o.scrollopt
+  elseif view._applied_scrollopt ~= nil and vim.o.scrollopt ~= view._applied_scrollopt then
+    -- Preserve manual mid-session user edits to `'scrollopt'`.
+    return
+  end
+
+  if vim.o.scrollopt ~= DIFF_SCROLLOPT then
+    api.nvim_set_option_value("scrollopt", DIFF_SCROLLOPT, {})
+  end
+  view._applied_scrollopt = vim.o.scrollopt
+end
+
+---Restore `'scrollopt'` saved by `apply_scrollopt`, preserving any manual
+---mid-session user edits.
+---@param view View
+local function restore_scrollopt(view)
+  if view._saved_scrollopt ~= nil then
+    if view._applied_scrollopt == nil or vim.o.scrollopt == view._applied_scrollopt then
+      if vim.o.scrollopt ~= view._saved_scrollopt then
+        api.nvim_set_option_value("scrollopt", view._saved_scrollopt, {})
+      end
+    end
+    view._saved_scrollopt = nil
+  end
+  view._applied_scrollopt = nil
+end
+
 ---@enum LayoutMode
 local LayoutMode = oop.enum({
   HORIZONTAL = 1,
@@ -368,10 +412,16 @@ local LayoutMode = oop.enum({
 ---@field _saved_diffopt string[]? Per-view saved diffopt value before overrides.
 ---@field _applied_diffopt string? Per-view `diffopt` string written on first apply.
 ---@field _diffopt_changes table<string, diffview.DiffoptChange>? Per-key `diffopt` mutations applied by this view.
+---@field _saved_scrollopt string? Per-view saved `scrollopt` value before override.
+---@field _applied_scrollopt string? Per-view `scrollopt` value written on apply.
+---@field _tracked_local_bufs table<integer, boolean> LOCAL buffers whose winopt baselines are owned by this view.
+---@field manages_scrollopt boolean Whether this view manages global `'scrollopt'` while active.
 ---@field _ribbons_stripped_filler? boolean Marker set while this view has stripped `filler`/`linematch:*` for connector ribbons.
 ---@field _connector_ribbons_enabled? boolean Per-view runtime toggle override for connector ribbons.
 ---@field _global_callbacks table<any, function> # Callbacks registered on the global emitter, keyed by event.
 local View = oop.create_class("View")
+
+View.manages_scrollopt = false
 
 ---@diagnostic disable unused-local
 
@@ -395,6 +445,7 @@ function View:init(opt)
   self.ready = utils.sate(opt.ready, false)
   self.closing = utils.sate(opt.closing, Signal())
   self._global_callbacks = {}
+  self._tracked_local_bufs = {}
 
   local function wrap_event(event)
     local cb = function(_, view, ...)
@@ -411,12 +462,16 @@ function View:init(opt)
 
   wrap_event("view_closed")
 
-  -- Apply/restore diffopt overrides on tab enter/leave.
+  -- Apply/restore global option overrides and LOCAL buffer winopt baselines
+  -- on tab enter/leave.
   self.emitter:on("tab_enter", function()
     apply_diffopt(self)
+    apply_scrollopt(self)
   end)
   self.emitter:on("tab_leave", function()
     restore_diffopt(self)
+    restore_scrollopt(self)
+    Window.on_view_tab_leave(self)
   end)
 end
 
@@ -429,6 +484,7 @@ function View:open()
   self.tabpage = api.nvim_get_current_tabpage()
   self:init_layout()
   apply_diffopt(self)
+  apply_scrollopt(self)
   self:post_open()
   DiffviewGlobal.emitter:emit("view_opened", self)
   DiffviewGlobal.emitter:emit("view_enter", self)
@@ -447,7 +503,9 @@ function View:close(opts)
 
   if self.tabpage and api.nvim_tabpage_is_valid(self.tabpage) then
     DiffviewGlobal.emitter:emit("view_leave", self)
+    Window.mark_view_active_bufs_dirty(self)
     restore_diffopt(self)
+    restore_scrollopt(self)
 
     if #api.nvim_list_tabpages() == 1 then
       vim.cmd("tabnew")
@@ -458,7 +516,14 @@ function View:close(opts)
     if not ok and type(err) == "string" and err:match("E445") then
       vim.cmd("tabclose! " .. pagenr)
     end
+  else
+    restore_diffopt(self)
+    restore_scrollopt(self)
   end
+
+  -- Repair and release LOCAL buffer baselines after the tabpage's windows
+  -- have closed (so Neovim's `close_buffer` snapshot has already run).
+  Window.on_view_close(self)
 
   DiffviewGlobal.emitter:emit("view_closed", self)
 
@@ -479,6 +544,17 @@ end
 ---connector ribbons are active). Safe to call repeatedly.
 function View:apply_diffopt()
   apply_diffopt(self)
+end
+
+---Apply this view's `'scrollopt'` override while its tabpage is active. Safe
+---to call repeatedly.
+function View:apply_scrollopt()
+  apply_scrollopt(self)
+end
+
+---Restore this view's saved `'scrollopt'` value.
+function View:restore_scrollopt()
+  restore_scrollopt(self)
 end
 
 ---Re-synchronise view-level `'diffopt'` overrides (e.g., before/after swapping
@@ -631,9 +707,11 @@ end
 
 M._test = {
   apply_diffopt = apply_diffopt,
+  apply_scrollopt = apply_scrollopt,
   get_diffopt_list = get_diffopt_parts,
   remove_diffopt_entries = remove_diffopt_entries,
   restore_diffopt = restore_diffopt,
+  restore_scrollopt = restore_scrollopt,
   sync_diffopt = sync_diffopt,
 }
 

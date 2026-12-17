@@ -9,6 +9,7 @@ local oop = require("diffview.oop")
 
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local inline_diff = lazy.require("diffview.scene.inline_diff") ---@module "diffview.scene.inline_diff"
+local Window = lazy.access("diffview.scene.window", "Window") ---@type Window|LazyModule
 
 local api = vim.api
 local M = {}
@@ -539,17 +540,18 @@ function Diff1Inline:_update_folds()
       and vim.wo.foldmethod == "expr"
       and vim.wo.foldexpr == INLINE_FOLDEXPR
     if not configured then
-      vim.wo.foldmethod = "expr"
-      vim.wo.foldexpr = INLINE_FOLDEXPR
-      vim.wo.foldenable = true
-      vim.wo.foldlevel = conf.view.foldlevel
+      api.nvim_set_option_value("foldmethod", "expr", { scope = "local", win = winid })
+      api.nvim_set_option_value("foldexpr", INLINE_FOLDEXPR, { scope = "local", win = winid })
+      api.nvim_set_option_value("foldenable", true, { scope = "local", win = winid })
+      api.nvim_set_option_value("foldlevel", conf.view.foldlevel, { scope = "local", win = winid })
       self._fold_bufnr = bufnr
     else
       -- Reassigning 'foldexpr' invalidates expression folds without resetting
       -- folds the user manually opened or closed, unlike zX/'foldlevel'.
-      vim.wo.foldexpr = INLINE_FOLDEXPR
+      api.nvim_set_option_value("foldexpr", INLINE_FOLDEXPR, { scope = "local", win = winid })
     end
   end)
+  Window.mark_buf_dirty(bufnr)
 end
 
 ---Install window-scoped state once the b buffer is visible: turn off
@@ -572,16 +574,18 @@ function Diff1Inline:_install_window_hooks()
 
   -- Turn off native diff mode on this window so the unified extmark rendering
   -- isn't fighting with diff folds/scrollbind.
-  pcall(api.nvim_set_option_value, "diff", false, { win = winid })
-  pcall(api.nvim_set_option_value, "scrollbind", false, { win = winid })
-  pcall(api.nvim_set_option_value, "cursorbind", false, { win = winid })
+  pcall(api.nvim_set_option_value, "diff", false, { scope = "local", win = winid })
+  pcall(api.nvim_set_option_value, "scrollbind", false, { scope = "local", win = winid })
+  pcall(api.nvim_set_option_value, "cursorbind", false, { scope = "local", win = winid })
 
   if config.get_config().view.inline.fold_unchanged then
     self:_update_folds()
   else
-    pcall(api.nvim_set_option_value, "foldmethod", "manual", { win = winid })
-    pcall(api.nvim_set_option_value, "foldenable", false, { win = winid })
+    pcall(api.nvim_set_option_value, "foldmethod", "manual", { scope = "local", win = winid })
+    pcall(api.nvim_set_option_value, "foldenable", false, { scope = "local", win = winid })
   end
+
+  Window.mark_buf_dirty(bufnr)
 
   inline_diff.attach_to_window(bufnr, winid)
   register_repaint_autocmds(self, bufnr)

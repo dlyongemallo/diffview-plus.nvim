@@ -437,6 +437,496 @@ describe("scrollbind/cursorbind cleanup (431ee89)", function()
 end)
 
 -----------------------------------------------------------------------
+-- Window winopt lifecycle: Diffview's window-local options must stay
+-- local (`w_onebuf_opt`), must not leak via `b_wininfo` on tab leave,
+-- file switch (`diffoff!` + swap), `gf`/`:edit`, or view close, and
+-- must free all tracked baselines once owning views close.
+-----------------------------------------------------------------------
+
+describe("window winopt lifecycle", function()
+  local lib = require("diffview.lib")
+  local Diff1Inline = require("diffview.scene.layouts.diff_1_inline").Diff1Inline
+  local StandardView = require("diffview.scene.views.standard.standard_view").StandardView
+  local api = vim.api
+
+  local saved_go = {}
+  local saved_views = {}
+  local created_bufs = {}
+  local created_files = {}
+
+  local function setlocal(win_id, option, value)
+    api.nvim_set_option_value(option, value, { scope = "local", win = win_id })
+  end
+
+  local function make_temp_file_buf(lines)
+    local path = vim.fn.tempname()
+    vim.fn.writefile(lines or { "line 1", "line 2", "line 3" }, path)
+    created_files[#created_files + 1] = path
+    local b = vim.fn.bufadd(path)
+    vim.fn.bufload(b)
+    created_bufs[#created_bufs + 1] = b
+    return b, path
+  end
+
+  local function make_local_file(bufnr, path)
+    local adapter = {
+      ctx = { toplevel = vim.uv.cwd(), dir = vim.uv.cwd() },
+      is_binary = function()
+        return false
+      end,
+    }
+    local f = File({
+      adapter = adapter,
+      path = path or "test.lua",
+      kind = "working",
+      rev = GitRev(RevType.LOCAL),
+    })
+    f.bufnr = bufnr
+    f.loaded = true
+    return f
+  end
+
+  local function register_fake_view(tabpage, windows)
+    local view = StandardView({ default_layout = {}, panel = {} })
+    view.tabpage = tabpage
+    view.cur_layout = { windows = windows }
+    table.insert(lib.views, view)
+    return view
+  end
+
+  before_each(function()
+    saved_go = {
+      diff = vim.go.diff,
+      scrollbind = vim.go.scrollbind,
+      cursorbind = vim.go.cursorbind,
+      foldmethod = vim.go.foldmethod,
+      foldexpr = vim.go.foldexpr,
+      foldlevel = vim.go.foldlevel,
+      foldenable = vim.go.foldenable,
+      foldcolumn = vim.go.foldcolumn,
+      winbar = vim.go.winbar,
+      winhighlight = vim.go.winhighlight,
+      scrollopt = vim.o.scrollopt,
+    }
+    saved_views = vim.list_extend({}, lib.views)
+    created_bufs = {}
+    created_files = {}
+
+    vim.cmd("silent! tabonly! | silent! only!")
+    vim.go.foldmethod = "marker"
+    vim.go.foldlevel = 99
+    vim.go.foldenable = false
+    vim.go.foldcolumn = "0"
+    vim.go.winbar = ""
+    vim.go.winhighlight = ""
+    vim.o.scrollopt = "ver,jump"
+  end)
+
+  after_each(function()
+    lib.views = saved_views
+    vim.cmd("silent! tabonly! | silent! only!")
+    for _, b in ipairs(created_bufs) do
+      Window.winopt_store[b] = nil
+      Window._winopt_meta[b] = nil
+      if api.nvim_buf_is_valid(b) then
+        pcall(api.nvim_buf_delete, b, { force = true })
+      end
+    end
+    for _, path in ipairs(created_files) do
+      vim.fn.delete(path)
+    end
+    for k, v in pairs(saved_go) do
+      if k == "scrollopt" then
+        vim.o.scrollopt = v
+      else
+        vim.go[k] = v
+      end
+    end
+  end)
+
+  it("apply_file_winopts keeps options window-local so :edit other resets them", function()
+    local b1, path1 = make_temp_file_buf()
+    local _, path2 = make_temp_file_buf()
+    vim.cmd("tabnew")
+    local diff_winid = api.nvim_get_current_win()
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    setlocal(diff_winid, "foldmethod", "indent")
+    setlocal(diff_winid, "foldlevel", 42)
+
+    local win = Window({ id = diff_winid })
+    win:set_file(make_local_file(b1, path1))
+    local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+    win:_save_winopts()
+    win:apply_file_winopts()
+    api.nvim_set_option_value(
+      "winbar",
+      " WORKING TREE - test",
+      { scope = "local", win = diff_winid }
+    )
+
+    -- Global defaults must stay untouched.
+    eq("marker", vim.go.foldmethod)
+    eq(99, vim.go.foldlevel)
+
+    -- Simulate raw `gf` / `:edit other` inside the diff pane.
+    vim.cmd("edit " .. vim.fn.fnameescape(path2))
+
+    eq("marker", vim.wo[diff_winid].foldmethod)
+    eq(99, vim.wo[diff_winid].foldlevel)
+    assert.is_false(vim.wo[diff_winid].diff)
+    assert.is_false(vim.wo[diff_winid].scrollbind)
+    eq("", vim.wo[diff_winid].winbar)
+
+    Window.on_view_close(view)
+  end)
+
+  it("repairs outgoing LOCAL buffer b_wininfo synchronously on raw :edit other", function()
+    local home_winid = api.nvim_get_current_win()
+    local b1, path1 = make_temp_file_buf()
+    local _, path2 = make_temp_file_buf()
+
+    vim.cmd("tabnew")
+    local diff_winid = api.nvim_get_current_win()
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    setlocal(diff_winid, "foldmethod", "indent")
+    setlocal(diff_winid, "foldlevel", 42)
+
+    local win = Window({ id = diff_winid })
+    win:set_file(make_local_file(b1, path1))
+    local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+    win:_save_winopts()
+    win:apply_file_winopts()
+    -- Clear `diff` to match non-diff layouts (`diff1_inline`, `diffoff!`) where
+    -- Neovim does not skip `b_wininfo` on subsequent opens.
+    setlocal(diff_winid, "diff", false)
+    api.nvim_set_option_value(
+      "winbar",
+      " WORKING TREE - test",
+      { scope = "local", win = diff_winid }
+    )
+
+    -- Raw `:edit` out of the diff pane; BufLeave + BufEnter repairs `b1`'s
+    -- `b_wininfo` synchronously (no `vim.wait` needed).
+    vim.cmd("edit " .. vim.fn.fnameescape(path2))
+
+    vim.cmd("tabfirst")
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    eq("indent", vim.wo[home_winid].foldmethod)
+    eq(42, vim.wo[home_winid].foldlevel)
+    assert.is_false(vim.wo[home_winid].scrollbind)
+    eq("", vim.wo[home_winid].winbar)
+
+    Window.on_view_close(view)
+  end)
+
+  it("does not interfere when an unrelated window leaves the same LOCAL buffer", function()
+    local b1, path1 = make_temp_file_buf()
+    local _, path2 = make_temp_file_buf()
+    local user_winid = api.nvim_get_current_win()
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    setlocal(user_winid, "foldmethod", "syntax")
+
+    vim.cmd("tabnew")
+    local diff_winid = api.nvim_get_current_win()
+    api.nvim_win_set_buf(diff_winid, b1)
+    setlocal(diff_winid, "foldmethod", "indent")
+
+    local win = Window({ id = diff_winid })
+    win:set_file(make_local_file(b1, path1))
+    local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+    win:_save_winopts()
+    win:apply_file_winopts()
+
+    -- Leaving `b1` in the user's editing window must not mark `b1` clean or
+    -- alter the user's window.
+    vim.cmd("tabfirst")
+    vim.cmd("edit " .. vim.fn.fnameescape(path2))
+    eq("marker", vim.wo[user_winid].foldmethod)
+    assert.is_true(Window._winopt_meta[b1].dirty)
+
+    Window.on_view_close(view)
+  end)
+
+  it(
+    "repairs b_wininfo synchronously across diffoff! + file switch and frees all baselines on view close",
+    function()
+      local home_winid = api.nvim_get_current_win()
+      local b1, path1 = make_temp_file_buf()
+      local b2, path2 = make_temp_file_buf()
+
+      vim.cmd("tabnew")
+      local diff_winid = api.nvim_get_current_win()
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      setlocal(diff_winid, "foldmethod", "indent")
+      setlocal(diff_winid, "foldlevel", 42)
+
+      local win = Window({ id = diff_winid })
+      local f1 = make_local_file(b1, path1)
+      local f2 = make_local_file(b2, path2)
+      win:set_file(f1)
+      local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+      win:_save_winopts()
+      win:apply_file_winopts()
+      api.nvim_set_option_value(
+        "winbar",
+        " WORKING TREE - f1",
+        { scope = "local", win = diff_winid }
+      )
+
+      -- Simulate `Layout:open_files` switching from `f1` to `f2`: `diffoff!`
+      -- clears `diff` while leaving `foldmethod=diff`, `scrollbind=true`, etc.,
+      -- then `open_null` / `open_file` swaps the buffer.
+      vim.cmd("diffoff!")
+      win:open_null()
+
+      -- Baseline for `b1` stays owned by `view` for revisit, and `b1`'s
+      -- `b_wininfo` is already repaired synchronously.
+      assert.is_not_nil(Window.winopt_store[b1])
+      assert.is_false(Window._winopt_meta[b1].dirty)
+
+      -- Open `f2` in the same pane.
+      win:set_file(f2)
+      api.nvim_win_set_buf(diff_winid, b2)
+      setlocal(diff_winid, "foldmethod", "expr")
+      win:_save_winopts()
+      win:apply_file_winopts()
+
+      -- Close the view: BOTH `b1` (navigated past earlier!) and `b2` (active at
+      -- close) must be freed from `winopt_store` and `_winopt_meta`.
+      Window.mark_view_active_bufs_dirty(view)
+      vim.cmd("tabclose")
+      Window.on_view_close(view)
+
+      assert.is_nil(Window.winopt_store[b1])
+      assert.is_nil(Window._winopt_meta[b1])
+      assert.is_nil(Window.winopt_store[b2])
+      assert.is_nil(Window._winopt_meta[b2])
+
+      -- Opening `path1` in the ordinary tab must inherit `indent` / `42`, not
+      -- Diffview's tainted options.
+      api.nvim_set_current_win(home_winid)
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      eq("indent", vim.wo[home_winid].foldmethod)
+      eq(42, vim.wo[home_winid].foldlevel)
+      assert.is_false(vim.wo[home_winid].scrollbind)
+      eq("", vim.wo[home_winid].winbar)
+    end
+  )
+
+  it("keeps baseline alive across two views sharing a LOCAL buffer until both close", function()
+    local b1, path1 = make_temp_file_buf()
+
+    vim.cmd("tabnew")
+    local w1 = api.nvim_get_current_win()
+    api.nvim_win_set_buf(w1, b1)
+    setlocal(w1, "foldmethod", "indent")
+    local win1 = Window({ id = w1 })
+    win1:set_file(make_local_file(b1, path1))
+    local view1 = register_fake_view(api.nvim_get_current_tabpage(), { win1 })
+    win1:_save_winopts()
+    win1:apply_file_winopts()
+
+    vim.cmd("tabnew")
+    local w2 = api.nvim_get_current_win()
+    api.nvim_win_set_buf(w2, b1)
+    setlocal(w2, "foldmethod", "diff")
+    local win2 = Window({ id = w2 })
+    win2:set_file(make_local_file(b1, path1))
+    local view2 = register_fake_view(api.nvim_get_current_tabpage(), { win2 })
+    -- Second view must preserve view1's original baseline, not snapshot "diff".
+    win2:_save_winopts()
+    eq("indent", Window.winopt_store[b1].foldmethod)
+
+    -- Closing view2 preserves the baseline for view1.
+    Window.mark_view_active_bufs_dirty(view2)
+    vim.cmd("tabclose")
+    Window.on_view_close(view2)
+    assert.is_not_nil(Window.winopt_store[b1])
+    eq("indent", Window.winopt_store[b1].foldmethod)
+
+    -- Closing view1 frees the baseline completely.
+    Window.mark_view_active_bufs_dirty(view1)
+    vim.cmd("tabclose")
+    Window.on_view_close(view1)
+    assert.is_nil(Window.winopt_store[b1])
+    assert.is_nil(Window._winopt_meta[b1])
+  end)
+
+  it("on_view_tab_leave repairs active LOCAL buffer b_wininfo synchronously", function()
+    local home_winid = api.nvim_get_current_win()
+    local b1, path1 = make_temp_file_buf()
+
+    vim.cmd("tabnew")
+    local diff_winid = api.nvim_get_current_win()
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    setlocal(diff_winid, "foldmethod", "indent")
+    setlocal(diff_winid, "foldlevel", 42)
+
+    local win = Window({ id = diff_winid })
+    win:set_file(make_local_file(b1, path1))
+    local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+    win:_save_winopts()
+    win:apply_file_winopts()
+    api.nvim_set_option_value("winbar", " WORKING TREE - f1", { scope = "local", win = diff_winid })
+
+    -- Leave the Diffview tab while the diff pane stays open in the background.
+    Window.on_view_tab_leave(view)
+    vim.cmd("tabfirst")
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+
+    eq("indent", vim.wo[home_winid].foldmethod)
+    eq(42, vim.wo[home_winid].foldlevel)
+    assert.is_false(vim.wo[home_winid].diff)
+    eq("", vim.wo[home_winid].winbar)
+    -- Store stays alive while the view is still open.
+    assert.is_not_nil(Window.winopt_store[b1])
+
+    Window.on_view_close(view)
+  end)
+
+  it("preserves custom local winbar and global winbar inheritance", function()
+    local home_winid = api.nvim_get_current_win()
+    local b1, path1 = make_temp_file_buf()
+    local b2, path2 = make_temp_file_buf()
+    vim.go.winbar = "GLOBAL_WB"
+
+    vim.cmd("tabnew")
+    local diff_winid = api.nvim_get_current_win()
+
+    -- Buffer 1 inherits global winbar (local winbar is empty).
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    setlocal(diff_winid, "winbar", "")
+    local win = Window({ id = diff_winid })
+    win:set_file(make_local_file(b1, path1))
+    local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+    win:_save_winopts()
+    eq("", Window.winopt_store[b1].winbar)
+    win:apply_file_winopts()
+    setlocal(diff_winid, "diff", false)
+    setlocal(diff_winid, "winbar", " WORKING TREE - b1")
+
+    -- Buffer 2 has a custom local winbar.
+    vim.cmd("vsplit")
+    local diff_winid2 = api.nvim_get_current_win()
+    vim.cmd("edit " .. vim.fn.fnameescape(path2))
+    setlocal(diff_winid2, "winbar", "CUSTOM_LOCAL_WB")
+    local win2 = Window({ id = diff_winid2 })
+    win2:set_file(make_local_file(b2, path2))
+    view.cur_layout.windows = { win, win2 }
+    win2:_save_winopts()
+    eq("CUSTOM_LOCAL_WB", Window.winopt_store[b2].winbar)
+    win2:apply_file_winopts()
+    setlocal(diff_winid2, "diff", false)
+    setlocal(diff_winid2, "winbar", " WORKING TREE - b2")
+
+    Window.mark_view_active_bufs_dirty(view)
+    vim.cmd("tabclose")
+    Window.on_view_close(view)
+
+    api.nvim_set_current_win(home_winid)
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    eq("GLOBAL_WB", vim.wo[home_winid].winbar)
+    eq("", api.nvim_get_option_value("winbar", { scope = "local", win = home_winid }))
+
+    vim.cmd("edit " .. vim.fn.fnameescape(path2))
+    eq("CUSTOM_LOCAL_WB", vim.wo[home_winid].winbar)
+  end)
+
+  it("_save_winopts skips NULL_FILE and fills fold opts on later non-skip_fold opens", function()
+    local null_bufnr = File._get_null_buffer()
+    local winid = api.nvim_get_current_win()
+    api.nvim_win_set_buf(winid, null_bufnr)
+    local null_win = Window({ id = winid })
+    null_win:set_file(make_local_file(null_bufnr, "deleted.lua"))
+    null_win:_save_winopts()
+    assert.is_nil(Window.winopt_store[null_bufnr])
+
+    local b1, path1 = make_temp_file_buf()
+    api.nvim_win_set_buf(winid, b1)
+    setlocal(winid, "foldmethod", "indent")
+    setlocal(winid, "foldexpr", "MyFoldExpr()")
+    local win = Window({ id = winid })
+    win:set_file(make_local_file(b1, path1))
+
+    -- Solo content side skips fold options initially.
+    win:_save_winopts({ skip_fold = true })
+    assert.is_nil(Window.winopt_store[b1].foldmethod)
+    assert.is_nil(Window.winopt_store[b1].foldexpr)
+
+    -- Switching later to a layout that sets fold options captures them cleanly.
+    win:_save_winopts({ skip_fold = false })
+    eq("indent", Window.winopt_store[b1].foldmethod)
+    eq("MyFoldExpr()", Window.winopt_store[b1].foldexpr)
+  end)
+
+  it("raw :close (WinClosed) repairs b_wininfo and BufWipeout frees store entries", function()
+    local home_winid = api.nvim_get_current_win()
+    local b1, path1 = make_temp_file_buf()
+
+    vim.cmd("tabnew")
+    vim.cmd("vsplit")
+    local diff_winid = api.nvim_get_current_win()
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    setlocal(diff_winid, "foldmethod", "indent")
+    setlocal(diff_winid, "foldlevel", 33)
+
+    local win = Window({ id = diff_winid })
+    win:set_file(make_local_file(b1, path1))
+    local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+    win:_save_winopts()
+    win:apply_file_winopts()
+    setlocal(diff_winid, "diff", false)
+
+    -- Close the pane directly without routing through `Window:close`.
+    api.nvim_win_close(diff_winid, true)
+    vim.wait(50, function()
+      return Window._winopt_meta[b1] and not Window._winopt_meta[b1].dirty
+    end)
+
+    vim.cmd("tabfirst")
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    eq("indent", vim.wo[home_winid].foldmethod)
+    eq(33, vim.wo[home_winid].foldlevel)
+
+    -- Wiping the buffer cleans up `winopt_store`, `_winopt_meta`, and the
+    -- view's tracked set.
+    vim.cmd("enew")
+    api.nvim_buf_delete(b1, { force = true })
+    assert.is_nil(Window.winopt_store[b1])
+    assert.is_nil(Window._winopt_meta[b1])
+    assert.is_nil(view._tracked_local_bufs[b1])
+  end)
+
+  it("Diff1Inline keeps fold and diff option writes strictly window-local", function()
+    local b1, path1 = make_temp_file_buf({ "a", "b", "c", "d" })
+    vim.cmd("tabnew")
+    local winid = api.nvim_get_current_win()
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+
+    vim.go.foldmethod = "marker"
+    vim.go.foldexpr = "0"
+    vim.go.foldlevel = 99
+    vim.go.foldenable = false
+    vim.go.diff = false
+
+    local win = Window({ id = winid })
+    win:set_file(make_local_file(b1, path1))
+    local layout = setmetatable({ b = win }, { __index = Diff1Inline })
+    layout:_install_window_hooks()
+
+    -- Window-local options were set on `winid`, while global defaults stayed clean.
+    eq("marker", vim.go.foldmethod)
+    eq("0", vim.go.foldexpr)
+    eq(99, vim.go.foldlevel)
+    assert.is_false(vim.go.foldenable)
+    assert.is_false(vim.go.diff)
+  end)
+end)
+
+-----------------------------------------------------------------------
 -- e91acae: disable inlay hints in non-LOCAL buffers.
 -- The fix calls vim.lsp.inlay_hint.enable(false) for non-LOCAL revs
 -- during attach and re-enables during detach. LOCAL buffers are left

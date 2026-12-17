@@ -398,13 +398,14 @@ known issues and workarounds:
     ```
   - To raise the fold level only for markdown diff buffers (leaving the
     default of 0 in place for other filetypes), use the `diff_buf_win_enter`
-    hook instead:
+    hook with `vim.wo[winid][0]` (or `vim.opt_local`) so the override stays
+    local to that buffer in that window instead of mutating global defaults:
     ```lua
     require("diffview").setup({
       hooks = {
         diff_buf_win_enter = function(bufnr, winid)
           if vim.bo[bufnr].filetype == "markdown" then
-            vim.wo[winid].foldlevel = 99
+            vim.wo[winid][0].foldlevel = 99
           end
         end,
       },

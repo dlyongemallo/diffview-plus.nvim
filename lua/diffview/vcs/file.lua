@@ -135,7 +135,6 @@ function File:init(opt)
       scrollbind = true,
       cursorbind = true,
       foldmethod = "diff",
-      scrollopt = { "ver", "hor", "jump" },
       foldcolumn = "1",
       -- Resolved from `view.foldlevel` at window open (see `Window:open_file`).
       foldlevel = 0,
@@ -1167,7 +1166,6 @@ File.NULL_FILE = File({
     scrollbind = false,
     cursorbind = false,
     foldmethod = "manual",
-    scrollopt = {},
     foldcolumn = "0",
     foldlevel = 99,
     foldenable = false,

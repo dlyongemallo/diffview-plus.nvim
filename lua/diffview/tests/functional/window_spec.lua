@@ -67,56 +67,72 @@ describe("diffview.scene.window", function()
     end)
   )
 
-  describe("_save_winopts global-only options", function()
-    -- The global_only_opts set (e.g., "scrollopt") must be read via vim.o
-    -- rather than vim.wo, because they are global-only and vim.wo would error.
+  describe("_save_winopts option scoping", function()
+    -- Process-global options (e.g., "scrollopt") are managed by `View`, not
+    -- `Window`. `_save_winopts` and `apply_file_winopts` must ignore them
+    -- rather than erroring via `vim.wo` or mutating `vim.o`.
 
-    it("reads global-only options from vim.o", function()
+    it("ignores global-only options without erroring or mutating vim.o", function()
       local adapter = mock_adapter()
       local win, file = make_window(adapter)
 
-      -- Ensure the file has a winopts table that includes scrollopt.
       file.winopts = {
         scrollopt = { "ver", "hor", "jump" },
         diff = true,
       }
 
-      -- Make the buffer valid so _save_winopts proceeds.
       local bufnr = vim.api.nvim_create_buf(false, true)
       file.bufnr = bufnr
-
-      -- Clear any prior store entry.
       Window.winopt_store[bufnr] = nil
+      Window._winopt_meta[bufnr] = nil
 
-      -- Record the current global scrollopt value for comparison.
-      local expected_scrollopt = vim.o.scrollopt
+      local orig_scrollopt = vim.o.scrollopt
+      vim.o.scrollopt = "ver"
 
       win:_save_winopts()
+      win:apply_file_winopts()
 
       local store = Window.winopt_store[bufnr]
       assert.is_not_nil(store)
-      assert.equals(expected_scrollopt, store.scrollopt)
+      assert.is_nil(store.scrollopt)
+      assert.equals("ver", vim.o.scrollopt)
 
       -- Clean up.
+      vim.o.scrollopt = orig_scrollopt
       Window.winopt_store[bufnr] = nil
+      Window._winopt_meta[bufnr] = nil
       vim.api.nvim_buf_delete(bufnr, { force = true })
     end)
 
-    it("reads non-global options from vim.wo", function()
+    it("apply_null_winopts does not mutate global scrollopt", function()
+      local adapter = mock_adapter()
+      local win = make_window(adapter)
+
+      local orig_scrollopt = vim.o.scrollopt
+      vim.o.scrollopt = "ver,jump"
+
+      win:apply_null_winopts()
+
+      assert.equals("ver,jump", vim.o.scrollopt)
+      vim.o.scrollopt = orig_scrollopt
+    end)
+
+    it("reads window-local options via local scope", function()
       local adapter = mock_adapter()
       local win, file = make_window(adapter)
 
       local bufnr = vim.api.nvim_create_buf(false, true)
       file.bufnr = bufnr
       Window.winopt_store[bufnr] = nil
+      Window._winopt_meta[bufnr] = nil
 
       -- Use only a window-local option.
       file.winopts = { diff = true }
 
-      -- Set a known value via vim.wo so we can verify it is read from there.
+      -- Set a known value via local scope so we can verify it is read from there.
       local winid = win.id
       local orig_diff = vim.wo[winid].diff
-      vim.wo[winid].diff = false
+      vim.api.nvim_set_option_value("diff", false, { scope = "local", win = winid })
 
       win:_save_winopts()
 
@@ -125,8 +141,9 @@ describe("diffview.scene.window", function()
       assert.is_false(store.diff)
 
       -- Restore mutated window option.
-      vim.wo[winid].diff = orig_diff
+      vim.api.nvim_set_option_value("diff", orig_diff, { scope = "local", win = winid })
       Window.winopt_store[bufnr] = nil
+      Window._winopt_meta[bufnr] = nil
       vim.api.nvim_buf_delete(bufnr, { force = true })
     end)
 
@@ -158,20 +175,21 @@ describe("diffview.scene.window", function()
       local bufnr = vim.api.nvim_create_buf(false, true)
       file.bufnr = bufnr
       Window.winopt_store[bufnr] = nil
+      Window._winopt_meta[bufnr] = nil
 
       -- Only scrollopt, no window-local options.
       file.winopts = { scrollopt = { "ver", "hor" } }
 
-      local expected = vim.o.scrollopt
       win:_save_winopts()
 
       local store = Window.winopt_store[bufnr]
       assert.is_not_nil(store)
-      assert.equals(expected, store.scrollopt)
-      -- No other keys should be present.
+      -- Global-only options are ignored by `Window`; `diff` was not requested.
+      assert.is_nil(store.scrollopt)
       assert.is_nil(store.diff)
 
       Window.winopt_store[bufnr] = nil
+      Window._winopt_meta[bufnr] = nil
       vim.api.nvim_buf_delete(bufnr, { force = true })
     end)
   end)
