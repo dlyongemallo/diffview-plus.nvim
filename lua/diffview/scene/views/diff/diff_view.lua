@@ -906,6 +906,25 @@ local update_files_impl = debounce.debounce_trailing(
               end
 
               old_file.status = new_file.status
+
+              -- Propagate verified conflict-stage metadata so a subsequent
+              -- `conflict_choose_side` can authorize deletion when the
+              -- initial `tracked_files` probe missed a nulled side (e.g.
+              -- an unmerged-stage probe failure that `File:create_buffer`
+              -- later filled in via the fallback stage check). The entry
+              -- is reused only when per-file `nulled` flags still agree,
+              -- so `nulled_sides` and `_stage_verified` are the metadata
+              -- that can go from stale to fresh without triggering a
+              -- replace.
+              old_file.nulled_sides = new_file.nulled_sides
+              for _, sym in ipairs({ "a", "b", "c", "d" }) do
+                local of = old_file.layout:get_file_for(sym)
+                local nf = new_file.layout:get_file_for(sym)
+                if of and nf then
+                  of._stage_verified = nf._stage_verified
+                end
+              end
+
               old_file:validate_stage_buffers(index_stat)
 
               if new_head then

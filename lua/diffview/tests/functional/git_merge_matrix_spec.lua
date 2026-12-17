@@ -113,6 +113,22 @@ describe("diffview.vcs.adapters.git merge conflict matrix", function()
 
           assert.is_not_nil(target)
 
+          if case_name == "modify_delete" then
+            -- Missing THEIRS stage must be marked nulled upfront from
+            -- `git ls-files -u -z` before `create_buffer` runs.
+            assert.is_false(target.layout.a.file.nulled)
+            assert.is_true(target.layout.c.file.nulled)
+            assert.is_false(target.layout.d.file.nulled)
+
+            -- Layout conversion must preserve `nulled_sides`.
+            local Diff3 = require("diffview.scene.layouts.diff_3").Diff3
+            target:convert_layout(Diff3)
+            assert.is_true(target.layout.c.file.nulled)
+            target:convert_layout(Diff4)
+            assert.is_true(target.layout.c.file.nulled)
+            assert.is_false(target.layout.d.file.nulled)
+          end
+
           -- Ensure all merge panes can be materialized without crashing,
           -- including missing stages for modify/delete style conflicts.
           for _, sym in ipairs({ "a", "b", "c", "d" }) do
@@ -208,5 +224,57 @@ describe("choosing BASE from conflict markers", function()
     async.await(actions.conflict_choose_all("base")())
     test_utils.eq({ "ancestor" }, lines())
     test_utils.eq({}, warnings)
+  end)
+end)
+
+describe("GitAdapter parse_unmerged_stages", function()
+  local parse_unmerged_stages = require("diffview.vcs.adapters.git")._test.parse_unmerged_stages
+
+  it("maps each conflicted path to its present stage numbers", function()
+    local stdout = {
+      table.concat({
+        "100644 aaaa 1\tud.txt",
+        "100644 bbbb 2\tud.txt",
+        "100644 cccc 1\tdu.txt",
+        "100644 dddd 3\tdu.txt",
+        "100644 eeee 2\tdir/with space.txt",
+        "100644 ffff 3\tdir/with space.txt",
+        "",
+      }, "\0"),
+    }
+
+    local res = parse_unmerged_stages(stdout)
+    test_utils.eq({ [1] = true, [2] = true }, res["ud.txt"])
+    test_utils.eq({ [1] = true, [3] = true }, res["du.txt"])
+    test_utils.eq({ [2] = true, [3] = true }, res["dir/with space.txt"])
+  end)
+
+  it("honours explicit `nulled_sides[sym] = false` over layout `should_null`", function()
+    local FileEntry = require("diffview.scene.file_entry").FileEntry
+    local Diff2Hor = require("diffview.scene.layouts.diff_2_hor").Diff2Hor
+    local Diff2Ver = require("diffview.scene.layouts.diff_2_ver").Diff2Ver
+    local fake_adapter = { ctx = { toplevel = "/tmp" } }
+
+    -- For status "A" with STAGE 0 on symbol "a", `Diff2.should_null` returns
+    -- `true`. An explicit `nulled_sides.a = false` must override it both on
+    -- initial construction and across `convert_layout`.
+    local entry = FileEntry.with_layout(Diff2Hor, {
+      adapter = fake_adapter,
+      path = "added.txt",
+      status = "A",
+      kind = "working",
+      nulled_sides = { a = false, b = true },
+      revs = {
+        a = GitRev(RevType.STAGE, 0),
+        b = GitRev(RevType.LOCAL),
+      },
+    })
+
+    assert.is_false(entry.layout.a.file.nulled)
+    assert.is_true(entry.layout.b.file.nulled)
+
+    entry:convert_layout(Diff2Ver)
+    assert.is_false(entry.layout.a.file.nulled)
+    assert.is_true(entry.layout.b.file.nulled)
   end)
 end)

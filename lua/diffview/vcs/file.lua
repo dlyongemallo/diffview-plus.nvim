@@ -38,6 +38,7 @@ local M = {}
 ---@field package _lfs_smudge_from_pointer? boolean # Set by `create_buffer` when the LOCAL working tree holds a raw pointer and the user asked to smudge; `produce_data` reads it to drive the smudge path and `create_buffer` reads it to pick the `[lfs-local-smudged]` buffer context.
 ---@field bufnr? integer
 ---@field binary boolean
+---@field _stage_verified boolean # True when an upfront VCS conflict probe already verified whether this stage exists.
 ---@field active boolean
 ---@field loaded boolean # True once the buffer's content is fully populated. Required by `is_valid()` to distinguish a fully-loaded buffer from a mid-load placeholder.
 ---@field ready boolean
@@ -110,6 +111,7 @@ function File:init(opt)
   self.kind = opt.kind
   self.binary = utils.sate(opt.binary)
   self.nulled = not not opt.nulled
+  self._stage_verified = not not opt.stage_verified
   self.rev = opt.rev
   self.commit = opt.commit
   self.symbol = opt.symbol
@@ -570,9 +572,16 @@ File.create_buffer = async.wrap(function(self, callback)
     -- Non-LOCAL, or LOCAL LFS via `diffview://`: fall through to the
     -- `diffview://` buffer creation below.
 
-    -- Unmerged entries may not have all stage blobs (e.g. delete/modify
-    -- conflicts). Missing stage blobs should render as null buffers.
-    if self.rev.type == RevType.STAGE and self.rev.stage > 0 and self.adapter.file_blob_hash then
+    -- Unmerged entries may not have all stage blobs (e.g., delete/modify
+    -- conflicts). Missing stage blobs should render as null buffers. Skip
+    -- when an upfront VCS probe already verified the stage so a transient
+    -- `rev-parse` failure cannot falsely flip an existing stage to `nulled`.
+    if
+      not self._stage_verified
+      and self.rev.type == RevType.STAGE
+      and self.rev.stage > 0
+      and self.adapter.file_blob_hash
+    then
       if not self.adapter:file_blob_hash(self.path, ":" .. self.rev.stage) then
         self.nulled = true
         self.bufnr = File._get_null_buffer()
@@ -1025,7 +1034,7 @@ function File:detach_buffer()
       end
 
       -- Diagnostics
-      if state.disable_diagnostics then
+      if state.disable_diagnostics and api.nvim_buf_is_valid(self.bufnr) then
         vim.diagnostic.enable(true, { bufnr = self.bufnr })
       end
 

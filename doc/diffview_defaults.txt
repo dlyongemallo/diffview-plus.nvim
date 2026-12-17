@@ -96,6 +96,7 @@ DEFAULT CONFIG                                  *diffview.defaults*
         disable_diagnostics = true,   -- Temporarily disable diagnostics for diff buffers while in the view.
         winbar_info = true,           -- See |diffview-config-view.x.winbar_info|
         focus_diff = false,           -- Focus the main diff window on open instead of the file panel.
+        confirm_delete = true,        -- See |diffview-config-view.merge_tool.confirm_delete|
       },
       file_history = {
         -- Config for changed files in file history views.

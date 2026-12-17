@@ -528,6 +528,224 @@ describe("diffview.vcs.adapters.jj", function()
     )
   end)
 
+  describe("accept_delete()", function()
+    local async = require("diffview.async")
+    local await = async.await
+    local tmpdir
+    local orig_err
+
+    before_each(function()
+      tmpdir = vim.fn.tempname()
+      vim.fn.mkdir(tmpdir, "p")
+      orig_err = utils.err
+    end)
+
+    after_each(function()
+      utils.err = orig_err
+      pcall(vim.fn.delete, tmpdir, "rf")
+    end)
+
+    ---Stub the live-conflict probe to report `path` as still conflicted and
+    ---its OURS and THEIRS sides as deleted, so `accept_delete` proceeds past
+    ---its revalidation guard and exercises the snapshot/unlink flow under
+    ---test.
+    local function stub_live_conflict(adapter, path)
+      adapter._query_merge_context = async.wrap(function(_, callback)
+        callback(nil, { paths = { path }, ours = "o", theirs = "t" })
+      end)
+      adapter._query_conflict_side_presence = async.wrap(function(_, _, callback)
+        callback({ [path] = { a = true, c = true, d = false } })
+      end)
+    end
+
+    it(
+      "snapshots before and after unlinking a regular file and returns jj op undo hint",
+      helpers.async_test(function()
+        local abs = tmpdir .. "/conflict.txt"
+        local f = assert(io.open(abs, "w"))
+        f:write("content\n")
+        f:close()
+
+        local snapshots = {}
+        local adapter = new_adapter()
+        adapter.ctx.toplevel = tmpdir
+        stub_live_conflict(adapter, "conflict.txt")
+        adapter.exec_sync = function(_, args)
+          snapshots[#snapshots + 1] = {
+            args = args,
+            exists = vim.uv.fs_lstat(abs) ~= nil,
+          }
+          return {}, 0, {}
+        end
+
+        local ok, undo = await(adapter:accept_delete("conflict.txt"))
+
+        local expected_undo = (":!%s %s %s %s %s"):format(
+          vim.fn.shellescape("jj", true),
+          vim.fn.shellescape("-R", true),
+          vim.fn.shellescape(tmpdir, true),
+          vim.fn.shellescape("op", true),
+          vim.fn.shellescape("undo", true)
+        )
+        eq(true, ok)
+        eq(expected_undo, undo)
+        assert.is_nil(vim.uv.fs_lstat(abs))
+        eq(2, #snapshots)
+        eq({ "util", "snapshot" }, snapshots[1].args)
+        assert.is_true(snapshots[1].exists, "pre-unlink snapshot must run while file still exists")
+        eq({ "util", "snapshot" }, snapshots[2].args)
+        assert.is_false(snapshots[2].exists, "post-unlink snapshot must run after unlink")
+      end)
+    )
+
+    it(
+      "preserves configured `jj_cmd` arguments and repo path in the undo command",
+      helpers.async_test(function()
+        local special_dir = tmpdir .. "/repo with space%1"
+        vim.fn.mkdir(special_dir, "p")
+
+        local adapter = new_adapter()
+        adapter.ctx.toplevel = special_dir
+        stub_live_conflict(adapter, "gone.txt")
+        adapter.get_command = function()
+          return { "/opt/bin/jj", "--config", "ui.color=never" }
+        end
+        adapter.exec_sync = function()
+          return {}, 0, {}
+        end
+
+        local ok, undo = await(adapter:accept_delete("gone.txt"))
+
+        local expected_undo = (":!%s %s %s %s %s %s %s"):format(
+          vim.fn.shellescape("/opt/bin/jj", true),
+          vim.fn.shellescape("--config", true),
+          vim.fn.shellescape("ui.color=never", true),
+          vim.fn.shellescape("-R", true),
+          vim.fn.shellescape(special_dir, true),
+          vim.fn.shellescape("op", true),
+          vim.fn.shellescape("undo", true)
+        )
+        eq(true, ok)
+        eq(expected_undo, undo)
+      end)
+    )
+
+    it(
+      "aborts without unlinking when the pre-unlink snapshot fails",
+      helpers.async_test(function()
+        local abs = tmpdir .. "/conflict.txt"
+        local f = assert(io.open(abs, "w"))
+        f:write("just saved\n")
+        f:close()
+
+        local err_msg
+        utils.err = function(msg)
+          err_msg = msg
+        end
+
+        local adapter = new_adapter()
+        adapter.ctx.toplevel = tmpdir
+        stub_live_conflict(adapter, "conflict.txt")
+        adapter.exec_sync = function()
+          return {}, 1, { "snapshot failed" }
+        end
+
+        local ok, undo = await(adapter:accept_delete("conflict.txt"))
+
+        eq(false, ok)
+        assert.is_nil(undo)
+        assert.is_not_nil(err_msg)
+        assert.is_not_nil(vim.uv.fs_lstat(abs))
+      end)
+    )
+
+    it(
+      "unlinks a broken symlink without error",
+      helpers.async_test(function()
+        local abs = tmpdir .. "/broken_link"
+        assert(vim.uv.fs_symlink("does_not_exist", abs))
+
+        local adapter = new_adapter()
+        adapter.ctx.toplevel = tmpdir
+        stub_live_conflict(adapter, "broken_link")
+        adapter.exec_sync = function()
+          return {}, 0, {}
+        end
+        local ok, undo = await(adapter:accept_delete("broken_link"))
+
+        eq(true, ok)
+        assert.matches("-R", undo, 1, true)
+        assert.is_nil(vim.uv.fs_lstat(abs))
+      end)
+    )
+
+    it(
+      "succeeds when the file is already absent on disk",
+      helpers.async_test(function()
+        local snap_calls = 0
+        local adapter = new_adapter()
+        adapter.ctx.toplevel = tmpdir
+        stub_live_conflict(adapter, "already_gone.txt")
+        adapter.exec_sync = function(_, args)
+          eq({ "util", "snapshot" }, args)
+          snap_calls = snap_calls + 1
+          return {}, 0, {}
+        end
+        local ok, undo = await(adapter:accept_delete("already_gone.txt"))
+
+        eq(true, ok)
+        assert.matches("-R", undo, 1, true)
+        eq(1, snap_calls)
+      end)
+    )
+
+    it(
+      "refuses to unlink a directory and surfaces an error",
+      helpers.async_test(function()
+        local dir = tmpdir .. "/a_dir"
+        vim.fn.mkdir(dir, "p")
+
+        local err_msg
+        utils.err = function(msg)
+          err_msg = msg
+        end
+
+        local snap_calls = 0
+        local adapter = new_adapter()
+        adapter.ctx.toplevel = tmpdir
+        stub_live_conflict(adapter, "a_dir")
+        adapter.exec_sync = function()
+          snap_calls = snap_calls + 1
+          return {}, 0, {}
+        end
+        local ok, undo = await(adapter:accept_delete("a_dir"))
+
+        eq(false, ok)
+        assert.is_nil(undo)
+        eq(0, snap_calls, "must not snapshot before rejecting an unsupported entry type")
+        assert.is_not_nil(err_msg)
+        assert.is_not_nil(vim.uv.fs_lstat(dir))
+      end)
+    )
+  end)
+
+  describe("parse_nul_delimited_paths", function()
+    local parse_nul_delimited_paths =
+      require("diffview.vcs.adapters.jj")._test.parse_nul_delimited_paths
+
+    it("preserves filenames containing literal newlines across stdout lines", function()
+      local present = parse_nul_delimited_paths({
+        "plain.txt\0line",
+        "break.txt\0dir/sub.lua\0",
+      })
+      assert.is_true(present["plain.txt"])
+      assert.is_true(present["line\nbreak.txt"])
+      assert.is_true(present["dir/sub.lua"])
+      assert.is_nil(present["line"])
+      assert.is_nil(present["break.txt"])
+    end)
+  end)
+
   -- ------------------------------------------------------------------
   -- Integration tests: require jj
   -- ------------------------------------------------------------------
@@ -1142,6 +1360,69 @@ describe("diffview.vcs.adapters.jj", function()
           assert.equals("file.txt", conflicts[1].path)
           assert.equals("U", conflicts[1].status)
           assert.equals("conflicting", conflicts[1].kind)
+        end)
+      )
+
+      it(
+        "marks the deleted side nulled for modify/delete conflicts and resolves via accept_delete",
+        helpers.async_test(function()
+          if not jj_available() then
+            pending("jj not installed")
+            return
+          end
+
+          repo.write("del.txt", "base\n")
+          repo.jj({ "describe", "-m", "base" })
+          local base = repo.jj({ "log", "-r", "@", "--no-graph", "-T", "change_id.short()" })
+
+          repo.jj({ "new", "-m", "ours-mod" })
+          repo.write("del.txt", "ours edit\n")
+          local ours = repo.jj({ "log", "-r", "@", "--no-graph", "-T", "change_id.short()" })
+
+          repo.jj({ "new", base, "-m", "theirs-del" })
+          assert(vim.uv.fs_unlink(repo.dir .. "/del.txt"))
+          local theirs = repo.jj({ "log", "-r", "@", "--no-graph", "-T", "change_id.short()" })
+
+          repo.jj({ "new", ours, theirs, "-m", "merge" })
+
+          local adapter = repo.adapter()
+          local left = adapter.Rev(RevType.COMMIT, adapter.Rev.NULL_TREE_SHA)
+          local right = adapter.Rev(RevType.LOCAL)
+          local args = adapter:rev_to_args(left, right)
+          local Diff4Mixed = require("diffview.scene.layouts.diff_4_mixed").Diff4Mixed
+
+          local err, _, conflicts = await(
+            adapter:tracked_files(
+              left,
+              right,
+              args,
+              "working",
+              { default_layout = Diff2, merge_layout = Diff4Mixed }
+            )
+          )
+
+          assert.is_nil(err)
+          assert.equals(1, #conflicts)
+          assert.is_false(conflicts[1].layout.a.file.nulled)
+          assert.is_true(conflicts[1].layout.c.file.nulled)
+          assert.is_false(conflicts[1].layout.d.file.nulled)
+
+          local ok = await(adapter:accept_delete("del.txt"))
+          assert.is_true(ok)
+          assert.is_nil(vim.uv.fs_lstat(repo.dir .. "/del.txt"))
+
+          -- Next tracked_files snapshots the deletion and clears the conflict.
+          local err2, _, conflicts2 = await(
+            adapter:tracked_files(
+              left,
+              right,
+              args,
+              "working",
+              { default_layout = Diff2, merge_layout = Diff4Mixed }
+            )
+          )
+          assert.is_nil(err2)
+          assert.equals(0, #conflicts2)
         end)
       )
 

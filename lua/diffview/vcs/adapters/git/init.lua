@@ -2467,6 +2467,303 @@ GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback
   callback(true, undo)
 end)
 
+---Parse NUL-delimited `git ls-files -u -z` output into a map from path to the
+---set of present conflict stage numbers (1 = BASE, 2 = OURS, 3 = THEIRS).
+---@param stdout string[]
+---@return table<string, table<integer, boolean>>
+local function parse_unmerged_stages(stdout)
+  local stages_by_path = {}
+  local fields = vim.split(table.concat(stdout, "\n"), "\0", { plain = true })
+
+  for _, record in ipairs(fields) do
+    local stage_str, path = record:match("^%d+ %x+ (%d)\t(.+)$")
+    if stage_str and path then
+      local stage = tonumber(stage_str)
+      if stage then
+        local stages = stages_by_path[path]
+        if not stages then
+          stages = {}
+          stages_by_path[path] = stages
+        end
+        stages[stage] = true
+      end
+    end
+  end
+
+  return stages_by_path
+end
+
+local CONFLICT_TARGET_STAGE = {
+  base = 1,
+  ours = 2,
+  theirs = 3,
+}
+
+---Accept the deletion of a conflicted file by verifying the live index conflict
+---state, atomically moving the working-copy entry aside to back it up without
+---losing concurrent writes, and resolving the index via `git rm --cached -f`.
+---@param self GitAdapter
+---@param path string
+---@param target? DiffviewConflictSideTarget
+---@param callback fun(ok: boolean, undo?: string)
+GitAdapter.accept_delete = async.wrap(function(self, path, target, callback)
+  if type(target) == "function" then
+    callback = target
+    target = nil
+  end
+
+  -- Revalidate live unmerged stages before touching disk so a stale view or
+  -- transient earlier lookup failure can never delete an existing side.
+  local u_out, u_code, u_stderr = self:exec_sync(
+    { "--literal-pathspecs", "-c", "core.quotePath=false", "ls-files", "-u", "-z", "--", path },
+    self.ctx.toplevel
+  )
+  if u_code ~= 0 then
+    utils.err(
+      utils.vec_join(
+        fmt("Failed to verify conflict state for '%s'. Aborting file deletion.", path),
+        "Git output:",
+        u_stderr
+      ),
+      true
+    )
+    callback(false)
+    return
+  end
+
+  local stages = parse_unmerged_stages(u_out)[path]
+  if not stages then
+    utils.err(fmt("'%s' is no longer in a merge conflict. Aborting file deletion.", path), true)
+    callback(false)
+    return
+  end
+
+  local expected_stage = target and CONFLICT_TARGET_STAGE[target]
+  if expected_stage then
+    if stages[expected_stage] then
+      utils.err(fmt("Side '%s' still has '%s'; refusing to delete.", target, path), true)
+      callback(false)
+      return
+    end
+  elseif stages[1] and stages[2] and stages[3] then
+    utils.err(fmt("All merge stages exist for '%s'; refusing to delete.", path), true)
+    callback(false)
+    return
+  end
+
+  local abs_path = pl:join(self.ctx.toplevel, path)
+  local rel_path = pl:vim_fnamemodify(abs_path, ":~")
+  local undo
+  local staging_path
+  local parent_dir
+  local staged_stat
+  local staged_blob
+
+  local function restore_staged()
+    if staging_path and uv.fs_lstat(staging_path) ~= nil then
+      if uv.fs_lstat(abs_path) == nil then
+        uv.fs_rename(staging_path, abs_path)
+      else
+        -- `abs_path` was recreated by a concurrent writer, so putting the
+        -- previous contents back would clobber newer bytes. Warn the user
+        -- with the preserved path instead of silently leaving an
+        -- untracked `.diffview-delete-*` entry in the working tree.
+        utils.warn(
+          fmt(
+            "'%s' was recreated during deletion; previous contents preserved at '%s'.",
+            path,
+            staging_path
+          ),
+          true
+        )
+      end
+    end
+  end
+
+  local stat = uv.fs_lstat(abs_path)
+  if stat then
+    if stat.type ~= "file" and stat.type ~= "link" then
+      utils.err(
+        fmt(
+          "Refusing to delete '%s': unsupported entry type '%s'. Resolve manually.",
+          path,
+          tostring(stat.type)
+        ),
+        true
+      )
+      callback(false)
+      return
+    end
+
+    -- Move the entry aside atomically in the same directory so the backup
+    -- hashes an immutable snapshot and concurrent writes cannot be clobbered.
+    parent_dir = pl:parent(abs_path) or self.ctx.toplevel
+    staging_path = pl:join(parent_dir, fmt(".diffview-delete-%d-%d", vim.fn.getpid(), uv.hrtime()))
+    local renamed, rename_err = uv.fs_rename(abs_path, staging_path)
+    if not renamed then
+      utils.err(
+        fmt("Failed to stage '%s' for deletion: %s", path, rename_err or "unknown error"),
+        true
+      )
+      callback(false)
+      return
+    end
+
+    if stat.type == "file" then
+      -- Capture the staged file's identity before hashing so writes from a
+      -- writer with an open descriptor to the original inode that land on
+      -- `staging_path` during hashing register as drift and get preserved
+      -- rather than being silently used as the comparison baseline. Only
+      -- regular files need this: symlink bytes cannot be modified through
+      -- an open descriptor, and stat timestamps on dangling symlinks are
+      -- not consistently stable across filesystems.
+      staged_stat = uv.fs_lstat(staging_path)
+      local out, hash_code, hash_stderr = self:exec_sync({
+        "--literal-pathspecs",
+        "hash-object",
+        "-w",
+        "--no-filters",
+        "--",
+        pl:convert(staging_path),
+      }, self.ctx.toplevel)
+      local blob = out[1] and vim.trim(out[1]) or ""
+      staged_blob = blob
+      if hash_code ~= 0 or blob == "" then
+        restore_staged()
+        utils.err(
+          utils.vec_join(
+            "Failed to write file blob into the object database. Aborting file deletion.",
+            "Git output:",
+            hash_stderr
+          ),
+          true
+        )
+        callback(false)
+        return
+      end
+      local show_cmd = utils.vec_join(self:get_command(), { "-C", self.ctx.toplevel, "show", blob })
+      local escaped_cmd = table.concat(
+        vim.tbl_map(function(arg)
+          return vim.fn.shellescape(arg, true)
+        end, show_cmd),
+        " "
+      )
+      undo = fmt(":sp %s | %%!%s", vim.fn.fnameescape(rel_path), escaped_cmd)
+    else
+      local link_target, link_err = uv.fs_readlink(staging_path)
+      if not link_target then
+        restore_staged()
+        utils.err(
+          fmt("Failed to read symlink target for '%s': %s", path, link_err or "unknown error"),
+          true
+        )
+        callback(false)
+        return
+      end
+      -- `--` terminates option parsing so a link target starting with `-`
+      -- (for example `--version` or `-f`) is passed as a filename to `ln`
+      -- rather than being treated as an `ln` flag.
+      undo = fmt(
+        ":!ln -s -- %s %s",
+        vim.fn.shellescape(link_target, true),
+        vim.fn.shellescape(abs_path, true)
+      )
+    end
+
+    -- Abort if a concurrent writer recreated `abs_path` while we were backing
+    -- up the previous contents, leaving the newly written file intact on disk.
+    -- Preserve the staging entry rather than unlinking it: a writer with an
+    -- open descriptor to the renamed inode may have landed newer bytes on
+    -- `staging_path` after hashing, and the undo blob captured only the
+    -- pre-hash content. `restore_staged` already warns with the preserved
+    -- path when `abs_path` has been recreated.
+    if uv.fs_lstat(abs_path) ~= nil then
+      restore_staged()
+      utils.err(
+        fmt(
+          "'%s' was modified during deletion; aborting so new changes are preserved.%s",
+          path,
+          undo and (" Previous content: " .. undo) or ""
+        ),
+        true
+      )
+      callback(false)
+      return
+    end
+  end
+
+  -- Use `--cached` so git only resolves the index and can never delete a file
+  -- concurrently recreated at `abs_path` while `git rm` runs.
+  local _, code, stderr =
+    self:exec_sync({ "--literal-pathspecs", "rm", "--cached", "-f", "--", path }, self.ctx.toplevel)
+  if code ~= 0 then
+    restore_staged()
+    utils.err(utils.vec_join(fmt("Failed to remove '%s'!", path), "Git output:", stderr), true)
+    callback(false)
+    return
+  end
+
+  if staging_path and uv.fs_lstat(staging_path) ~= nil then
+    local unlink_stat = uv.fs_lstat(staging_path)
+    -- `ino` and `size` are stable across the event-loop yields
+    -- `exec_sync` performs, unlike the `mtime`/`ctime` nanosecond fields
+    -- which can wobble between two `fs_lstat` calls on some filesystems
+    -- even when nothing wrote. They do not catch a same-length in-place
+    -- write through an open descriptor to the renamed inode, so the
+    -- content hash below acts as the authoritative signal for any
+    -- content change.
+    local drifted = staged_stat
+      and unlink_stat
+      and (staged_stat.ino ~= unlink_stat.ino or staged_stat.size ~= unlink_stat.size)
+    if not drifted and staged_blob and staged_blob ~= "" and stat and stat.type == "file" then
+      local out_check, check_code = self:exec_sync({
+        "--literal-pathspecs",
+        "hash-object",
+        "--no-filters",
+        "--",
+        pl:convert(staging_path),
+      }, self.ctx.toplevel)
+      local post_blob = out_check[1] and vim.trim(out_check[1]) or ""
+      if check_code == 0 and post_blob ~= "" and post_blob ~= staged_blob then
+        drifted = true
+      end
+    end
+    if drifted then
+      -- A concurrent writer modified the staged inode after we hashed it,
+      -- so the recovery blob is stale. Preserve the newer bytes at a
+      -- recovery path instead of unlinking them.
+      local recovery_path = pl:join(
+        parent_dir or self.ctx.toplevel,
+        fmt(".diffview-delete-recover-%d-%d", vim.fn.getpid(), uv.hrtime())
+      )
+      local renamed = uv.fs_rename(staging_path, recovery_path)
+      if renamed then
+        utils.warn(
+          fmt(
+            "'%s' was modified during deletion; newer contents preserved at '%s'.",
+            path,
+            recovery_path
+          ),
+          true
+        )
+      else
+        utils.warn(
+          fmt("'%s' was modified during deletion; newer contents left at '%s'.", path, staging_path),
+          true
+        )
+      end
+    else
+      uv.fs_unlink(staging_path)
+    end
+  end
+
+  if uv.fs_lstat(abs_path) ~= nil then
+    utils.warn(fmt("'%s' was recreated on disk during deletion and left untouched.", path), true)
+  end
+
+  callback(true, undo)
+end)
+
 ---@param file vcs.File
 function GitAdapter:stage_index_file(file)
   local out, code, err
@@ -2729,7 +3026,37 @@ GitAdapter.tracked_files = async.wrap(function(self, left, right, args, kind, op
       return not conflict_map[v.name]
     end, data)
 
+    -- Query all unmerged stage entries in one shot so missing sides of
+    -- modify/delete (or add/add) conflicts are nulled upfront without per-pane
+    -- probes. Falls back to `File:create_buffer`'s stage check on failure.
+    local unmerged_job = Job({
+      command = self:bin(),
+      args = utils.vec_join(self:args(), "-c", "core.quotePath=false", "ls-files", "-u", "-z"),
+      cwd = self.ctx.toplevel,
+      retry = 2,
+      log_opt = { label = "GitAdapter:tracked_files() unmerged stages" },
+    })
+    local unmerged_stages
+    if await(unmerged_job) and unmerged_job.code == 0 then
+      unmerged_stages = parse_unmerged_stages(unmerged_job.stdout)
+    else
+      logger:warn(
+        fmt(
+          "[GitAdapter] Failed to query unmerged stages (code=%s): %s",
+          tostring(unmerged_job.code),
+          table.concat(unmerged_job.stderr or {}, "\n")
+        )
+      )
+    end
+
     for _, v in pairs(conflict_map) do
+      local stages = unmerged_stages and unmerged_stages[v.name]
+      local nulled_sides = stages
+        and {
+          a = not stages[2],
+          c = not stages[3],
+          d = not stages[1],
+        }
       table.insert(
         conflicts,
         FileEntry.with_layout(opt.merge_layout, {
@@ -2738,6 +3065,7 @@ GitAdapter.tracked_files = async.wrap(function(self, left, right, args, kind, op
           oldpath = v.oldname,
           status = "U",
           kind = "conflicting",
+          nulled_sides = nulled_sides,
           revs = {
             a = self.Rev(RevType.STAGE, 2), -- ours
             b = self.Rev(RevType.LOCAL), -- local
@@ -3138,4 +3466,7 @@ function GitAdapter:init_completion()
 end
 
 M.GitAdapter = GitAdapter
+M._test = {
+  parse_unmerged_stages = parse_unmerged_stages,
+}
 return M

@@ -1070,10 +1070,15 @@ function M.remove_buffer(force, bn)
   local listed = M.list_bufs({ listed = true })
   for _, id in ipairs(win_ids) do
     if vim.fn.win_gettype(id) ~= "autocmd" then
+      local had_fixbuf = api.nvim_win_is_valid(id) and vim.wo[id].winfixbuf
+      if had_fixbuf then
+        vim.wo[id].winfixbuf = false
+      end
+
       api.nvim_win_call(id, function()
         ---@diagnostic disable-next-line: param-type-mismatch
         local alt_bufid = vim.fn.bufnr("#")
-        if alt_bufid ~= -1 then
+        if alt_bufid ~= -1 and alt_bufid ~= bn and api.nvim_buf_is_valid(alt_bufid) then
           api.nvim_set_current_buf(alt_bufid)
         else
           if #listed > (vim.bo[0].buflisted and 1 or 0) then
@@ -1083,6 +1088,10 @@ function M.remove_buffer(force, bn)
           end
         end
       end)
+
+      if had_fixbuf and api.nvim_win_is_valid(id) and api.nvim_win_get_buf(id) ~= bn then
+        vim.wo[id].winfixbuf = true
+      end
     end
   end
 

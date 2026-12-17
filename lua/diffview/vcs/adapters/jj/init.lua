@@ -7,6 +7,7 @@ local Job = require("diffview.job").Job
 local JjRev = require("diffview.vcs.adapters.jj.rev").JjRev
 local JobStatus = require("diffview.vcs.utils").JobStatus
 local LogEntry = require("diffview.vcs.log_entry").LogEntry
+local MultiJob = require("diffview.multi_job").MultiJob
 local RevType = require("diffview.vcs.rev").RevType
 local VCSAdapter = require("diffview.vcs.adapter").VCSAdapter
 local arg_parser = require("diffview.arg_parser")
@@ -1785,6 +1786,103 @@ local function parse_tracked_files_line(line)
   return status, path, oldpath
 end
 
+---Parse NUL-delimited path output (e.g., `jj file list -T 'self.path() ++ "\x00"'`)
+---into a set of present workspace-relative paths. Reassembles the line-split
+---stdout stream before splitting on `\0` so filenames containing literal
+---newlines are preserved intact.
+---@param stdout string[]
+---@return table<string, boolean>
+local function parse_nul_delimited_paths(stdout)
+  local present = {}
+  local fields = vim.split(table.concat(stdout, "\n"), "\0", { plain = true })
+  for _, path in ipairs(fields) do
+    if path ~= "" then
+      present[path] = true
+    end
+  end
+  return present
+end
+
+---Query which conflicted paths exist in each side of `merge_ctx` using one
+---batched `jj file list` per side. Returns a map from path to `nulled_sides`
+---(`{ a = bool, c = bool, d = bool }`). A failed probe for a side biases to
+---"exists" (false) so transient jj errors never null a real conflict pane.
+---@param self JjAdapter
+---@param merge_ctx JjAdapter.MergeContextData
+---@param callback fun(nulled_by_path: table<string, table<string, boolean>>)
+JjAdapter._query_conflict_side_presence = async.wrap(function(self, merge_ctx, callback)
+  local fileset_args = {}
+  for _, p in ipairs(merge_ctx.paths) do
+    fileset_args[#fileset_args + 1] = fileset_exact(p)
+  end
+
+  local sides = {
+    { sym = "a", rev = merge_ctx.ours },
+    { sym = "c", rev = merge_ctx.theirs },
+  }
+  if merge_ctx.base then
+    sides[#sides + 1] = { sym = "d", rev = merge_ctx.base }
+  end
+
+  local jobs = {}
+  local side_jobs = {}
+  for _, side in ipairs(sides) do
+    local job = Job({
+      command = self:bin(),
+      args = utils.vec_join(
+        self:args(),
+        -- Side revs are immutable commit IDs, so skip the working-copy
+        -- snapshot each parallel invocation would otherwise take. Letting
+        -- 2 or 3 jobs snapshot the working copy concurrently risks lock
+        -- contention and divergent op heads that interfere with the
+        -- `:!jj op undo` recovery flow in `JjAdapter:accept_delete`.
+        "--ignore-working-copy",
+        "file",
+        "list",
+        "-r",
+        side.rev,
+        "-T",
+        [[self.path() ++ "\x00"]],
+        "--",
+        fileset_args
+      ),
+      cwd = self.ctx.toplevel,
+      log_opt = { label = fmt("JjAdapter:_query_conflict_side_presence() %s", side.sym) },
+    })
+    jobs[#jobs + 1] = job
+    side_jobs[#side_jobs + 1] = { sym = side.sym, job = job }
+  end
+
+  await(MultiJob(jobs, { retry = 2, log_opt = { silent = true } }))
+
+  local present_by_sym = {}
+  for _, entry in ipairs(side_jobs) do
+    if entry.job.code == 0 then
+      present_by_sym[entry.sym] = parse_nul_delimited_paths(entry.job.stdout)
+    else
+      logger:warn(
+        fmt(
+          "[JjAdapter] Conflict side-presence probe failed for slot '%s' (code=%s): %s",
+          entry.sym,
+          tostring(entry.job.code),
+          table.concat(entry.job.stderr or {}, "\n")
+        )
+      )
+    end
+  end
+
+  local nulled_by_path = {}
+  for _, path in ipairs(merge_ctx.paths) do
+    nulled_by_path[path] = {
+      a = present_by_sym.a ~= nil and not present_by_sym.a[path] or false,
+      c = present_by_sym.c ~= nil and not present_by_sym.c[path] or false,
+      d = (not merge_ctx.base) or (present_by_sym.d ~= nil and not present_by_sym.d[path]) or false,
+    }
+  end
+
+  callback(nulled_by_path)
+end)
+
 ---@param self JjAdapter
 ---@param left Rev
 ---@param right Rev
@@ -1847,6 +1945,7 @@ JjAdapter.tracked_files = async.wrap(function(self, left, right, args, kind, opt
 
   local conflicts = {}
   if merge_ctx then
+    local nulled_by_path = await(self:_query_conflict_side_presence(merge_ctx))
     -- Fall back to the null tree when `fork_point` yields no base: it keeps
     -- `revs.d` non-nil so a Diff4 layout renders a well-formed (empty) BASE
     -- pane instead of crashing in `File.create_buffer` on `rev.type` nil-
@@ -1861,6 +1960,7 @@ JjAdapter.tracked_files = async.wrap(function(self, left, right, args, kind, opt
         status = "U",
         stats = {},
         kind = "conflicting",
+        nulled_sides = nulled_by_path[path],
         revs = {
           a = JjRev(RevType.COMMIT, merge_ctx.ours),
           b = JjRev(RevType.LOCAL),
@@ -2013,6 +2113,225 @@ JjAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback)
   callback(true, ":!jj op undo")
 end)
 
+---Accept the deletion of a conflicted file in the jj working copy. Snapshots
+---the working copy before unlinking so any just-saved edits are preserved in
+---the operation log for `:!jj op undo`, then unlinks the path and snapshots
+---the removal.
+---@param self JjAdapter
+---@param path string
+---@param target? DiffviewConflictSideTarget
+---@param callback fun(ok: boolean, undo?: string)
+JjAdapter.accept_delete = async.wrap(function(self, path, target, callback)
+  if type(target) == "function" then
+    callback = target
+    target = nil
+  end
+  local abs_path = pl:join(self.ctx.toplevel, path)
+
+  -- Revalidate live conflict state before touching disk so a stale cache or
+  -- out-of-band command (for example, `jj edit`, `jj new`, or `jj resolve`)
+  -- that changed the conflict since the view last refreshed can never cause
+  -- the wrong file to be unlinked.
+  local _, merge_ctx = await(self:_query_merge_context())
+  local still_conflicted = false
+  if merge_ctx and merge_ctx.paths then
+    for _, p in ipairs(merge_ctx.paths) do
+      if p == path then
+        still_conflicted = true
+        break
+      end
+    end
+  end
+  if not still_conflicted then
+    utils.err(fmt("'%s' is no longer in a merge conflict. Aborting file deletion.", path), true)
+    callback(false)
+    return
+  end
+
+  if target == "base" and not merge_ctx.base then
+    utils.err(
+      fmt("Side 'base' is a null-tree sentinel for '%s' (no fork point); refusing to delete.", path),
+      true
+    )
+    callback(false)
+    return
+  end
+
+  local nulled_by_path = await(self:_query_conflict_side_presence(merge_ctx))
+  local sides = nulled_by_path[path]
+  if target then
+    local target_sym = target == "ours" and "a" or target == "theirs" and "c" or "d"
+    if not (sides and sides[target_sym]) then
+      utils.err(fmt("Side '%s' still has '%s'; refusing to delete.", target, path), true)
+      callback(false)
+      return
+    end
+  else
+    -- Without an explicit target, require at least one real side to be
+    -- absent (ignoring a null-tree BASE sentinel) so modify/modify
+    -- conflicts, which have no deleted side, cannot be resolved by
+    -- unlinking the working-copy file.
+    local any_real_absent = sides and (sides.a or sides.c or (merge_ctx.base and sides.d))
+    if not any_real_absent then
+      utils.err(fmt("'%s' has no deleted side; refusing to delete.", path), true)
+      callback(false)
+      return
+    end
+  end
+
+  -- Validate entry type before snapshotting so unsupported entries (such as
+  -- directories) fail without creating an orphan snapshot operation.
+  local stat = uv.fs_lstat(abs_path)
+  local pre_content
+  local unlinked = false
+
+  local function read_entry(kind, size)
+    if kind == "file" then
+      local fd = uv.fs_open(abs_path, "r", 438)
+      if not fd then
+        return nil
+      end
+      local data = uv.fs_read(fd, size or 0, 0)
+      uv.fs_close(fd)
+      return data
+    end
+    return uv.fs_readlink(abs_path)
+  end
+
+  if stat then
+    if stat.type ~= "file" and stat.type ~= "link" then
+      utils.err(
+        fmt(
+          "Refusing to delete '%s': unsupported entry type '%s'. Resolve manually.",
+          path,
+          tostring(stat.type)
+        ),
+        true
+      )
+      callback(false)
+      return
+    end
+
+    -- Capture the pre-snapshot bytes so we can detect any content drift
+    -- that slips past `ino`+`size` (for example a same-length in-place
+    -- write through an open descriptor) and so we have a byte-exact
+    -- fallback to restore if the post-unlink snapshot fails.
+    pre_content = read_entry(stat.type, stat.size)
+
+    -- Snapshot before unlinking so edits saved right before accepting the
+    -- delete (while a debounced refresh is still pending) are captured in an
+    -- operation and remain recoverable via `:!jj op undo`.
+    local _, snap_code, snap_stderr = self:exec_sync(
+      { "util", "snapshot" },
+      { cwd = self.ctx.toplevel }
+    )
+    if snap_code ~= 0 then
+      utils.err(
+        utils.vec_join(
+          fmt("Failed to snapshot working copy before deleting '%s'!", path),
+          "Jujutsu output:",
+          snap_stderr
+        ),
+        true
+      )
+      callback(false)
+      return
+    end
+
+    -- `exec_sync` pumps Neovim's event loop while waiting on jj, so
+    -- autosaves or external writers can land on `abs_path` after
+    -- `jj util snapshot` reads it but before we unlink. The `ino`+`size`
+    -- comparison is stable across that yield (unlike `mtime`/`ctime`
+    -- nanoseconds, which wobble on some filesystems); re-reading the
+    -- bytes catches a same-length in-place write that preserves both.
+    local post_snap_stat = uv.fs_lstat(abs_path)
+    local drifted = post_snap_stat
+      and (stat.ino ~= post_snap_stat.ino or stat.size ~= post_snap_stat.size)
+    if not drifted and pre_content and post_snap_stat then
+      local post_content = read_entry(stat.type, post_snap_stat.size)
+      if post_content and post_content ~= pre_content then
+        drifted = true
+      end
+    end
+    if post_snap_stat and drifted then
+      utils.err(
+        fmt("'%s' was modified during snapshot; aborting so new changes are preserved.", path),
+        true
+      )
+      callback(false)
+      return
+    end
+
+    local ok, err = uv.fs_unlink(abs_path)
+    if not ok and uv.fs_lstat(abs_path) ~= nil then
+      utils.err(fmt("Failed to delete '%s': %s", abs_path, err or "unknown error"), true)
+      callback(false)
+      return
+    end
+    unlinked = true
+  end
+
+  -- Snapshot the removal immediately so `:!jj op undo` reliably reverts the
+  -- deletion back to the pre-unlink snapshot even before a refresh runs.
+  local _, post_code, post_stderr = self:exec_sync(
+    { "util", "snapshot" },
+    { cwd = self.ctx.toplevel }
+  )
+  if post_code ~= 0 then
+    -- Attempt to restore the working-copy file from the captured bytes
+    -- so the failed snapshot doesn't leave the deletion half-applied:
+    -- a deleted file on disk with no matching op-log entry would skip
+    -- the caller's buffer cleanup and silently drop the recovery path.
+    local restored = false
+    if unlinked and stat and pre_content then
+      if stat.type == "file" then
+        local fd = uv.fs_open(abs_path, "w", stat.mode or 420)
+        if fd then
+          uv.fs_write(fd, pre_content, 0)
+          uv.fs_close(fd)
+          restored = uv.fs_lstat(abs_path) ~= nil
+        end
+      elseif stat.type == "link" then
+        restored = uv.fs_symlink(pre_content, abs_path) and true or false
+      end
+      if restored then
+        self:exec_sync({ "util", "snapshot" }, { cwd = self.ctx.toplevel })
+      end
+    end
+
+    utils.err(
+      utils.vec_join(
+        fmt("Deleted '%s', but failed to snapshot the deletion!", path),
+        restored and "Restored the working-copy file; the deletion was undone."
+          or fmt("Could not auto-restore '%s'; run `:!jj op undo` to recover.", path),
+        "Jujutsu output:",
+        post_stderr
+      ),
+      true
+    )
+    callback(false)
+    return
+  end
+
+  -- `exec_sync` pumps the event loop while jj snapshots the deletion, so a
+  -- concurrent writer can recreate `abs_path` in that window; jj then
+  -- snapshots the re-created file and the return value would otherwise
+  -- promise a clean deletion backed by an undo that reverts the wrong
+  -- operation. Warn so the caller surfaces the mismatch instead.
+  if unlinked and uv.fs_lstat(abs_path) ~= nil then
+    utils.warn(fmt("'%s' was recreated on disk during deletion and left untouched.", path), true)
+  end
+
+  local undo_cmd = utils.vec_join(self:get_command(), { "-R", self.ctx.toplevel, "op", "undo" })
+  local escaped_undo = table.concat(
+    vim.tbl_map(function(arg)
+      return vim.fn.shellescape(arg, true)
+    end, undo_cmd),
+    " "
+  )
+  callback(true, ":!" .. escaped_undo)
+end)
+
 -- The staging methods below are deliberate no-ops: jj has no staging index, so
 -- there is nothing to do. We return `true` (rather than `false`) because the
 -- diff-view staging listeners surface a "Failed to stage/unstage" error on a
@@ -2128,6 +2447,7 @@ M.JjAdapter = JjAdapter
 M._test = {
   structure_fh_data = structure_fh_data,
   parse_tracked_files_line = parse_tracked_files_line,
+  parse_nul_delimited_paths = parse_nul_delimited_paths,
   is_non_literal_pathspec = is_non_literal_pathspec,
   is_ambiguous_literal_path = is_ambiguous_literal_path,
   quote_path_args = quote_path_args,

@@ -540,6 +540,26 @@ function VCSAdapter:restore_file(path, kind, commit)
   oop.abstract_stub()
 end
 
+---Accept the deletion of a conflicted file, removing it from the working
+---copy and resolving the conflict where the VCS tracks conflict state.
+---@param self VCSAdapter
+---@param path string
+---@param target? DiffviewConflictSideTarget
+---@param callback fun(ok: boolean, undo?: string)
+VCSAdapter.accept_delete = async.wrap(function(self, path, target, callback)
+  if type(target) == "function" then
+    callback = target
+    target = nil
+  end
+  utils.warn(
+    fmt(
+      "Accepting file deletion in merge conflicts is not supported for %s.",
+      self.config_key or "this VCS"
+    )
+  )
+  callback(false)
+end)
+
 ---Whether the adapter has a staging index (git/hg: true, jj: false). Consumers
 ---gate stage/unstage UI and choose between index-based staging and content-based
 ---resolution off this.
