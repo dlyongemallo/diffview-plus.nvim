@@ -566,6 +566,62 @@ describe("diffview.scene.window", function()
         vim.api.nvim_buf_delete(next_buf, { force = true })
       end)
     )
+
+    it(
+      "forwards view.*.disable_codelens to File:attach_buffer",
+      helpers.async_test(function()
+        config.setup({
+          view = {
+            default = { disable_codelens = false },
+            merge_tool = { disable_codelens = true },
+          },
+        })
+
+        local captured = {}
+        local orig_attach = File.attach_buffer
+        File.attach_buffer = function(file_self, force, opt)
+          captured[#captured + 1] = {
+            kind = file_self.kind,
+            disable_codelens = opt and opt.disable_codelens,
+          }
+          return orig_attach(file_self, force, opt)
+        end
+
+        local ok, err = pcall(function()
+          local adapter = mock_adapter()
+          local bufnr_a = vim.api.nvim_create_buf(false, true)
+          local win_a, file_a = make_window(adapter, { kind = "working" })
+          file_a.bufnr = bufnr_a
+          file_a.loaded = true
+          win_a.parent = stub_parent()
+
+          async.await(win_a:open_file())
+          win_a:detach_file()
+
+          local bufnr_b = vim.api.nvim_create_buf(false, true)
+          local win_b, file_b = make_window(adapter, { kind = "conflicting" })
+          file_b.bufnr = bufnr_b
+          file_b.loaded = true
+          win_b.parent = stub_parent()
+
+          async.await(win_b:open_file())
+          win_b:detach_file()
+
+          Window.winopt_store[bufnr_a] = nil
+          Window.winopt_store[bufnr_b] = nil
+          vim.api.nvim_buf_delete(bufnr_a, { force = true })
+          vim.api.nvim_buf_delete(bufnr_b, { force = true })
+        end)
+
+        File.attach_buffer = orig_attach
+        assert.is_true(ok, tostring(err))
+        assert.equals(2, #captured)
+        assert.equals("working", captured[1].kind)
+        assert.is_false(captured[1].disable_codelens)
+        assert.equals("conflicting", captured[2].kind)
+        assert.is_true(captured[2].disable_codelens)
+      end)
+    )
   end)
 
   it(

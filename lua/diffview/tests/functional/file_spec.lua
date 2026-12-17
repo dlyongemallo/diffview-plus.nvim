@@ -880,4 +880,510 @@ describe("diffview.vcs.file", function()
       assert.equals(3, vim.api.nvim_buf_line_count(file.bufnr))
     end)
   end)
+
+  describe("disable_codelens on attach/detach", function()
+    local has_nvim_0_12 = vim.fn.has("nvim-0.12") == 1
+    local bufs
+    local files
+    local orig_global_codelens
+
+    local function codelens_guard_autocmds()
+      local ok, aus = pcall(vim.api.nvim_get_autocmds, {
+        group = "diffview_codelens_guard",
+        event = "LspAttach",
+      })
+      return ok and aus or {}
+    end
+
+    local function make_local_file(existing_bufnr)
+      local bufnr = existing_bufnr or vim.api.nvim_create_buf(false, true)
+      if not existing_bufnr then
+        bufs[#bufs + 1] = bufnr
+      end
+      local adapter = {
+        ctx = { toplevel = vim.uv.cwd(), dir = vim.uv.cwd() },
+        is_binary = function()
+          return false
+        end,
+      }
+      local file = File({
+        adapter = adapter,
+        path = "codelens_test.lua",
+        kind = "working",
+        rev = GitRev(RevType.LOCAL),
+      })
+      file.bufnr = bufnr
+      file.loaded = true
+      files[#files + 1] = file
+      return file, bufnr
+    end
+
+    before_each(function()
+      bufs = {}
+      files = {}
+      -- Neovim 0.12 has no public API to unset the global flag once toggled
+      -- between tests; snapshot it here for test isolation.
+      orig_global_codelens = vim.g._lsp_enabled_codelens
+      vim.g._lsp_enabled_codelens = nil
+    end)
+
+    after_each(function()
+      for _, file in ipairs(files) do
+        pcall(file.detach_buffer, file)
+      end
+      for _, bufnr in ipairs(bufs) do
+        File.attached[bufnr] = nil
+        if vim.api.nvim_buf_is_valid(bufnr) then
+          pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
+        end
+      end
+      vim.g._lsp_enabled_codelens = orig_global_codelens
+    end)
+
+    if has_nvim_0_12 then
+      it("disables per-buffer code lenses on attach and restores them on detach", function()
+        local file, bufnr = make_local_file()
+        vim.lsp.codelens.enable(true, { bufnr = bufnr })
+        assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+        file:attach_buffer(false, {
+          keymaps = {},
+          disable_diagnostics = false,
+          disable_codelens = true,
+          saved_keymaps = {},
+        })
+
+        assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+        file:detach_buffer()
+
+        assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+      end)
+
+      it("does not enable code lenses on detach when they were not enabled beforehand", function()
+        local file, bufnr = make_local_file()
+        assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+        file:attach_buffer(false, {
+          keymaps = {},
+          disable_diagnostics = false,
+          disable_codelens = true,
+          saved_keymaps = {},
+        })
+
+        assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+        file:detach_buffer()
+
+        assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+      end)
+
+      it(
+        "preserves prior state and avoids duplicate LspAttach guards on repeated attach",
+        function()
+          local file, bufnr = make_local_file()
+          vim.lsp.codelens.enable(true, { bufnr = bufnr })
+
+          local attach_opt = {
+            keymaps = {},
+            disable_diagnostics = false,
+            disable_codelens = true,
+            saved_keymaps = {},
+          }
+          file:attach_buffer(false, attach_opt)
+          file:attach_buffer(true, attach_opt)
+
+          assert.equals(1, #codelens_guard_autocmds())
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+          file:detach_buffer()
+
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+          assert.equals(0, #codelens_guard_autocmds())
+        end
+      )
+
+      it("disables code lenses enabled late via LspAttach and restores them on detach", function()
+        local file, bufnr = make_local_file()
+        assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+        -- Simulate a user's LspAttach autocmd enabling code lenses per buffer.
+        local user_au = vim.api.nvim_create_autocmd("LspAttach", {
+          buffer = bufnr,
+          callback = function(ev)
+            vim.lsp.codelens.enable(true, { bufnr = ev.buf })
+          end,
+        })
+
+        file:attach_buffer(false, {
+          keymaps = {},
+          disable_diagnostics = false,
+          disable_codelens = true,
+          saved_keymaps = {},
+        })
+
+        -- Intercept `vim.schedule` so we can run the deferred callback deterministically.
+        local scheduled = {}
+        local orig_schedule = vim.schedule
+        vim.schedule = function(fn)
+          scheduled[#scheduled + 1] = fn
+        end
+
+        vim.api.nvim_exec_autocmds("LspAttach", {
+          buffer = bufnr,
+          data = { client_id = 1 },
+        })
+        vim.schedule = orig_schedule
+
+        -- User callback enabled code lenses before the scheduled guard ran.
+        assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+        assert.is_true(#scheduled > 0)
+
+        for _, fn in ipairs(scheduled) do
+          fn()
+        end
+
+        assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+        pcall(vim.api.nvim_del_autocmd, user_au)
+        file:detach_buffer()
+
+        assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+        assert.equals(0, #codelens_guard_autocmds())
+      end)
+
+      it(
+        "disables code lenses enabled by a scheduled LspAttach registered after the guard",
+        helpers.async_test(function()
+          local file, bufnr = make_local_file()
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+          file:attach_buffer(false, {
+            keymaps = {},
+            disable_diagnostics = false,
+            disable_codelens = true,
+            saved_keymaps = {},
+          })
+
+          -- Registered after Diffview's guard and schedules enablement, so its
+          -- scheduled callback is queued behind Diffview's first-turn check.
+          local late_au = vim.api.nvim_create_autocmd("LspAttach", {
+            buffer = bufnr,
+            callback = vim.schedule_wrap(function(ev)
+              vim.lsp.codelens.enable(true, { bufnr = ev.buf })
+            end),
+          })
+
+          vim.api.nvim_exec_autocmds("LspAttach", {
+            buffer = bufnr,
+            data = { client_id = 1 },
+          })
+
+          -- Wait for the late scheduled callback and the second-turn guard.
+          local ok = vim.wait(2000, function()
+            local attached = File.attached[bufnr]
+            return attached ~= nil
+              and attached.codelens_restore == "buffer"
+              and not vim.lsp.codelens.is_enabled({ bufnr = bufnr })
+          end, 10)
+
+          assert.is_true(ok, "expected guard to suppress late scheduled LspAttach enablement")
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+          pcall(vim.api.nvim_del_autocmd, late_au)
+          file:detach_buffer()
+
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+        end)
+      )
+
+      it(
+        "disables code lenses enabled by a scheduled client on_attach callback",
+        helpers.async_test(function()
+          local file, bufnr = make_local_file()
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+          file:attach_buffer(false, {
+            keymaps = {},
+            disable_diagnostics = false,
+            disable_codelens = true,
+            saved_keymaps = {},
+          })
+
+          local client_id = vim.lsp.start({
+            name = "diffview-codelens-test",
+            cmd = function()
+              return {
+                request = function(method, _, callback)
+                  if method == "initialize" then
+                    callback(nil, { capabilities = { codeLensProvider = {} } })
+                  elseif method == "textDocument/codeLens" then
+                    callback(nil, {})
+                  else
+                    callback(nil, vim.NIL)
+                  end
+                  return true, 1
+                end,
+                notify = function() end,
+                is_closing = function()
+                  return false
+                end,
+                terminate = function() end,
+              }
+            end,
+            on_attach = vim.schedule_wrap(function(_, attached_buf)
+              vim.lsp.codelens.enable(true, { bufnr = attached_buf })
+            end),
+          }, { bufnr = bufnr })
+
+          assert.is_not_nil(client_id)
+
+          -- Wait for initialization, on_attach, and the second-turn guard.
+          local ok = vim.wait(2000, function()
+            local attached = File.attached[bufnr]
+            return attached ~= nil
+              and attached.codelens_restore == "buffer"
+              and not vim.lsp.codelens.is_enabled({ bufnr = bufnr })
+          end, 10)
+
+          assert.is_true(
+            ok,
+            "expected guard to suppress code lenses enabled in scheduled on_attach"
+          )
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+          file:detach_buffer()
+
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+          local client = vim.lsp.get_client_by_id(client_id)
+          if client then
+            client:stop(true)
+          end
+        end)
+      )
+
+      it(
+        "leaves code lenses enabled and skips LspAttach guard when disable_codelens is false",
+        function()
+          local file, bufnr = make_local_file()
+          vim.lsp.codelens.enable(true, { bufnr = bufnr })
+
+          file:attach_buffer(false, {
+            keymaps = {},
+            disable_diagnostics = false,
+            disable_codelens = false,
+            saved_keymaps = {},
+          })
+
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+          assert.equals(0, #codelens_guard_autocmds())
+
+          file:detach_buffer()
+
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+        end
+      )
+
+      it(
+        "does not let an inactive view's teardown restore another view's shared LOCAL buffer",
+        function()
+          local file1, bufnr = make_local_file()
+          local file2 = make_local_file(bufnr)
+          vim.lsp.codelens.enable(true, { bufnr = bufnr })
+
+          local attach_opt = {
+            keymaps = {},
+            disable_diagnostics = false,
+            disable_codelens = true,
+            saved_keymaps = {},
+          }
+
+          -- View 1 attaches, then detaches on tab leave; View 2 attaches the same buffer.
+          file1:attach_buffer(false, attach_opt)
+          file1:detach_buffer()
+          file2:attach_buffer(false, attach_opt)
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+          -- Closing inactive View 1 calls `file1:destroy()` -> `file1:detach_buffer()`.
+          file1:destroy()
+
+          assert.is_not_nil(File.attached[bufnr])
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+          assert.equals(1, #codelens_guard_autocmds())
+
+          -- Only detaching View 2 restores code lenses and clears the guard.
+          file2:detach_buffer()
+
+          assert.is_nil(File.attached[bufnr])
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+          assert.equals(0, #codelens_guard_autocmds())
+        end
+      )
+
+      it("contains vim.lsp lazy-load failures during attach and detach", function()
+        local file, bufnr = make_local_file()
+        local orig_lsp = vim.lsp
+        vim.lsp = setmetatable({}, {
+          __index = function(_, k)
+            error("simulated vim.lsp lazy-load failure for " .. tostring(k))
+          end,
+        })
+
+        local ok_attach, err_attach = pcall(function()
+          file:attach_buffer(false, {
+            keymaps = {},
+            disable_diagnostics = false,
+            disable_codelens = true,
+            saved_keymaps = {},
+          })
+        end)
+
+        -- Mark `codelens_restore` to exercise the detach restore path too.
+        if File.attached[bufnr] then
+          File.attached[bufnr].codelens_restore = "buffer"
+        end
+
+        local ok_detach, err_detach = pcall(function()
+          file:detach_buffer()
+        end)
+        vim.lsp = orig_lsp
+
+        assert.is_true(
+          ok_attach,
+          "attach_buffer let a vim.lsp error escape: " .. tostring(err_attach)
+        )
+        assert.is_true(
+          ok_detach,
+          "detach_buffer let a vim.lsp error escape: " .. tostring(err_detach)
+        )
+      end)
+
+      it(
+        "disables globally enabled code lenses only on the attached buffer and restores global inheritance on detach",
+        function()
+          local file, bufnr = make_local_file()
+          local other_bufnr = vim.api.nvim_create_buf(false, true)
+          bufs[#bufs + 1] = other_bufnr
+
+          vim.lsp.codelens.enable(true)
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = other_bufnr }))
+
+          file:attach_buffer(false, {
+            keymaps = {},
+            disable_diagnostics = false,
+            disable_codelens = true,
+            saved_keymaps = {},
+          })
+
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = other_bufnr }))
+
+          file:detach_buffer()
+
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+          -- Verify the buffer still inherits global toggles rather than holding a sticky override.
+          vim.lsp.codelens.enable(false)
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+          vim.lsp.codelens.enable(true)
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+        end
+      )
+
+      it("honours a global disable that occurred while the buffer was attached", function()
+        local file, bufnr = make_local_file()
+
+        vim.lsp.codelens.enable(true)
+        assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+        file:attach_buffer(false, {
+          keymaps = {},
+          disable_diagnostics = false,
+          disable_codelens = true,
+          saved_keymaps = {},
+        })
+        assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+        -- User globally disables code lenses while the diff view is open.
+        vim.lsp.codelens.enable(false)
+
+        file:detach_buffer()
+
+        assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+        -- Subsequent global re-enablement still applies to the buffer.
+        vim.lsp.codelens.enable(true)
+        assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+      end)
+
+      it(
+        "suppresses global code lenses enabled via an unrelated buffer's LspAttach",
+        helpers.async_test(function()
+          local file, bufnr = make_local_file()
+          local other_bufnr = vim.api.nvim_create_buf(false, true)
+          bufs[#bufs + 1] = other_bufnr
+
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+
+          file:attach_buffer(false, {
+            keymaps = {},
+            disable_diagnostics = false,
+            disable_codelens = true,
+            saved_keymaps = {},
+          })
+
+          -- Simulate a user's LspAttach callback on another buffer enabling code lenses globally.
+          local other_au = vim.api.nvim_create_autocmd("LspAttach", {
+            buffer = other_bufnr,
+            callback = function()
+              vim.lsp.codelens.enable(true)
+            end,
+          })
+
+          vim.api.nvim_exec_autocmds("LspAttach", {
+            buffer = other_bufnr,
+            data = { client_id = 1 },
+          })
+
+          local ok = vim.wait(2000, function()
+            local attached = File.attached[bufnr]
+            return attached ~= nil
+              and attached.codelens_restore == "global"
+              and not vim.lsp.codelens.is_enabled({ bufnr = bufnr })
+          end, 10)
+
+          pcall(vim.api.nvim_del_autocmd, other_au)
+
+          assert.is_true(ok, "expected shared LspAttach guard to suppress globally enabled lenses")
+          assert.is_false(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = other_bufnr }))
+
+          file:detach_buffer()
+
+          assert.is_true(vim.lsp.codelens.is_enabled({ bufnr = bufnr }))
+          assert.equals(0, #codelens_guard_autocmds())
+        end)
+      )
+    else
+      it("is a safe no-op on Neovim < 0.12", function()
+        local file = make_local_file()
+
+        assert.has_no.errors(function()
+          file:attach_buffer(false, {
+            keymaps = {},
+            disable_diagnostics = false,
+            disable_codelens = true,
+            saved_keymaps = {},
+          })
+        end)
+        assert.equals(0, #codelens_guard_autocmds())
+
+        assert.has_no.errors(function()
+          file:detach_buffer()
+        end)
+      end)
+    end
+  end)
 end)

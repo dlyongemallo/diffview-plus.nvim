@@ -1111,6 +1111,18 @@ view.x.disable_diagnostics
         diagnostics are automatically enabled again when leaving or closing
         the view's tab page.
 
+                                                *diffview-config-view.x.disable_codelens*
+view.x.disable_codelens
+        Type: `boolean`, Default: `true`
+
+        Temporarily disable LSP code lenses for diff buffers while in a view
+        (Neovim 0.12+). Code lenses render as virtual lines above definitions,
+        which misaligns side-by-side diff panes when active on the working
+        tree buffer. If code lenses were enabled on the buffer (or enabled
+        upon |LspAttach| while the view is open), they are automatically
+        re-enabled when leaving or closing the view's tab page. Has no effect
+        on Neovim < 0.12 or when code lenses are not enabled.
+
                                                 *diffview-config-view.merge_tool.confirm_delete*
 view.merge_tool.confirm_delete
         Type: `boolean`, Default: `true`

@@ -904,3 +904,57 @@ describe("view.merge_tool.confirm_delete", function()
     assert.is_true(conf.view.merge_tool.confirm_delete)
   end)
 end)
+
+describe("view.*.disable_codelens", function()
+  local original
+  local utils = require("diffview.utils")
+  local orig_err
+  local orig_warn
+
+  before_each(function()
+    original = vim.deepcopy(config.get_config())
+    orig_err = utils.err
+    orig_warn = utils.warn
+    utils.err = function() end
+    utils.warn = function() end
+  end)
+
+  after_each(function()
+    config.setup(original)
+    utils.err = orig_err
+    utils.warn = orig_warn
+  end)
+
+  it("defaults to true for all view types", function()
+    local conf = setup_with({})
+    assert.is_true(conf.view.default.disable_codelens)
+    assert.is_true(conf.view.merge_tool.disable_codelens)
+    assert.is_true(conf.view.file_history.disable_codelens)
+  end)
+
+  it("survives setup() when set to false per view type", function()
+    local conf = setup_with({
+      view = {
+        default = { disable_codelens = false },
+        merge_tool = { disable_codelens = false },
+        file_history = { disable_codelens = false },
+      },
+    })
+    assert.is_false(conf.view.default.disable_codelens)
+    assert.is_false(conf.view.merge_tool.disable_codelens)
+    assert.is_false(conf.view.file_history.disable_codelens)
+  end)
+
+  it("rejects non-boolean values and falls back to true", function()
+    local conf = setup_with({
+      view = {
+        default = { disable_codelens = {} },
+        merge_tool = { disable_codelens = "nope" },
+        file_history = { disable_codelens = 42 },
+      },
+    })
+    assert.is_true(conf.view.default.disable_codelens)
+    assert.is_true(conf.view.merge_tool.disable_codelens)
+    assert.is_true(conf.view.file_history.disable_codelens)
+  end)
+end)

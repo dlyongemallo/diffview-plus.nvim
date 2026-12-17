@@ -193,6 +193,10 @@ Common questions, useful patterns, and known compatibility issues.
 - Auto-formatting is disabled on these buffers (`vim.b.autoformat = false`).
 - Inlay hints are automatically disabled for non-working-tree buffers to
   prevent position mismatch errors.
+- On Neovim 0.12+, LSP code lenses are temporarily disabled in diff buffers by
+  default (`view.<type>.disable_codelens = true`) so virtual lines above
+  definitions do not misalign side-by-side diff panes. They are restored when
+  leaving or closing the view.
 - Diagnostics and other LSP features only appear for the working tree (LOCAL)
   side of diffs. To see them, compare against the working tree:
   `DiffviewOpen main` (not `main..HEAD`).
