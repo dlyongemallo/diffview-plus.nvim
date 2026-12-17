@@ -26,8 +26,352 @@ local M = {}
 ---@field package _open_gen? integer
 local Window = oop.create_class("Window")
 
+---@class diffview.WinoptMeta
+---@field views table<View, boolean>
+---@field dirty boolean
+
+-- Window-local option baselines keyed by LOCAL bufnr. Process-global options
+-- such as `'scrollopt'` and `'diffopt'` are owned by `View`, not `Window`.
+---@type table<integer, table<string, any>>
 Window.winopt_store = {}
+-- Per-bufnr view-ownership and dirty tracking paired with `winopt_store`.
+-- Every view that touches a LOCAL buffer registers itself in `meta.views` and
+-- `view._tracked_local_bufs`, so `Window.on_view_close` deterministically
+-- frees `winopt_store[bufnr]` once the last owning view closes.
+---@type table<integer, diffview.WinoptMeta>
+Window._winopt_meta = {}
 Window._set_buf_warned = false
+
+-- Fold-related winopts skipped when `skip_fold` is set. See #299.
+local FOLD_OPTS = { foldmethod = true, foldexpr = true, foldenable = true, foldlevel = true }
+
+-- Neovim < 0.11's `win_free()` deletes any existing `wi_win == NULL` entry in
+-- `b_wininfo` whenever it clears `wi_win` for a closing window across all
+-- buffers, which can evict an earlier `writeback_baseline` entry and resurface
+-- that window's old tainted `b_wininfo`. Re-stamp tracked buffers after window
+-- closes on those versions.
+local WIN_FREE_EVICTS_NULL_WININFO = vim.fn.has("nvim-0.11") == 0
+
+-- Guards marking Diffview-initiated swaps and window closes so the external
+-- `BufLeave` / `WinClosed` fallback autocmds skip transitions that Diffview
+-- already repairs synchronously.
+---@type table<integer, boolean>
+local internal_swap = {}
+---@type table<integer, boolean>
+local internal_close = {}
+-- Pending external `BufLeave` swaps (`{ [winid] = outgoing_bufnr }`), flushed
+-- synchronously on `BufEnter` and via `vim.schedule` as a fallback.
+---@type table<integer, integer>
+local pending_leave = {}
+
+---@param option string
+---@return boolean
+local function is_win_option(option)
+  local ok, info = pcall(api.nvim_get_option_info2, option, {})
+  return ok and info ~= nil and info.scope == "win"
+end
+
+---@param winid integer
+---@param option string
+---@return any
+local function get_win_local_opt(winid, option)
+  return api.nvim_get_option_value(option, { scope = "local", win = winid })
+end
+
+---True when `winid` belongs to a live, non-closing view's active layout.
+---@param winid integer
+---@return boolean
+local function is_live_diff_win(winid)
+  for _, view in ipairs(lib.views) do
+    if not (view.closing and view.closing:check()) then
+      local layout = view.cur_layout
+      if layout then
+        for _, win in ipairs(layout.windows) do
+          if win.id == winid then
+            return true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+---True when `bufnr` is currently displayed in a window of the current
+---tabpage's active Diffview layout.
+---@param bufnr integer
+---@return boolean
+local function is_buf_shown_in_active_view(bufnr)
+  local view = lib.get_current_view()
+  if not view or (view.closing and view.closing:check()) then
+    return false
+  end
+  local layout = view.cur_layout
+  if not layout then
+    return false
+  end
+  for _, win in ipairs(layout.windows) do
+    if win:is_valid() and api.nvim_win_get_buf(win.id) == bufnr then
+      return true
+    end
+  end
+  return false
+end
+
+---Write `bufnr`'s saved window-local baseline into its `b_wininfo` via a
+---short-lived floating window so subsequent opens of `bufnr` outside Diffview
+---inherit the user's pre-Diffview window options.
+---@param bufnr integer
+---@param force? boolean Bypass the `dirty` fast path.
+local function writeback_baseline(bufnr, force)
+  local baseline = Window.winopt_store[bufnr]
+  if not baseline then
+    return
+  end
+  local meta = Window._winopt_meta[bufnr]
+  if not force and meta and not meta.dirty then
+    return
+  end
+  if not api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+  local ok, err = utils.no_win_event_call(function()
+    local tmp = utils.temp_win(bufnr)
+    for option, value in pairs(baseline) do
+      local set_ok, set_err =
+        pcall(api.nvim_set_option_value, option, value, { scope = "local", win = tmp })
+      if not set_ok then
+        logger:warn(fmt("Failed to restore winopt '%s' for buffer %d: %s", option, bufnr, set_err))
+      end
+    end
+    api.nvim_win_close(tmp, true)
+  end)
+  if ok then
+    if meta then
+      meta.dirty = false
+    end
+  else
+    logger:warn(fmt("Failed to restore winopts for buffer %d: %s", bufnr, err))
+  end
+end
+
+---Flush a pending external `BufLeave` repair for `winid` once `winid` has
+---finished switching away from its outgoing tracked LOCAL buffer.
+---@param winid integer
+local function flush_pending_leave(winid)
+  local bufnr = pending_leave[winid]
+  if not bufnr then
+    return
+  end
+  pending_leave[winid] = nil
+  if api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == bufnr then
+    return
+  end
+  if Window.winopt_store[bufnr] then
+    writeback_baseline(bufnr, true)
+  end
+end
+
+---Swap `winid` to `new_bufnr` through `utils.set_win_buf` and synchronously
+---repair the outgoing tracked LOCAL buffer's `b_wininfo` after Neovim's swap
+---snapshot completes.
+---@param winid integer
+---@param new_bufnr integer
+---@return boolean ok
+---@return string? err
+---@return boolean recovered
+local function swap_win_buf(winid, new_bufnr)
+  local old_bufnr = api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) or nil
+  internal_swap[winid] = true
+  pending_leave[winid] = nil
+  local call_ok, set_ok, set_err, recovered = pcall(utils.set_win_buf, winid, new_bufnr)
+  internal_swap[winid] = nil
+  if not call_ok then
+    error(set_ok)
+  end
+  if set_ok and old_bufnr and old_bufnr ~= new_bufnr and Window.winopt_store[old_bufnr] then
+    writeback_baseline(old_bufnr, true)
+  end
+  return set_ok, set_err, recovered
+end
+
+---Load `File.NULL_FILE` into `winid` and synchronously repair any outgoing
+---tracked LOCAL buffer's `b_wininfo`.
+---@param winid integer
+local function swap_to_null_buf(winid)
+  local old_bufnr = api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) or nil
+  internal_swap[winid] = true
+  pending_leave[winid] = nil
+  local ok, err = pcall(File.load_null_buffer, winid)
+  internal_swap[winid] = nil
+  if not ok then
+    error(err)
+  end
+  if old_bufnr and old_bufnr ~= File.NULL_FILE.bufnr and Window.winopt_store[old_bufnr] then
+    writeback_baseline(old_bufnr, true)
+  end
+end
+
+---Mark `bufnr` as having Diffview window-local options applied so the next
+---leave or close repairs its `b_wininfo`.
+---@param bufnr integer?
+function Window.mark_buf_dirty(bufnr)
+  local meta = bufnr and Window._winopt_meta[bufnr]
+  if meta then
+    meta.dirty = true
+  end
+end
+
+---Mark every tracked LOCAL buffer currently displayed in `view.cur_layout` as
+---dirty because leaving or closing the tabpage re-snapshots those windows into
+---`b_wininfo`.
+---@param view View
+function Window.mark_view_active_bufs_dirty(view)
+  local layout = view.cur_layout
+  if not layout then
+    return
+  end
+  for _, win in ipairs(layout.windows) do
+    if win:is_valid() then
+      local bufnr = api.nvim_win_get_buf(win.id)
+      local meta = Window._winopt_meta[bufnr]
+      if meta then
+        meta.dirty = true
+      end
+    end
+  end
+end
+
+---Repair `b_wininfo` for any active or dirty LOCAL buffers owned by `view`
+---when the user leaves `view`'s tabpage.
+---@param view View
+function Window.on_view_tab_leave(view)
+  Window.mark_view_active_bufs_dirty(view)
+  if not view._tracked_local_bufs then
+    return
+  end
+  for bufnr in pairs(view._tracked_local_bufs) do
+    writeback_baseline(bufnr)
+  end
+end
+
+---@param view View?
+local function mark_view_tracked_bufs_dirty(view)
+  if not (view and view._tracked_local_bufs) then
+    return
+  end
+  for bufnr in pairs(view._tracked_local_bufs) do
+    Window.mark_buf_dirty(bufnr)
+  end
+end
+
+---Repair remaining dirty LOCAL buffers and release `view`'s ownership of all
+---baselines it tracked. Called by `View:close()` after its tabpage has closed.
+---@param view View
+function Window.on_view_close(view)
+  if not view._tracked_local_bufs then
+    return
+  end
+  for bufnr in pairs(view._tracked_local_bufs) do
+    local meta = Window._winopt_meta[bufnr]
+    if meta then
+      meta.views[view] = nil
+      if
+        meta.dirty or (WIN_FREE_EVICTS_NULL_WININFO and not is_buf_shown_in_active_view(bufnr))
+      then
+        writeback_baseline(bufnr, true)
+      end
+      if not next(meta.views) then
+        Window.winopt_store[bufnr] = nil
+        Window._winopt_meta[bufnr] = nil
+      end
+    end
+  end
+  view._tracked_local_bufs = {}
+end
+
+-- Module-level fallback autocmds for user actions outside Diffview's own
+-- methods: raw `gf` / `:edit` inside a diff pane (`winfixbuf = false`), raw
+-- `:close` on a single diff pane, and buffer wipeout cleanup.
+do
+  local augroup = api.nvim_create_augroup("diffview.window.winopts", { clear = true })
+
+  api.nvim_create_autocmd("BufLeave", {
+    group = augroup,
+    callback = function(ev)
+      if not Window.winopt_store[ev.buf] then
+        return
+      end
+      local winid = api.nvim_get_current_win()
+      if internal_swap[winid] or not is_live_diff_win(winid) then
+        return
+      end
+      pending_leave[winid] = ev.buf
+      vim.schedule(function()
+        flush_pending_leave(winid)
+      end)
+    end,
+  })
+
+  api.nvim_create_autocmd("BufEnter", {
+    group = augroup,
+    callback = function()
+      local winid = api.nvim_get_current_win()
+      if pending_leave[winid] then
+        flush_pending_leave(winid)
+      end
+    end,
+  })
+
+  api.nvim_create_autocmd("WinClosed", {
+    group = augroup,
+    callback = function(ev)
+      local closed = tonumber(ev.match)
+      if not closed then
+        return
+      end
+      pending_leave[closed] = nil
+      if internal_close[closed] or not is_live_diff_win(closed) then
+        return
+      end
+      if not api.nvim_win_is_valid(closed) then
+        return
+      end
+      if WIN_FREE_EVICTS_NULL_WININFO then
+        mark_view_tracked_bufs_dirty(lib.tabpage_to_view(api.nvim_win_get_tabpage(closed)))
+      end
+      local bufnr = api.nvim_win_get_buf(closed)
+      if not Window.winopt_store[bufnr] then
+        return
+      end
+      Window.mark_buf_dirty(bufnr)
+      -- `WinClosed` fires before `close_buffer` snapshots `w_onebuf_opt` into
+      -- `b_wininfo`; defer the writeback until `win_close` finishes.
+      vim.schedule(function()
+        if Window.winopt_store[bufnr] and not is_buf_shown_in_active_view(bufnr) then
+          writeback_baseline(bufnr)
+        end
+      end)
+    end,
+  })
+
+  api.nvim_create_autocmd("BufWipeout", {
+    group = augroup,
+    callback = function(ev)
+      local bufnr = ev.buf
+      local meta = Window._winopt_meta[bufnr]
+      if meta then
+        for view in pairs(meta.views) do
+          if view._tracked_local_bufs then
+            view._tracked_local_bufs[bufnr] = nil
+          end
+        end
+        Window._winopt_meta[bufnr] = nil
+      end
+      Window.winopt_store[bufnr] = nil
+    end,
+  })
+end
 
 ---@class Window.init.opt
 ---@field id integer
@@ -46,7 +390,6 @@ end
 
 function Window:destroy()
   self:cancel_open()
-  self:_restore_winopts()
   self:close(true)
 end
 
@@ -70,8 +413,25 @@ end
 ---@param force? boolean
 function Window:close(force)
   if self:is_valid() then
-    api.nvim_win_close(self.id, not not force)
+    local winid = self.id
+    local old_bufnr = api.nvim_win_get_buf(winid)
+    local view = WIN_FREE_EVICTS_NULL_WININFO
+        and lib.tabpage_to_view(api.nvim_win_get_tabpage(winid))
+      or nil
+    internal_close[winid] = true
+    pending_leave[winid] = nil
+    local ok, err = pcall(api.nvim_win_close, winid, not not force)
+    internal_close[winid] = nil
+    if not ok then
+      error(err)
+    end
     self:set_id(nil)
+    if WIN_FREE_EVICTS_NULL_WININFO then
+      mark_view_tracked_bufs_dirty(view)
+    end
+    if Window.winopt_store[old_bufnr] and not is_buf_shown_in_active_view(old_bufnr) then
+      writeback_baseline(old_bufnr, true)
+    end
   end
 end
 
@@ -96,7 +456,7 @@ Window.load_file = async.wrap(function(self, callback)
     return callback(true)
   end
 
-  -- Skip loading if the file has been deactivated (e.g. user navigated
+  -- Skip loading if the file has been deactivated (e.g., user navigated
   -- away). This avoids queueing unnecessary git jobs during rapid
   -- navigation.
   if not self.file.active then
@@ -106,13 +466,13 @@ Window.load_file = async.wrap(function(self, callback)
   local ok, err = pawait(self.file.create_buffer, self.file)
 
   if ok and not self.file:is_valid() then
-    -- The buffer may have been destroyed during the await
+    -- The buffer may have been destroyed during the await.
     ok = false
     err = "The file buffer is invalid!"
   end
 
   if not ok then
-    -- Suppress error messages for cancelled buffer creation (e.g. user
+    -- Suppress error messages for cancelled buffer creation (e.g., user
     -- navigated away during async loading).
     if err and type(err) == "string" and err:find(File.CANCELLED, 1, true) then
       logger:debug("Buffer creation cancelled for: " .. self.file.path)
@@ -129,12 +489,12 @@ end)
 function Window:open_fallback()
   self.emitter:emit("pre_open")
 
-  File.load_null_buffer(self.id)
+  swap_to_null_buf(self.id)
   self:apply_null_winopts()
   vim.wo[self.id].winfixbuf = config.get_config().view.winfixbuf
 
   if self:show_winbar_info() then
-    vim.wo[self.id].winbar = self.file.winbar
+    api.nvim_set_option_value("winbar", self.file.winbar, { scope = "local", win = self.id })
   end
 
   self.emitter:emit("post_open")
@@ -163,7 +523,7 @@ Window.open_file = async.void(function(self, is_cancelled)
 
   if not self.file:is_valid() then
     -- Skip the load entirely if the file was already deactivated by the
-    -- time we got here -- the user has navigated past this target, so a
+    -- time we got here: the user has navigated past this target, so a
     -- fresh `git show` would be wasted work. Once the load is in flight,
     -- `create_buffer` raises `CANCELLED` on its own active checks, which
     -- surfaces as `ok = false` below.
@@ -189,11 +549,7 @@ Window.open_file = async.void(function(self, is_cancelled)
   -- loop and its open loop, and a rapid navigation in that gap can
   -- deactivate the file. Bailing here on `active=false` used to leave
   -- the window holding the prior `open_null` placeholder while
-  -- `file.loaded=true` claimed the buffer was ready -- a stale state
-  -- that trips `jump_to_first_change` (silent `]c` on an empty buffer
-  -- in the default branch; `Cursor position outside buffer` in
-  -- `diff1_inline`, which looks up hunks on `file.bufnr` and writes the
-  -- cursor in `main.id`'s current buffer). The buffer is already
+  -- `file.loaded=true` claimed the buffer was ready. The buffer is already
   -- populated, so setting it in the window is cheap; the next worker
   -- iteration replaces it with the user's actual target.
 
@@ -211,7 +567,7 @@ Window.open_file = async.void(function(self, is_cancelled)
   vim.b[self.file.bufnr].context_enabled = false -- context.vim
 
   local conf = config.get_config()
-  local set_buf_ok, set_buf_err, recovered = utils.set_win_buf(self.id, self.file.bufnr)
+  local set_buf_ok, set_buf_err, recovered = swap_win_buf(self.id, self.file.bufnr)
   if recovered and not Window._set_buf_warned then
     Window._set_buf_warned = true
     utils.warn(
@@ -246,7 +602,7 @@ Window.open_file = async.void(function(self, is_cancelled)
   end
 
   if self.file.rev.type == RevType.LOCAL then
-    self:_save_winopts()
+    self:_save_winopts({ skip_fold = solo_content_side })
   end
 
   if self:is_nulled() then
@@ -279,11 +635,15 @@ Window.open_file = async.void(function(self, is_cancelled)
   })
 
   if self:show_winbar_info() then
-    vim.wo[self.id].winbar = self.file.winbar
+    api.nvim_set_option_value("winbar", self.file.winbar, { scope = "local", win = self.id })
   end
 
   self.emitter:emit("post_open")
 
+  -- TODO: Consider offering a `Window` helper (or capturing extra local
+  -- window options) so arbitrary options set by user `diff_buf_win_enter`
+  -- hooks (e.g., `statuscolumn`) can also be saved and restored via
+  -- `winopt_store` instead of leaking into `b_wininfo`.
   api.nvim_win_call(self.id, function()
     DiffviewGlobal.emitter:emit("diff_buf_win_enter", self.file.bufnr, self.id, self:diff_buf_ctx())
   end)
@@ -343,7 +703,7 @@ function Window:open_null()
   self:cancel_open()
   if self:is_valid() then
     self.emitter:emit("pre_open")
-    File.load_null_buffer(self.id)
+    swap_to_null_buf(self.id)
   end
 end
 
@@ -361,62 +721,65 @@ function Window:detach_file()
   end
 end
 
----Check if the file buffer is in use in the current view's layout.
----@private
----@return boolean
-function Window:_is_file_in_use()
-  local view = lib.get_current_view() --[[@as StandardView? ]]
-
-  if view and view.cur_layout ~= self.parent then
-    local main = view.cur_layout:get_main_win()
-    return main.file.bufnr ~= nil and main.file.bufnr == self.file.bufnr
-  end
-
-  return false
-end
-
--- Options that are global-only and cannot be accessed via vim.wo.
-local global_only_opts = {
-  scrollopt = true,
-}
-
-function Window:_save_winopts()
-  if Window.winopt_store[self.file.bufnr] then
+---@param opt? { skip_fold?: boolean }
+function Window:_save_winopts(opt)
+  -- Deleted or binary LOCAL files share `File.NULL_FILE.bufnr`; skip saving
+  -- per-file baselines against the shared null buffer.
+  if not self:is_valid() or self:is_nulled() then
     return
   end
+  local bufnr = assert(self.file.bufnr)
+  local skip_fold = opt and opt.skip_fold or false
 
-  Window.winopt_store[self.file.bufnr] = {}
-  for option, _ in pairs(self.file.winopts) do
-    if global_only_opts[option] then
-      -- Global options: save from vim.o.
-      Window.winopt_store[self.file.bufnr][option] = vim.o[option]
-    else
-      -- Window-local options: save from vim.wo to get actual window values.
-      Window.winopt_store[self.file.bufnr][option] = vim.wo[self.id][option]
+  local baseline = Window.winopt_store[bufnr]
+  if not baseline then
+    baseline = {}
+    Window.winopt_store[bufnr] = baseline
+  end
+
+  if self.file.winopts then
+    for option in pairs(self.file.winopts) do
+      if
+        baseline[option] == nil
+        and is_win_option(option)
+        and not (skip_fold and FOLD_OPTS[option])
+      then
+        baseline[option] = get_win_local_opt(self.id, option)
+      end
     end
+  end
+
+  -- Save `foldexpr` alongside `foldmethod` (for `diff1_inline`) and local
+  -- `winbar` (set by `Window:open_file`) so both restore faithfully instead of
+  -- leaking or clobbering user settings.
+  if not skip_fold and baseline.foldexpr == nil then
+    baseline.foldexpr = get_win_local_opt(self.id, "foldexpr")
+  end
+  if baseline.winbar == nil then
+    baseline.winbar = get_win_local_opt(self.id, "winbar")
+  end
+
+  local meta = Window._winopt_meta[bufnr]
+  if not meta then
+    meta = { views = {}, dirty = false }
+    Window._winopt_meta[bufnr] = meta
+  end
+
+  local view = lib.tabpage_to_view(api.nvim_win_get_tabpage(self.id))
+  if view then
+    meta.views[view] = true
+    view._tracked_local_bufs = view._tracked_local_bufs or {}
+    view._tracked_local_bufs[bufnr] = true
   end
 end
 
 function Window:_restore_winopts()
-  if
-    Window.winopt_store[self.file.bufnr]
-    and api.nvim_buf_is_loaded(self.file.bufnr)
-    and not self:_is_file_in_use()
-  then
-    utils.no_win_event_call(function()
-      local winid = utils.temp_win(self.file.bufnr)
-      utils.set_local(winid, Window.winopt_store[self.file.bufnr])
-
-      vim.wo[winid].winbar = nil
-
-      api.nvim_win_close(winid, true)
-    end)
+  local bufnr = self.file and self.file.bufnr
+  if not bufnr or not Window.winopt_store[bufnr] then
+    return
   end
+  writeback_baseline(bufnr, is_buf_shown_in_active_view(bufnr))
 end
-
--- Fold-related winopts skipped by `apply_file_winopts` when `skip_fold`
--- is set. See #299.
-local FOLD_OPTS = { foldmethod = true, foldenable = true, foldlevel = true }
 
 ---@param opt? { skip_fold?: boolean }
 function Window:apply_file_winopts(opt)
@@ -425,17 +788,15 @@ function Window:apply_file_winopts(opt)
     return
   end
 
-  if opt and opt.skip_fold then
-    local filtered = {}
-    for k, v in pairs(self.file.winopts) do
-      if not FOLD_OPTS[k] then
-        filtered[k] = v
-      end
+  local skip_fold = opt and opt.skip_fold or false
+  local filtered = {}
+  for k, v in pairs(self.file.winopts) do
+    if is_win_option(k) and not (skip_fold and FOLD_OPTS[k]) then
+      filtered[k] = v
     end
-    utils.set_local(self.id, filtered)
-  else
-    utils.set_local(self.id, self.file.winopts)
   end
+  utils.set_local(self.id, filtered)
+  Window.mark_buf_dirty(self.file.bufnr)
 end
 
 ---True when a sibling window in the parent layout is nulled: the
@@ -468,7 +829,7 @@ function Window:apply_null_winopts()
 end
 
 ---Use the given map of local options. These options are saved and restored
----when the file gets unloaded.
+---when the buffer leaves Diffview.
 ---@param opts WindowOptions
 function Window:use_winopts(opts)
   if not self:is_file_open() then
@@ -476,18 +837,23 @@ function Window:use_winopts(opts)
     return
   end
 
-  local opt_store = utils.tbl_ensure(Window.winopt_store, { self.file.bufnr })
+  local bufnr = self.file.bufnr
+  local opt_store = utils.tbl_ensure(Window.winopt_store, { bufnr })
 
   api.nvim_win_call(self.id, function()
     for option, v in pairs(opts) do
-      if opt_store[option] == nil then
-        opt_store[option] = vim.o[option]
-      end
+      if is_win_option(option) then
+        if opt_store[option] == nil then
+          opt_store[option] = get_win_local_opt(self.id, option)
+        end
 
-      self.file.winopts[option] = v
-      utils.set_local(self.id, { [option] = v })
+        self.file.winopts[option] = v
+        utils.set_local(self.id, { [option] = v })
+      end
     end
   end)
+
+  Window.mark_buf_dirty(bufnr)
 end
 
 function Window:set_id(id)

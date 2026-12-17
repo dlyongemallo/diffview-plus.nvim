@@ -411,4 +411,100 @@ describe("diffview.scene.view", function()
       assert.is_true(vim.tbl_contains(opts, "iwhiteeol"))
     end)
   end)
+
+  describe("per-view scrollopt", function()
+    local StandardView = require("diffview.scene.views.standard.standard_view").StandardView
+    local orig_scrollopt
+
+    before_each(function()
+      orig_scrollopt = vim.o.scrollopt
+    end)
+
+    after_each(function()
+      vim.o.scrollopt = orig_scrollopt
+    end)
+
+    it("applies on StandardView and restores on tab leave and close", function()
+      vim.o.scrollopt = "ver"
+      local view = StandardView({ default_layout = {}, panel = {} })
+
+      view_mod._test.apply_scrollopt(view)
+      assert.equals("ver,hor,jump", vim.o.scrollopt)
+      assert.equals("ver", view._saved_scrollopt)
+
+      -- Works for revision-only views too (no LOCAL buffers tracked).
+      view_mod._test.restore_scrollopt(view)
+      assert.equals("ver", vim.o.scrollopt)
+      assert.is_nil(view._saved_scrollopt)
+    end)
+
+    it("does not mutate scrollopt for base Views that do not opt in", function()
+      vim.o.scrollopt = "ver"
+      local view = View({ default_layout = {} })
+
+      view_mod._test.apply_scrollopt(view)
+      assert.equals("ver", vim.o.scrollopt)
+      assert.is_nil(view._saved_scrollopt)
+    end)
+
+    it("hands off scrollopt cleanly between two views", function()
+      vim.o.scrollopt = "ver,jump"
+      local view_a = StandardView({ default_layout = {}, panel = {} })
+      local view_b = StandardView({ default_layout = {}, panel = {} })
+
+      -- View A enters.
+      view_mod._test.apply_scrollopt(view_a)
+      assert.equals("ver,hor,jump", vim.o.scrollopt)
+
+      -- Switch from View A to View B: A leaves (restores), B enters (captures baseline).
+      view_mod._test.restore_scrollopt(view_a)
+      assert.equals("ver,jump", vim.o.scrollopt)
+      view_mod._test.apply_scrollopt(view_b)
+      assert.equals("ver,hor,jump", vim.o.scrollopt)
+      assert.equals("ver,jump", view_b._saved_scrollopt)
+
+      -- Closing inactive View A is a no-op and must not clobber View B.
+      view_mod._test.restore_scrollopt(view_a)
+      assert.equals("ver,hor,jump", vim.o.scrollopt)
+      assert.equals("ver,jump", view_b._saved_scrollopt)
+
+      -- Leaving/closing View B restores the user's original scrollopt.
+      view_mod._test.restore_scrollopt(view_b)
+      assert.equals("ver,jump", vim.o.scrollopt)
+      assert.is_nil(view_b._saved_scrollopt)
+    end)
+
+    it("preserves manual mid-session edits across repeated apply and restore", function()
+      vim.o.scrollopt = "ver,jump"
+      local view = StandardView({ default_layout = {}, panel = {} })
+
+      view_mod._test.apply_scrollopt(view)
+      assert.equals("ver,hor,jump", vim.o.scrollopt)
+
+      -- User manually changes scrollopt mid-session.
+      vim.o.scrollopt = "ver"
+
+      -- Repeated apply must not overwrite the manual edit.
+      view_mod._test.apply_scrollopt(view)
+      assert.equals("ver", vim.o.scrollopt)
+
+      -- Restore must preserve the manual edit and clear saved state.
+      view_mod._test.restore_scrollopt(view)
+      assert.equals("ver", vim.o.scrollopt)
+      assert.is_nil(view._saved_scrollopt)
+    end)
+
+    it("restores scrollopt on tab_leave even in a multi-pane layout", function()
+      vim.o.scrollopt = "ver"
+      local view = StandardView({ default_layout = {}, panel = {} })
+      view.tabpage = vim.api.nvim_get_current_tabpage()
+
+      view_mod._test.apply_scrollopt(view)
+      assert.equals("ver,hor,jump", vim.o.scrollopt)
+
+      view.emitter:emit("tab_leave")
+      assert.equals("ver", vim.o.scrollopt)
+      assert.is_nil(view._saved_scrollopt)
+    end)
+  end)
 end)

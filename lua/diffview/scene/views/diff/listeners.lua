@@ -182,10 +182,6 @@ return function(view)
       if file then
         file.layout:detach_files()
       end
-
-      for _, f in view.panel.files:iter() do
-        f.layout:restore_winopts()
-      end
     end,
     buf_write_post = function()
       -- Saving a stage buffer clears the dirty flag that aborted a previous
