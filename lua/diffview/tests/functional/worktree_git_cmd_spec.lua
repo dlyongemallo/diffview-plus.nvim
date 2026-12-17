@@ -5,16 +5,16 @@ local lib = require("diffview.lib")
 local GitAdapter = require("diffview.vcs.adapters.git").GitAdapter
 
 describe("worktree overview Git discovery", function()
-  local notify, path, cmd, bootstrap, spawn, warnings, cwd, repo
+  local notify, path, cmd, bootstrap, spawn, errors, cwd, repo
 
   before_each(function()
     path, cmd, cwd = vim.env.PATH, config.get_config().git_cmd, vim.fn.getcwd()
     bootstrap = vim.deepcopy(GitAdapter.bootstrap)
     spawn = vim.uv.spawn
-    notify, warnings = vim.notify, {}
+    notify, errors = vim.notify, {}
     vim.notify = function(msg, level)
-      if level == vim.log.levels.WARN then
-        table.insert(warnings, msg)
+      if level == vim.log.levels.ERROR then
+        table.insert(errors, msg)
       end
     end
     repo = helpers.make_repo()
@@ -30,7 +30,7 @@ describe("worktree overview Git discovery", function()
     helpers.cleanup_repo(repo)
   end)
 
-  it("warns without spawning when Git is missing from PATH", function()
+  it("errors without spawning when Git is missing from PATH", function()
     vim.env.PATH = vim.fn.tempname()
     local attempted = false
     vim.uv.spawn = function(...)
@@ -39,7 +39,7 @@ describe("worktree overview Git discovery", function()
     end
     diffview.worktree_overview()
     assert.is_false(attempted)
-    assert.matches("git", warnings[1])
+    assert.matches("git", errors[1])
     assert.is_nil(lib.get_current_view())
   end)
 
@@ -47,11 +47,11 @@ describe("worktree overview Git discovery", function()
     local missing = repo .. "/no-such-git"
     config.get_config().git_cmd = { missing }
     diffview.worktree_overview()
-    assert.is_truthy(warnings[1]:find(missing, 1, true))
+    assert.is_truthy(errors[1]:find(missing, 1, true))
     assert.is_nil(lib.get_current_view())
   end)
 
-  it("warns if Git disappears after the executable check", function()
+  it("errors if Git disappears after the executable check", function()
     -- Keep discovery independent of other VCS executables on the host.
     config.get_config().git_cmd = { vim.fn.exepath("git") }
     vim.env.PATH = vim.fn.tempname()
@@ -66,7 +66,7 @@ describe("worktree overview Git discovery", function()
     vim.api.nvim_set_current_dir(repo .. "/.git")
     diffview.worktree_overview()
     assert.is_true(attempted)
-    assert.matches("git", warnings[1])
+    assert.matches("git", errors[1])
     assert.is_nil(lib.get_current_view())
   end)
 

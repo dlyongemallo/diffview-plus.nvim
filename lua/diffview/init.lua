@@ -280,7 +280,7 @@ end
 function M.worktree_overview()
   local git = config.get_config().git_cmd[1]
   if vim.fn.executable(git) ~= 1 then
-    utils.warn(("DiffviewWorktreeOverview: configured git_cmd is not executable: %s"):format(git))
+    utils.err(("DiffviewWorktreeOverview: configured git_cmd is not executable: %s"):format(git))
     return
   end
 
@@ -289,7 +289,7 @@ function M.worktree_overview()
   local ok, adapter, cwd_path, hint = pcall(discover_overview_adapter)
   if not ok then
     logger:warn(tostring(adapter))
-    utils.warn(("DiffviewWorktreeOverview: failed to probe repositories with %s"):format(git))
+    utils.err(("DiffviewWorktreeOverview: failed to probe repositories with %s"):format(git))
     return
   end
   if not adapter then
