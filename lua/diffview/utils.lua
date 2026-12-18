@@ -1105,7 +1105,8 @@ end
 ---@param path string
 ---@param opt? ListBufsSpec
 function M.find_file_buffer(path, opt)
-  local p = M.path:absolute(path)
+  -- Absolute names from adapters are literal, even if they contain $VAR.
+  local p = M.path:normalize(path, { absolute = true })
   for _, id in ipairs(M.list_bufs(opt)) do
     if p == vim.api.nvim_buf_get_name(id) then
       return id

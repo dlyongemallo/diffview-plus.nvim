@@ -160,18 +160,22 @@ function VCSAdapter.append_implicit_indicators(top_indicators, cpath)
     return
   end
 
-  local cfile = pl:vim_expand("%")
+  -- Neovim already supplies an absolute filename. Expanding it again
+  -- can turn a literal $VAR directory into another repository.
+  local cfile = pl:convert(vim.api.nvim_buf_get_name(0))
   if vim.bo.buftype ~= "" or cfile == "" then
     table.insert(top_indicators, pl:realpath("."))
     return
   end
 
-  local absolute_cfile = pl:absolute(cfile)
-  table.insert(top_indicators, absolute_cfile)
+  table.insert(top_indicators, cfile)
   table.insert(top_indicators, pl:realpath("."))
   local resolved = pl:readlink(cfile)
   if resolved and resolved ~= cfile then
-    table.insert(top_indicators, pl:absolute(resolved, pl:parent(absolute_cfile)))
+    table.insert(
+      top_indicators,
+      pl:normalize(resolved, { cwd = pl:parent(cfile), absolute = true })
+    )
   end
 end
 
