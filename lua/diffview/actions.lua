@@ -387,9 +387,11 @@ function M.diff_against_default_branch()
   else
     -- Get an adapter for the current working directory.
     local err
-    local cfile = pl:vim_expand("%")
+    -- `nvim_buf_get_name` is already absolute; routing it through
+    -- `pl:absolute` would env-expand a literal `$VAR` component.
+    local cfile = pl:convert(api.nvim_buf_get_name(0))
     local top_indicators =
-      utils.vec_join(vim.bo.buftype == "" and pl:absolute(cfile) or nil, pl:realpath("."))
+      utils.vec_join(vim.bo.buftype == "" and cfile ~= "" and cfile or nil, pl:realpath("."))
     err, adapter = require("diffview.vcs").get_adapter({ top_indicators = top_indicators })
     if err or not adapter then
       utils.err("Failed to get VCS adapter: " .. (err or "unknown error"))
