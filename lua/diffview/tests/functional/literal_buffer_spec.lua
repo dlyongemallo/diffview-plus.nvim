@@ -15,14 +15,8 @@ describe("literal file paths during repository discovery", function()
       helpers.run({ "git", "worktree", "add", "-b", branch, path }, repo)
       helpers.write(path, "init.txt", { branch })
     end
-    vim.api.nvim_cmd(
-      { cmd = "edit", args = { other .. "/init.txt" }, magic = { file = false } },
-      {}
-    )
-    vim.api.nvim_cmd(
-      { cmd = "edit", args = { literal .. "/init.txt" }, magic = { file = false } },
-      {}
-    )
+    api.nvim_cmd({ cmd = "edit", args = { other .. "/init.txt" }, magic = { file = false } }, {})
+    api.nvim_cmd({ cmd = "edit", args = { literal .. "/init.txt" }, magic = { file = false } }, {})
   end)
 
   after_each(function()
