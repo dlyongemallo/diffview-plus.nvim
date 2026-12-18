@@ -49,4 +49,13 @@ describe("literal file paths during repository discovery", function()
   it("uses the same literal root for overview discovery", function()
     assert.equals(literal, require("diffview").get_adapter().ctx.toplevel)
   end)
+
+  it("picks the literal root for `diff_against_default_branch`", function()
+    -- `init.defaultBranch` may not be `main`/`master`; ensure `main` exists.
+    helpers.run({ "git", "update-ref", "refs/heads/main", "HEAD" }, literal)
+    require("diffview.actions").diff_against_default_branch()
+    view = lib.get_current_view() --[[@as DiffView? ]]
+    assert.is_truthy(view)
+    assert.equals(literal, view.adapter.ctx.toplevel)
+  end)
 end)
