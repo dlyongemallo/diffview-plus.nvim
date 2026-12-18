@@ -231,6 +231,116 @@ describe("diffview.scene.views.diff.file_dir_diff_view", function()
       -- would otherwise be left in an editor with no file panel content.
       assert.is_nil(lib.diffview_dir_diff({ left, left }))
     end)
+
+    it("parses --scratch-guard[=auto|true|false] and forwards it to NullAdapter", function()
+      local v_default = lib.diffview_dir_diff({ left, right })
+      assert.is_not_nil(v_default)
+      assert.is_nil(v_default.adapter.scratch_guard)
+      dispose(v_default)
+
+      local v_bare = lib.diffview_dir_diff({ "--scratch-guard", left, right })
+      assert.is_not_nil(v_bare)
+      assert.is_true(v_bare.adapter.scratch_guard)
+      dispose(v_bare)
+
+      local v_false = lib.diffview_dir_diff({ "--scratch-guard=false", left, right })
+      assert.is_not_nil(v_false)
+      assert.is_false(v_false.adapter.scratch_guard)
+      dispose(v_false)
+
+      local v_auto = lib.diffview_dir_diff({ "--scratch-guard=auto", left, right, output })
+      assert.is_not_nil(v_auto)
+      eq("auto", v_auto.adapter.scratch_guard)
+      dispose(v_auto)
+
+      -- Supports `--` separator before directory paths.
+      local v_sep = lib.diffview_dir_diff({ "--scratch-guard=true", "--", left, right })
+      assert.is_not_nil(v_sep)
+      assert.is_true(v_sep.adapter.scratch_guard)
+      dispose(v_sep)
+    end)
+
+    it("warns and falls back to config when --scratch-guard has an invalid value", function()
+      local utils = require("diffview.utils")
+      local orig_warn = utils.warn
+      local warned = {}
+      utils.warn = function(msg)
+        table.insert(warned, msg)
+      end
+
+      local v = lib.diffview_dir_diff({ "--scratch-guard=bogus", left, right })
+      utils.warn = orig_warn
+
+      assert.is_not_nil(v)
+      assert.is_nil(v.adapter.scratch_guard)
+      assert.is_true(#warned > 0)
+      dispose(v)
+    end)
+
+    it(
+      "guards LOCAL scratch buffers in both 2-pane and 3-pane FileDirDiffView",
+      helpers.async_test(function()
+        local async = require("diffview.async")
+        local created_bufs = {}
+
+        local function lsp_guard_count(bufnr)
+          local ok, aus = pcall(vim.api.nvim_get_autocmds, {
+            group = "diffview_lsp_guard",
+            event = "LspAttach",
+            buffer = bufnr,
+          })
+          return ok and #aus or 0
+        end
+
+        -- 2-pane: both a and b are LOCAL under /tmp -> both guarded.
+        local v2 = lib.diffview_dir_diff({ left, right })
+        assert.is_not_nil(v2)
+        local entry2
+        for _, e in ipairs(v2.files.working) do
+          if e.path == "changed.txt" then
+            entry2 = e
+            break
+          end
+        end
+        assert.is_not_nil(entry2)
+        entry2:set_active(true)
+        local a2 = async.await(entry2.layout.a.file:create_buffer())
+        local b2 = async.await(entry2.layout.b.file:create_buffer())
+        table.insert(created_bufs, a2)
+        table.insert(created_bufs, b2)
+
+        assert.is_false(vim.b[a2].autoformat)
+        assert.is_false(vim.b[b2].autoformat)
+        assert.equals(1, lsp_guard_count(a2))
+        assert.equals(1, lsp_guard_count(b2))
+        dispose(v2)
+
+        -- 3-pane: b ($output) is LOCAL under /tmp -> guarded.
+        local v3 = lib.diffview_dir_diff({ left, right, output })
+        assert.is_not_nil(v3)
+        local entry3
+        for _, e in ipairs(v3.files.working) do
+          if e.path == "changed.txt" then
+            entry3 = e
+            break
+          end
+        end
+        assert.is_not_nil(entry3)
+        entry3:set_active(true)
+        local b3 = async.await(entry3.layout.b.file:create_buffer())
+        table.insert(created_bufs, b3)
+
+        assert.is_false(vim.b[b3].autoformat)
+        assert.equals(1, lsp_guard_count(b3))
+        dispose(v3)
+
+        for _, bufnr in ipairs(created_bufs) do
+          if vim.api.nvim_buf_is_valid(bufnr) then
+            pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
+          end
+        end
+      end)
+    )
   end)
 
   describe("FileDirDiffView:update_files", function()

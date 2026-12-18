@@ -958,3 +958,50 @@ describe("view.*.disable_codelens", function()
     assert.is_true(conf.view.file_history.disable_codelens)
   end)
 end)
+
+describe("view.scratch_guard", function()
+  local original
+  local utils = require("diffview.utils")
+  local orig_err
+  local orig_warn
+  local warned
+
+  before_each(function()
+    original = vim.deepcopy(config.get_config())
+    orig_err = utils.err
+    orig_warn = utils.warn
+    warned = {}
+    utils.err = function() end
+    utils.warn = function(msg)
+      table.insert(warned, msg)
+    end
+  end)
+
+  after_each(function()
+    config.setup(original)
+    utils.err = orig_err
+    utils.warn = orig_warn
+  end)
+
+  it("defaults to 'auto'", function()
+    local conf = setup_with({})
+    assert.equals("auto", conf.view.scratch_guard)
+    assert.equals(0, #warned)
+  end)
+
+  it("accepts 'auto', true, and false", function()
+    assert.equals("auto", setup_with({ view = { scratch_guard = "auto" } }).view.scratch_guard)
+    assert.is_true(setup_with({ view = { scratch_guard = true } }).view.scratch_guard)
+    assert.is_false(setup_with({ view = { scratch_guard = false } }).view.scratch_guard)
+    assert.equals(0, #warned)
+  end)
+
+  it("rejects invalid values with a warning and falls back to 'auto'", function()
+    for _, bad in ipairs({ "always", "never", 1, {} }) do
+      warned = {}
+      local conf = setup_with({ view = { scratch_guard = bad } })
+      assert.equals("auto", conf.view.scratch_guard)
+      assert.is_true(#warned > 0)
+    end
+  end)
+end)

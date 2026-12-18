@@ -260,6 +260,40 @@ describe("diffview.scene.views.diff.file_merge_view", function()
         os.remove(p)
       end
     end)
+
+    it("parses --scratch-guard[=auto|true|false] and forwards it to NullAdapter", function()
+      local output = tmpfile("o\n")
+      local left = tmpfile("l\n")
+      local right = tmpfile("r\n")
+
+      local function dispose(view)
+        for i, v in ipairs(lib.views) do
+          if v == view then
+            table.remove(lib.views, i)
+            break
+          end
+        end
+      end
+
+      local v_true = lib.diffview_merge_files({ "--scratch-guard", output, left, right })
+      assert.is_not_nil(v_true)
+      assert.is_true(v_true.adapter.scratch_guard)
+      dispose(v_true)
+
+      local v_false = lib.diffview_merge_files({ "--scratch-guard=false", output, left, right })
+      assert.is_not_nil(v_false)
+      assert.is_false(v_false.adapter.scratch_guard)
+      dispose(v_false)
+
+      local v_auto = lib.diffview_merge_files({ "--scratch-guard=auto", "--", output, left, right })
+      assert.is_not_nil(v_auto)
+      eq("auto", v_auto.adapter.scratch_guard)
+      dispose(v_auto)
+
+      for _, p in ipairs({ output, left, right }) do
+        os.remove(p)
+      end
+    end)
   end)
 
   describe("FileMergeView:update_files", function()

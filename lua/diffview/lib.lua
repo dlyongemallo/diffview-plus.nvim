@@ -243,19 +243,41 @@ function M.file_history(range, args)
   return v
 end
 
+---Parse the optional `--scratch-guard[=auto|true|false]` flag for non-VCS
+---diff/merge commands. Returns nil when omitted (deferring to
+---`view.scratch_guard` in config); invalid values warn and fall back to nil.
+---@param argo ArgObject
+---@return DiffviewScratchGuard?
+local function parse_scratch_guard_flag(argo)
+  local raw = argo:get_flag("scratch-guard")
+  if raw == nil then
+    return nil
+  end
+  if raw == true or raw == false or raw == "auto" then
+    return raw
+  end
+  utils.warn(
+    ("Invalid value '%s' for '--scratch-guard'. Must be one of ('auto'|true|false)."):format(
+      tostring(raw)
+    )
+  )
+  return nil
+end
+
 ---@param args string[]
 function M.diffview_diff_files(args)
   local argo = arg_parser.parse(args)
+  local paths = utils.vec_join(argo.args, argo.post_args)
 
   logger:info("[command call] :DiffviewDiffFiles " .. table.concat(args, " "))
 
-  if #argo.args ~= 2 then
+  if #paths ~= 2 then
     utils.err("DiffviewDiffFiles requires exactly two file paths.")
     return
   end
 
-  local left_path = pl:absolute(pl:vim_expand(argo.args[1]))
-  local right_path = pl:absolute(pl:vim_expand(argo.args[2]))
+  local left_path = pl:absolute(pl:vim_expand(paths[1]))
+  local right_path = pl:absolute(pl:vim_expand(paths[2]))
 
   if vim.fn.filereadable(left_path) ~= 1 then
     utils.err(("File not readable: %s"):format(left_path))
@@ -268,10 +290,11 @@ function M.diffview_diff_files(args)
   end
 
   local toplevel = pl:parent(left_path) or "."
+  local scratch_guard = parse_scratch_guard_flag(argo)
   -- LuaLS picks up `GitAdapter.create`'s 2-arg signature when both adapters
   -- are imported in this file, so suppress the spurious diagnostics.
   ---@diagnostic disable-next-line: missing-parameter, param-type-mismatch
-  local adapter = NullAdapter.create({ toplevel = toplevel })
+  local adapter = NullAdapter.create({ toplevel = toplevel, scratch_guard = scratch_guard })
 
   local v = FileDiffView({
     adapter = adapter,
@@ -297,26 +320,27 @@ end
 ---@param args string[]
 function M.diffview_merge_files(args)
   local argo = arg_parser.parse(args)
+  local paths = utils.vec_join(argo.args, argo.post_args)
 
   logger:info("[command call] :DiffviewMergeFiles " .. table.concat(args, " "))
 
-  if #argo.args ~= 3 and #argo.args ~= 4 then
+  if #paths ~= 3 and #paths ~= 4 then
     utils.err(
       "DiffviewMergeFiles requires three or four file paths: <output> [<base>] <left> <right>."
     )
     return
   end
 
-  local output_path = pl:absolute(pl:vim_expand(argo.args[1]))
+  local output_path = pl:absolute(pl:vim_expand(paths[1]))
   local base_path, left_path, right_path
 
-  if #argo.args == 4 then
-    base_path = pl:absolute(pl:vim_expand(argo.args[2]))
-    left_path = pl:absolute(pl:vim_expand(argo.args[3]))
-    right_path = pl:absolute(pl:vim_expand(argo.args[4]))
+  if #paths == 4 then
+    base_path = pl:absolute(pl:vim_expand(paths[2]))
+    left_path = pl:absolute(pl:vim_expand(paths[3]))
+    right_path = pl:absolute(pl:vim_expand(paths[4]))
   else
-    left_path = pl:absolute(pl:vim_expand(argo.args[2]))
-    right_path = pl:absolute(pl:vim_expand(argo.args[3]))
+    left_path = pl:absolute(pl:vim_expand(paths[2]))
+    right_path = pl:absolute(pl:vim_expand(paths[3]))
   end
 
   -- `$output` is the only path that must already exist on disk: jj creates
@@ -330,8 +354,9 @@ function M.diffview_merge_files(args)
   end
 
   local toplevel = pl:parent(output_path) or "."
+  local scratch_guard = parse_scratch_guard_flag(argo)
   ---@diagnostic disable-next-line: missing-parameter, param-type-mismatch
-  local adapter = NullAdapter.create({ toplevel = toplevel })
+  local adapter = NullAdapter.create({ toplevel = toplevel, scratch_guard = scratch_guard })
 
   local v = FileMergeView({
     adapter = adapter,
@@ -358,17 +383,18 @@ end
 ---@param args string[]
 function M.diffview_dir_diff(args)
   local argo = arg_parser.parse(args)
+  local paths = utils.vec_join(argo.args, argo.post_args)
 
   logger:info("[command call] :DiffviewDiffDirs " .. table.concat(args, " "))
 
-  if #argo.args ~= 2 and #argo.args ~= 3 then
+  if #paths ~= 2 and #paths ~= 3 then
     utils.err("DiffviewDiffDirs requires two or three directory paths: <left> <right> [<output>].")
     return
   end
 
-  local left_path = pl:absolute(pl:vim_expand(argo.args[1]))
-  local right_path = pl:absolute(pl:vim_expand(argo.args[2]))
-  local output_path = argo.args[3] and pl:absolute(pl:vim_expand(argo.args[3])) or nil
+  local left_path = pl:absolute(pl:vim_expand(paths[1]))
+  local right_path = pl:absolute(pl:vim_expand(paths[2]))
+  local output_path = paths[3] and pl:absolute(pl:vim_expand(paths[3])) or nil
 
   for _, p in ipairs({ left_path, right_path, output_path }) do
     if p and not pl:is_dir(p) then
@@ -389,8 +415,9 @@ function M.diffview_dir_diff(args)
   end
 
   local toplevel = output_path or right_path
+  local scratch_guard = parse_scratch_guard_flag(argo)
   ---@diagnostic disable-next-line: missing-parameter, param-type-mismatch
-  local adapter = NullAdapter.create({ toplevel = toplevel })
+  local adapter = NullAdapter.create({ toplevel = toplevel, scratch_guard = scratch_guard })
 
   local v = FileDirDiffView({
     adapter = adapter,

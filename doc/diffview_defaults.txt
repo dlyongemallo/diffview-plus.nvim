@@ -116,6 +116,12 @@ DEFAULT CONFIG                                  *diffview.defaults*
       -- one-sided diffs (status A/?/D) open in a single non-diff window
       -- (diff1_raw) instead of the configured Diff2 or diff1_plain layout.
       one_sided_layout = "default",
+      -- Guard LOCAL buffers in non-VCS views (:DiffviewDiffDirs,
+      -- :DiffviewMergeFiles, :DiffviewDiffFiles) by detaching LSP clients and
+      -- setting `vim.b.autoformat = false`. "auto" guards paths under the OS
+      -- temp directory; true always guards; false disables the guard.
+      -- See |diffview-config-view.scratch_guard|.
+      scratch_guard = "auto",
       -- Layouts to cycle through with `cycle_layout` action. Each view's
       -- configured layout (e.g. view.default.layout) is automatically
       -- appended to its cycle if missing, so cycling always returns to it.
