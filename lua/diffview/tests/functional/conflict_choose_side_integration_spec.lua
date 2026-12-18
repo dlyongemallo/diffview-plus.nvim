@@ -98,8 +98,10 @@ local function open_conflict_view(repo, file, opts)
   local view = lib.diffview_open({ "-C=" .. repo })
   view:open()
   local main_buf
+  -- 30s because parallel `PlenaryBustedDirectory` workers on the CI runner
+  -- can starve this view's async scan under load.
   assert.is_true(
-    vim.wait(5000, function()
+    vim.wait(30000, function()
       if not (view.ready and view.cur_entry and view.cur_entry.path == file) then
         return false
       end
@@ -118,6 +120,24 @@ local function open_conflict_view(repo, file, opts)
     end),
     "timed out waiting for conflict view to open"
   )
+  -- Give sibling panes' async `create_buffer` calls a chance to finish
+  -- before the caller invokes an action. A pane still mid-load can
+  -- otherwise surface a late `Failed to create diff buffer` via
+  -- `utils.err` during the test body (e.g., stage 2 of a broken symlink
+  -- on a slow CI runner).
+  vim.wait(30000, function()
+    local layout = view.cur_layout
+    if not layout or not layout.windows then
+      return false
+    end
+    for _, win in ipairs(layout.windows) do
+      local f = win.file
+      if f and f.active and not f.loaded then
+        return false
+      end
+    end
+    return true
+  end, 50)
   return view, main_buf
 end
 
