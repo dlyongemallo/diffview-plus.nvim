@@ -85,6 +85,12 @@ function M.diffview_open(args, literal_cpath, current)
   })
 
   if err then
+    -- `get_adapter` pumps the event loop via bootstrap jobs. If a nested
+    -- session load invalidated this request while we waited, swallow the
+    -- failure so the user does not see an error aimed at the old session.
+    if current and not current() then
+      return
+    end
     utils.err(err)
     return
   end
@@ -163,6 +169,10 @@ function M.file_history(range, args, current)
   })
 
   if err then
+    -- See `diffview_open` for why the ownership check comes before the error.
+    if current and not current() then
+      return
+    end
     utils.err(err)
     return
   end
