@@ -391,8 +391,17 @@ function M.save()
     views = entries,
     created_paths = capture_created_paths(),
   })
-  local tmp = path .. ".tmp"
-  if vim.fn.writefile({ payload }, tmp) ~= 0 then
+  -- Each writer needs its own file in the destination directory. A
+  -- shared .tmp lets another editor replace or rename our pending data.
+  local fd, tmp = vim.uv.fs_mkstemp(path .. ".XXXXXX")
+  if not fd then
+    DiffviewGlobal.logger:warn(("[session] cannot create sidecar temp: %s"):format(tmp))
+    return
+  end
+  local data = payload .. "\n"
+  local written = vim.uv.fs_write(fd, data, 0)
+  local closed = vim.uv.fs_close(fd)
+  if written ~= #data or not closed then
     DiffviewGlobal.logger:warn(("[session] failed to write sidecar at %q"):format(tmp))
     pcall(vim.fn.delete, tmp)
     return
