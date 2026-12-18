@@ -58,7 +58,8 @@ end
 
 ---@param args string[]
 ---@param literal_cpath? string Bypass command-line expansion for paths from Git.
-function M.diffview_open(args, literal_cpath)
+---@param current? fun(): boolean Whether a pending session load still owns this request.
+function M.diffview_open(args, literal_cpath, current)
   local default_args = config.get_config().default_args.DiffviewOpen
   local argo = arg_parser.parse(utils.flatten({ default_args, args }))
   local rev_arg = argo.args[1]
@@ -92,7 +93,9 @@ function M.diffview_open(args, literal_cpath)
 
   local opts = adapter:diffview_options(argo)
 
-  if opts == nil then
+  -- Discovery can pump the event loop. Check before switching tabs or
+  -- allocating a view with global listeners.
+  if opts == nil or (current and not current()) then
     return
   end
 
@@ -139,7 +142,8 @@ end
 
 ---@param range? { [1]: integer, [2]: integer }
 ---@param args string[]
-function M.file_history(range, args)
+---@param current? fun(): boolean Whether a pending session load still owns this request.
+function M.file_history(range, args, current)
   local default_args = config.get_config().default_args.DiffviewFileHistory
   local argo = arg_parser.parse(utils.flatten({ default_args, args }))
 
@@ -221,6 +225,10 @@ function M.file_history(range, args)
   local no_panel
   if type(raw_no_panel) == "boolean" then
     no_panel = raw_no_panel
+  end
+
+  if current and not current() then
+    return
   end
 
   local v = FileHistoryView({
