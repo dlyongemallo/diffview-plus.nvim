@@ -350,6 +350,19 @@ local function capture_view(view)
   return entry
 end
 
+---An editor without Diffview can replace the session without touching
+---its companion. Compare contents even on filesystems with coarse mtimes.
+---@return string?
+local function session_digest()
+  local file = io.open(vim.v.this_session, "rb")
+  if not file then
+    return nil
+  end
+  local data = file:read("*a")
+  file:close()
+  return data and vim.fn.sha256(data) or nil
+end
+
 ---Walk the live view list, build sidecar entries, and write them to disk.
 ---When no eligible views exist, deletes any stale sidecar instead.
 function M.save()
@@ -388,6 +401,7 @@ function M.save()
   -- so a crash mid-write can't strand a half-encoded sidecar.
   local payload = vim.json.encode({
     version = SIDECAR_VERSION,
+    session_sha256 = session_digest(),
     views = entries,
     created_paths = capture_created_paths(),
   })
@@ -438,6 +452,11 @@ local function read_sidecar()
     return nil
   end
   if parsed.version ~= SIDECAR_VERSION then
+    return nil
+  end
+  -- Older v1 sidecars have no digest. Reject a mismatch before using
+  -- either the view list or its cleanup metadata.
+  if parsed.session_sha256 ~= nil and parsed.session_sha256 ~= session_digest() then
     return nil
   end
   -- Drop non-table / non-string elements so a hand-edited sidecar can't

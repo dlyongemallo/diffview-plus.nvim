@@ -81,6 +81,35 @@ describe("session review windows", function()
 
   local shared = { "modified on disk" }
 
+  it("ignores a review left behind when another editor overwrites the session", function()
+    local save = [[
+      vim.cmd.DiffviewOpen()
+      review()
+      vim.cmd("mksession! Review.vim")
+    ]]
+    editor(repo, save)
+    assert.equals(1, vim.fn.filereadable(repo .. "/Review.vim.diffview.json"))
+
+    -- A second editor without Diffview replaces only the session script.
+    local cmd = { vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-n" }
+    helpers.run(vim.list_extend(cmd, { "+mksession! Review.vim", "+qa" }), repo)
+
+    local load = [[
+      vim.cmd("badd init.txt")
+      local buf = vim.fn.bufnr("init.txt")
+      vim.cmd("source Review.vim")
+      -- Wait for both scheduled steps, cleanup and replay.
+      local done
+      vim.schedule(function()
+        vim.schedule(function() done = true end)
+      end)
+      assert(vim.wait(5000, function() return done end))
+      assert(vim.bo[buf].buflisted, "stale cleanup unlisted a user buffer")
+      assert(#lib.views == 0, "reopened a review from the previous session")
+    ]]
+    editor(repo, load)
+  end)
+
   it("restores exactly one editing tab and one live review", function()
     helpers.eq({ shared }, roundtrip('vim.cmd("edit init.txt")', ""))
   end)
