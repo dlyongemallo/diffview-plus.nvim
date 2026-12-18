@@ -52,12 +52,9 @@ Window._set_buf_warned = false
 -- Fold-related winopts skipped when `skip_fold` is set. See #299.
 local FOLD_OPTS = { foldmethod = true, foldexpr = true, foldenable = true, foldlevel = true }
 
--- Window-local policy/computed options to exclude from `winopt_store`
--- capture even though Neovim persists them in `b_wininfo`: `winfix*` are
--- layout policies Diffview itself sets after `_save_winopts`, `previewwindow`
--- is managed by `:pedit` and friends, and `scroll` is auto-sized from the
--- window height. Capturing any of them would latch a Diffview or runtime
--- value as the "user baseline" and leak it to unrelated reopens.
+-- Window options stored on the window itself (`w_allbuf_opt`) rather than
+-- per-buffer in `b_wininfo`. Restoring them via a temporary floating window
+-- does not update `b_wininfo` and can interfere with window policies.
 local WIN_ONLY_OPTS = {
   previewwindow = true,
   scroll = true,
@@ -1198,35 +1195,29 @@ function Window:_emit_diff_buf_win_enter()
       capture_hook_winopts(winid, tracked_bufnr, active.snapshot)
     else
       -- The hook left `tracked_bufnr` or closed `winid` (including under
-      -- `:noautocmd` or after an earlier leave-and-return), so the live
-      -- `BufLeave` / `WinClosed` capture may have missed some mutations.
-      -- Read `tracked_bufnr`'s current `b_wininfo` via a short-lived
-      -- floating window (Neovim updates `b_wininfo` synchronously on
-      -- buffer switch and window close, including under `:noautocmd`)
-      -- and diff it against the pre-hook snapshot to record only options
-      -- the hook actually mutated.
-      if api.nvim_buf_is_loaded(tracked_bufnr) then
-        local baseline = Window.winopt_store[tracked_bufnr]
-        if baseline then
-          pcall(utils.no_win_event_call, function()
-            local tmp = utils.temp_win(tracked_bufnr)
-            local changed = false
-            for option, prev_val in pairs(active.snapshot) do
-              if get_win_local_opt(tmp, option) ~= prev_val then
-                changed = true
-                if baseline[option] == nil then
-                  baseline[option] = prev_val
-                end
-              end
-            end
-            if changed then
-              Window.mark_buf_dirty(tracked_bufnr)
-            end
-            if api.nvim_win_is_valid(tmp) then
-              api.nvim_win_close(tmp, true)
+      -- `:noautocmd` or after an earlier leave-and-return). When `winid`
+      -- is still valid, swap it back to `tracked_bufnr` without autocmds
+      -- so `wininfo_restore` reloads its own `b_wininfo` entry; then diff
+      -- its live options against `active.snapshot` to record only the
+      -- hook's mutations. A closed `winid` has no `b_wininfo` state left
+      -- to inspect, so rely on the synchronous `BufLeave` / `WinClosed`
+      -- capture that already ran. Finally repair `b_wininfo` from
+      -- `winopt_store`.
+      if api.nvim_win_is_valid(winid) then
+        local cur_buf = api.nvim_win_get_buf(winid)
+        pcall(utils.no_win_event_call, function()
+          api.nvim_win_call(winid, function()
+            local cmd_ok = pcall(function()
+              vim.cmd("noautocmd buffer " .. tracked_bufnr)
+            end)
+            if cmd_ok and api.nvim_win_get_buf(winid) == tracked_bufnr then
+              capture_hook_winopts(winid, tracked_bufnr, active.snapshot)
+              pcall(function()
+                vim.cmd("noautocmd buffer " .. cur_buf)
+              end)
             end
           end)
-        end
+        end)
       end
       writeback_baseline(tracked_bufnr, true)
     end

@@ -1532,35 +1532,53 @@ describe("diffview.scene.window", function()
     )
 
     it(
-      "captures only mutated options when a hook `:noautocmd`-switches away",
+      "does not misattribute unrelated-window options when a hook `:noautocmd`-switches away",
       helpers.async_test(function()
+        -- Prime a `b_wininfo` entry for the diff buffer with divergent
+        -- `statuscolumn` so the pre-fix `writeback_baseline` temp window
+        -- would pick that entry up on fallback and falsely record its
+        -- value as a hook mutation. Also create another buffer for the
+        -- hook to `:noautocmd`-swap into.
         local other_buf = api.nvim_create_buf(false, true)
         created_bufs[#created_bufs + 1] = other_buf
+        local win, _, bufnr = make_local_win()
+
+        vim.cmd("vnew")
+        local other_winid = api.nvim_get_current_win()
+        api.nvim_win_set_buf(other_winid, bufnr)
+        vim.wo[other_winid].statuscolumn = "OTHER_SC"
+        api.nvim_win_set_buf(other_winid, other_buf)
+        api.nvim_set_current_win(test_winid)
+
         config.setup({
           hooks = {
             diff_buf_win_enter = function(_, winid)
-              -- Mutate `statuscolumn` (not in `file.winopts`, so
-              -- `_save_winopts` would not record it), then
-              -- `:noautocmd`-swap away so `BufLeave` does not fire. The
-              -- fallback must still diff `b_wininfo` and record the
-              -- hook mutation.
-              vim.wo[winid][0].statuscolumn = "HOOK_SC"
+              -- Mutate one option, then `:noautocmd`-swap away so
+              -- `_emit_diff_buf_win_enter`'s fallback runs without
+              -- `BufLeave` having captured the mutation.
+              vim.wo[winid][0].winhighlight = "Normal:DiffviewNormal"
               vim.cmd("noautocmd buffer " .. other_buf)
             end,
           },
         })
 
-        local win, _, bufnr = make_local_win()
-        async.await(win:open_file())
+        local ok, err = pcall(function()
+          async.await(win:open_file())
 
-        local store = Window.winopt_store[bufnr]
-        assert.is_not_nil(store)
-        -- The hook's mutation is recorded against its pre-hook baseline.
-        assert.equals("GLOBAL_SC", store.statuscolumn)
-        -- Options the hook never touched stay `nil` so global defaults
-        -- still propagate when the buffer reopens outside Diffview.
-        assert.is_nil(store.number)
-        assert.is_nil(store.signcolumn)
+          local store = Window.winopt_store[bufnr]
+          assert.is_not_nil(store)
+          -- The sole hook mutation is captured against its pre-hook baseline.
+          assert.equals("", store.winhighlight)
+          -- `statuscolumn` was never touched by the hook, so no baseline
+          -- entry should be recorded for it even though another window's
+          -- `b_wininfo` entry carries a divergent value.
+          assert.is_nil(store.statuscolumn)
+        end)
+
+        if api.nvim_win_is_valid(other_winid) then
+          api.nvim_win_close(other_winid, true)
+        end
+        assert.is_true(ok, tostring(err))
       end)
     )
 
