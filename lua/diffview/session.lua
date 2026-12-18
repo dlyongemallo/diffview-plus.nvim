@@ -602,7 +602,7 @@ function M.setup()
     end
   end
 
-  local observed
+  local observed = session_stamp()
   local function remember_session()
     observed = session_stamp()
   end
