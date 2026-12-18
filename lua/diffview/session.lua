@@ -646,6 +646,13 @@ local function replay(entries, current)
     return ao < bo
   end)
 
+  -- Snapshot pre-existing views so supersession can tell which live tabs
+  -- this replay owns vs. ones the user opened independently.
+  local pre_existing = {}
+  for _, v in ipairs(lib.views or {}) do
+    pre_existing[v] = true
+  end
+
   -- Set before any `lib.diffview_open` (which can yield); pcall-wrap so
   -- a throw doesn't leave the guard latched.
   restore_in_progress = true
@@ -662,6 +669,21 @@ local function replay(entries, current)
     end
   end)
   restore_in_progress = false
+  -- If a nested load superseded this one after we had already opened a
+  -- view, close and dispose it. Otherwise `replay`'s honour-existing-view
+  -- check would see our stale tab and skip the replacement session.
+  if not current() then
+    local to_dispose = {}
+    for _, v in ipairs(lib.views or {}) do
+      if not pre_existing[v] then
+        to_dispose[#to_dispose + 1] = v
+      end
+    end
+    for _, v in ipairs(to_dispose) do
+      pcall(v.close, v)
+      lib.dispose_view(v)
+    end
+  end
   if pending_restore then
     vim.schedule(pending_restore)
     pending_restore = nil
