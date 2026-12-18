@@ -52,4 +52,13 @@ describe("literal file paths during repository discovery", function()
     assert.is_truthy(view)
     assert.equals(literal, view.adapter.ctx.toplevel)
   end)
+
+  it("builds a literal `-L` path for `GitAdapter:file_history_options`", function()
+    local GitAdapter = require("diffview.vcs.adapters.git").GitAdapter
+    local arg_parser = require("diffview.arg_parser")
+    local adapter = GitAdapter({ toplevel = literal, cpath = literal, path_args = {} })
+    local log_opt = adapter:file_history_options({ 1, 1 }, {}, arg_parser.parse({}))
+    assert.is_not_nil(log_opt)
+    assert.same({ "1,1:init.txt" }, log_opt.L)
+  end)
 end)

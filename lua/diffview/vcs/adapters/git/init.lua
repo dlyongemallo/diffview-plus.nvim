@@ -1129,7 +1129,9 @@ end
 ---@param paths string[]
 ---@param argo ArgObject
 function GitAdapter:file_history_options(range, paths, argo)
-  local cfile = pl:vim_expand("%")
+  -- Keep the buffer path literal so a `$VAR` directory component is not
+  -- env-expanded into a different file for `-L`.
+  local cfile = pl:convert(api.nvim_buf_get_name(0))
   cfile = pl:readlink(cfile) or cfile
 
   logger:fmt_debug("Found git top-level: %s", utils.str_quote(self.ctx.toplevel))
@@ -1190,8 +1192,9 @@ function GitAdapter:file_history_options(range, paths, argo)
 
   if range then
     paths, rel_paths = {}, {}
+    local abs = pl:normalize(cfile, { absolute = true })
     log_options.L = {
-      fmt("%d,%d:%s", range[1], range[2], pl:relative(pl:absolute(cfile), self.ctx.toplevel)),
+      fmt("%d,%d:%s", range[1], range[2], pl:relative(abs, self.ctx.toplevel)),
     }
   end
 
