@@ -1289,4 +1289,339 @@ describe("diffview.scene.window", function()
       end)
     )
   end)
+
+  describe("diff_buf_win_enter hook winopt capture", function()
+    local api = vim.api
+    local original_config
+    local saved_go
+    local test_winid
+    local created_bufs
+
+    local function stub_parent(windows)
+      return {
+        name = "diff2_horizontal",
+        windows = windows,
+        instanceof = function()
+          return false
+        end,
+      }
+    end
+
+    before_each(function()
+      original_config = vim.deepcopy(config.get_config())
+      saved_go = {
+        statuscolumn = vim.go.statuscolumn,
+        statusline = vim.go.statusline,
+        number = vim.go.number,
+        signcolumn = vim.go.signcolumn,
+        colorcolumn = vim.go.colorcolumn,
+        winhighlight = vim.go.winhighlight,
+        foldlevel = vim.go.foldlevel,
+        foldmethod = vim.go.foldmethod,
+      }
+      created_bufs = {}
+      vim.go.statuscolumn = "GLOBAL_SC"
+      vim.go.statusline = "GLOBAL_STL"
+      vim.go.number = true
+      vim.go.signcolumn = "yes"
+      vim.go.colorcolumn = "80"
+      vim.go.winhighlight = ""
+      vim.go.foldlevel = 42
+      vim.go.foldmethod = "indent"
+
+      vim.cmd("new")
+      test_winid = api.nvim_get_current_win()
+    end)
+
+    after_each(function()
+      config.setup(original_config)
+      if test_winid and api.nvim_win_is_valid(test_winid) then
+        api.nvim_win_close(test_winid, true)
+      end
+      test_winid = nil
+      for _, b in ipairs(created_bufs) do
+        Window.winopt_store[b] = nil
+        Window._winopt_meta[b] = nil
+        if api.nvim_buf_is_valid(b) then
+          pcall(api.nvim_buf_delete, b, { force = true })
+        end
+      end
+      for k, v in pairs(saved_go) do
+        vim.go[k] = v
+      end
+    end)
+
+    local function make_local_win(file_opts)
+      local bufnr = api.nvim_create_buf(false, true)
+      created_bufs[#created_bufs + 1] = bufnr
+      local win, file = make_window(
+        mock_adapter(),
+        vim.tbl_extend("force", {
+          rev = GitRev(RevType.LOCAL),
+          symbol = "b",
+        }, file_opts or {})
+      )
+      file.bufnr = bufnr
+      file.loaded = true
+      win.id = test_winid
+      win.parent = stub_parent({ win })
+      return win, file, bufnr
+    end
+
+    it(
+      "captures arbitrary local winopts without clobbering pre-Diffview baselines",
+      helpers.async_test(function()
+        config.setup({
+          view = { foldlevel = 0 },
+          hooks = {
+            diff_buf_win_enter = function(_, winid)
+              vim.wo[winid][0].statuscolumn = "DIFF_SC"
+              vim.opt_local.number = false
+              vim.opt_local.signcolumn = "no"
+              vim.opt_local.colorcolumn = "120"
+              vim.opt_local.statusline = "DIFF_STL"
+              -- Mutating already-managed options (including `winhighlight`,
+              -- saved via short alias `winhl`) must preserve their original
+              -- pre-Diffview baselines.
+              vim.wo[winid][0].foldlevel = 99
+              vim.opt_local.winhighlight:append("CursorLine:DiffviewCursorLine")
+            end,
+          },
+        })
+
+        local win, _, bufnr = make_local_win()
+        async.await(win:open_file())
+
+        local store = Window.winopt_store[bufnr]
+        assert.is_not_nil(store)
+        assert.equals("GLOBAL_SC", store.statuscolumn)
+        assert.is_true(store.number)
+        assert.equals("yes", store.signcolumn)
+        assert.equals("80", store.colorcolumn)
+        assert.equals("", store.statusline)
+        -- Pre-Diffview baselines must remain intact (not overwritten with
+        -- Diffview's applied `foldlevel = 0` or `DiffAdd:DiffviewDiffAdd,...`).
+        assert.equals(42, store.foldlevel)
+        assert.equals("", store.winhighlight)
+        assert.is_nil(store.winhl)
+        assert.is_true(Window._winopt_meta[bufnr].dirty)
+
+        -- Global defaults were not mutated.
+        assert.equals("GLOBAL_SC", vim.go.statuscolumn)
+        assert.equals("GLOBAL_STL", vim.go.statusline)
+        assert.is_true(vim.go.number)
+      end)
+    )
+
+    it(
+      "captures options set by User DiffviewDiffBufWinEnter autocmds",
+      helpers.async_test(function()
+        local augroup = api.nvim_create_augroup("test_diffview_hook_winopt", { clear = true })
+        api.nvim_create_autocmd("User", {
+          group = augroup,
+          pattern = "DiffviewDiffBufWinEnter",
+          callback = function()
+            vim.opt_local.statuscolumn = "AUTOCMD_SC"
+          end,
+        })
+
+        local ok, err = pcall(function()
+          local win, _, bufnr = make_local_win()
+          async.await(win:open_file())
+
+          assert.equals("AUTOCMD_SC", vim.wo[win.id].statuscolumn)
+          assert.equals("GLOBAL_SC", Window.winopt_store[bufnr].statuscolumn)
+        end)
+
+        api.nvim_del_augroup_by_id(augroup)
+        assert.is_true(ok, tostring(err))
+      end)
+    )
+
+    it(
+      "captures hook fold overrides on solo content sides while skipping untouched fold opts",
+      helpers.async_test(function()
+        config.setup({
+          hooks = {
+            diff_buf_win_enter = function(_, winid)
+              vim.wo[winid][0].foldlevel = 99
+            end,
+          },
+        })
+
+        local win, _, bufnr = make_local_win()
+        local nulled_sibling = { file = { nulled = true } }
+        win.parent = stub_parent({ nulled_sibling, win })
+
+        async.await(win:open_file())
+
+        local store = Window.winopt_store[bufnr]
+        assert.is_not_nil(store)
+        -- Hook mutated `foldlevel`, so its pre-Diffview value is captured;
+        -- untouched fold options remain nil.
+        assert.equals(42, store.foldlevel)
+        assert.is_nil(store.foldmethod)
+        assert.is_nil(store.foldexpr)
+      end)
+    )
+
+    it(
+      "ignores window-only policies, buffer options, and non-LOCAL buffers",
+      helpers.async_test(function()
+        config.setup({
+          hooks = {
+            diff_buf_win_enter = function(bufnr, winid)
+              vim.wo[winid][0].winfixwidth = true
+              vim.wo[winid][0].winfixheight = true
+              vim.wo[winid][0].statuscolumn = "DIFF_SC"
+              vim.bo[bufnr].tabstop = 2
+            end,
+          },
+        })
+
+        -- LOCAL buffer: records `statuscolumn`, ignores `winfixwidth`/`winfixheight`/`tabstop`.
+        local local_win, _, local_buf = make_local_win()
+        async.await(local_win:open_file())
+
+        local local_store = Window.winopt_store[local_buf]
+        assert.is_not_nil(local_store)
+        assert.equals("GLOBAL_SC", local_store.statuscolumn)
+        assert.is_nil(local_store.winfixwidth)
+        assert.is_nil(local_store.winfixheight)
+        assert.is_nil(local_store.winfixbuf)
+        assert.is_nil(local_store.tabstop)
+
+        -- COMMIT buffer: does not populate `winopt_store`.
+        local commit_buf = api.nvim_create_buf(false, true)
+        created_bufs[#created_bufs + 1] = commit_buf
+        local commit_win, commit_file = make_window(mock_adapter(), {
+          rev = GitRev(RevType.COMMIT, "abc1234"),
+          symbol = "a",
+        })
+        commit_file.bufnr = commit_buf
+        commit_file.loaded = true
+        commit_win.id = test_winid
+        commit_win.parent = stub_parent({ commit_win })
+
+        async.await(commit_win:open_file())
+        assert.is_nil(Window.winopt_store[commit_buf])
+      end)
+    )
+
+    it(
+      "records already-mutated options even when a hook throws an error",
+      helpers.async_test(function()
+        config.setup({
+          hooks = {
+            diff_buf_win_enter = function(_, winid)
+              vim.wo[winid][0].statuscolumn = "BEFORE_ERR"
+              error("boom from hook")
+            end,
+          },
+        })
+
+        local win, _, bufnr = make_local_win()
+        local ok, err = async.pawait(win.open_file, win)
+
+        assert.is_false(ok)
+        assert.is_truthy(tostring(err):find("boom from hook", 1, true))
+        assert.is_not_nil(Window.winopt_store[bufnr])
+        assert.equals("GLOBAL_SC", Window.winopt_store[bufnr].statuscolumn)
+        assert.is_true(Window._winopt_meta[bufnr].dirty)
+      end)
+    )
+
+    it(
+      "captures only mutated options when a hook `:noautocmd`-switches away",
+      helpers.async_test(function()
+        local other_buf = api.nvim_create_buf(false, true)
+        created_bufs[#created_bufs + 1] = other_buf
+        config.setup({
+          hooks = {
+            diff_buf_win_enter = function(_, winid)
+              -- Mutate `statuscolumn` (not in `file.winopts`, so
+              -- `_save_winopts` would not record it), then
+              -- `:noautocmd`-swap away so `BufLeave` does not fire. The
+              -- fallback must still diff `b_wininfo` and record the
+              -- hook mutation.
+              vim.wo[winid][0].statuscolumn = "HOOK_SC"
+              vim.cmd("noautocmd buffer " .. other_buf)
+            end,
+          },
+        })
+
+        local win, _, bufnr = make_local_win()
+        async.await(win:open_file())
+
+        local store = Window.winopt_store[bufnr]
+        assert.is_not_nil(store)
+        -- The hook's mutation is recorded against its pre-hook baseline.
+        assert.equals("GLOBAL_SC", store.statuscolumn)
+        -- Options the hook never touched stay `nil` so global defaults
+        -- still propagate when the buffer reopens outside Diffview.
+        assert.is_nil(store.number)
+        assert.is_nil(store.signcolumn)
+      end)
+    )
+
+    it(
+      "preserves pre-hook baselines when a hook writes directly then via use_winopts",
+      helpers.async_test(function()
+        local captured_win
+        config.setup({
+          hooks = {
+            diff_buf_win_enter = function(_, winid)
+              vim.wo[winid][0].statuscolumn = "FIRST_HOOK_SC"
+              captured_win:use_winopts({ stc = "SECOND_HOOK_SC" })
+            end,
+          },
+        })
+
+        local win, _, bufnr = make_local_win()
+        captured_win = win
+        async.await(win:open_file())
+
+        assert.equals("SECOND_HOOK_SC", vim.wo[win.id].statuscolumn)
+        local store = Window.winopt_store[bufnr]
+        assert.is_not_nil(store)
+        -- The pre-hook baseline must be captured, not the intermediate
+        -- `FIRST_HOOK_SC` value latched by the earlier direct write.
+        assert.equals("GLOBAL_SC", store.statuscolumn)
+      end)
+    )
+
+    it(
+      "captures local winopts mutated in diff_buf_read via view emitter dispatch",
+      helpers.async_test(function()
+        local lib = require("diffview.lib")
+        local StandardView = require("diffview.scene.views.standard.standard_view").StandardView
+        local saved_views = vim.list_extend({}, lib.views)
+
+        config.setup({
+          hooks = {
+            diff_buf_read = function()
+              vim.opt_local.statuscolumn = "BUF_READ_SC"
+            end,
+          },
+        })
+
+        local ok, err = pcall(function()
+          local win, file, bufnr = make_local_win()
+          local view = StandardView({ default_layout = {}, panel = {} })
+          view.tabpage = api.nvim_get_current_tabpage()
+          view.cur_layout = { windows = { win } }
+          table.insert(lib.views, view)
+
+          file:post_buf_created()
+          async.await(win:open_file())
+
+          assert.equals("BUF_READ_SC", vim.wo[win.id].statuscolumn)
+          assert.equals("GLOBAL_SC", Window.winopt_store[bufnr].statuscolumn)
+        end)
+
+        lib.views = saved_views
+        assert.is_true(ok, tostring(err))
+      end)
+    )
+  end)
 end)
