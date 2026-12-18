@@ -24,11 +24,18 @@ local M = {}
 ---@field parent Layout
 ---@field emitter EventEmitter
 ---@field package _open_gen? integer
+---@field package _diff_fold_winid? integer
 local Window = oop.create_class("Window")
 
 ---@class diffview.WinoptMeta
 ---@field views table<View, boolean>
 ---@field dirty boolean
+
+---@class diffview.DiffFoldSpec
+---@field win Window
+---@field foldmethod string
+---@field foldexpr? string
+---@field last_foldexpr? string
 
 -- Window-local option baselines keyed by LOCAL bufnr. Process-global options
 -- such as `'scrollopt'` and `'diffopt'` are owned by `View`, not `Window`.
@@ -63,6 +70,29 @@ local internal_close = {}
 -- synchronously on `BufEnter` and via `vim.schedule` as a fallback.
 ---@type table<integer, integer>
 local pending_leave = {}
+
+local LSP_FOLD_AUGROUP_NAME = "diffview.window.lsp_fold"
+local lsp_fold_augroup = api.nvim_create_augroup(LSP_FOLD_AUGROUP_NAME, { clear = true })
+-- Live diff windows whose diff folding should be preserved when `LspAttach`
+-- overrides `'foldmethod'` or `'foldexpr'`, keyed by Neovim window ID.
+---@type table<integer, diffview.DiffFoldSpec>
+local diff_fold_wins = {}
+---@type integer?
+local lsp_fold_autocmd_id = nil
+---@type integer?
+local fold_optionset_autocmd_id = nil
+-- Per-window and per-buffer refcounts of active `LspAttach` repair cycles so
+-- `OptionSet` suppression stays scoped to eligible targets and `Diff1Inline`
+-- can capture pending `on_attach` folding writes before replacing window opts.
+---@type table<integer, integer>
+local win_attach_in_flight = {}
+---@type table<integer, integer>
+local buf_attach_in_flight = {}
+-- Windows where `OptionSet` observed a non-matching diff/fold change outside
+-- an active `LspAttach`, deferred one tick so a pre-registered `nested = true`
+-- `LspAttach` callback can claim the window before unregistration runs.
+---@type table<integer, boolean>
+local pending_manual_override = {}
 
 ---@param option string
 ---@return boolean
@@ -155,6 +185,281 @@ local function writeback_baseline(bufnr, force)
   end
 end
 
+local sync_lsp_fold_autocmd
+
+---@param winid integer
+local function clear_diff_fold_winid(winid)
+  pending_manual_override[winid] = nil
+  local spec = diff_fold_wins[winid]
+  if not spec then
+    return
+  end
+  diff_fold_wins[winid] = nil
+  if spec.win._diff_fold_winid == winid then
+    spec.win._diff_fold_winid = nil
+  end
+end
+
+---@param winid integer
+---@param spec diffview.DiffFoldSpec
+---@param bufnr integer
+---@param attached_buf integer
+---@param pending_writeback table<integer, boolean>
+local function restore_window_diff_fold(winid, spec, bufnr, attached_buf, pending_writeback)
+  local cur_fm = get_win_local_opt(winid, "foldmethod")
+  local cur_fe = get_win_local_opt(winid, "foldexpr")
+  local baseline = bufnr == attached_buf and Window.winopt_store[bufnr] or nil
+  local baseline_updated = false
+  local dirty = false
+
+  if spec.foldmethod == "diff" then
+    if not get_win_local_opt(winid, "diff") then
+      return
+    end
+    if cur_fm == "expr" then
+      if baseline then
+        baseline.foldmethod = cur_fm
+        baseline_updated = true
+      end
+      if cur_fe ~= spec.last_foldexpr then
+        if baseline then
+          baseline.foldexpr = cur_fe
+          baseline_updated = true
+        end
+        spec.last_foldexpr = cur_fe
+      end
+      api.nvim_set_option_value("foldmethod", "diff", { scope = "local", win = winid })
+      dirty = true
+    elseif cur_fm == "diff" and cur_fe ~= spec.last_foldexpr then
+      -- User's `LspAttach` updated only `'foldexpr'` (e.g., when global
+      -- `'foldmethod'` is already `"expr"`, as in `:h vim.lsp.foldexpr()`).
+      if baseline then
+        baseline.foldexpr = cur_fe
+        baseline_updated = true
+      end
+      spec.last_foldexpr = cur_fe
+      dirty = true
+    end
+  elseif spec.foldmethod == "expr" and spec.foldexpr then
+    if cur_fm == "expr" and cur_fe ~= spec.foldexpr then
+      if baseline then
+        baseline.foldmethod = cur_fm
+        baseline.foldexpr = cur_fe
+        baseline_updated = true
+      end
+      api.nvim_set_option_value("foldexpr", spec.foldexpr, { scope = "local", win = winid })
+      dirty = true
+    end
+  end
+
+  if dirty or baseline_updated then
+    pending_manual_override[winid] = nil
+    Window.mark_buf_dirty(bufnr)
+    if baseline_updated then
+      pending_writeback[bufnr] = true
+    end
+  end
+end
+
+---@param pending_writeback table<integer, boolean>
+local function flush_inactive_fold_writebacks(pending_writeback)
+  for bufnr in pairs(pending_writeback) do
+    if not is_buf_shown_in_active_view(bufnr) then
+      pending_writeback[bufnr] = nil
+      writeback_baseline(bufnr)
+    end
+  end
+end
+
+---@param bufnr integer
+---@param tabpage integer
+---@return boolean
+local function is_buf_displayed_in_tab(bufnr, tabpage)
+  if not api.nvim_tabpage_is_valid(tabpage) then
+    return false
+  end
+  for _, winid in ipairs(api.nvim_tabpage_list_wins(tabpage)) do
+    if api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == bufnr then
+      return true
+    end
+  end
+  return false
+end
+
+---@param winid integer
+---@param spec diffview.DiffFoldSpec
+---@return boolean
+local function window_mismatches_diff_fold(winid, spec)
+  if spec.foldmethod == "diff" then
+    return not get_win_local_opt(winid, "diff") or get_win_local_opt(winid, "foldmethod") ~= "diff"
+  end
+  if spec.foldmethod == "expr" and spec.foldexpr then
+    return get_win_local_opt(winid, "foldmethod") ~= "expr"
+      or get_win_local_opt(winid, "foldexpr") ~= spec.foldexpr
+  end
+  return false
+end
+
+---@param attached_buf integer
+---@param curwin integer
+---@return integer[]
+local function collect_eligible_winids(attached_buf, curwin)
+  local curwin_tab = api.nvim_win_is_valid(curwin) and api.nvim_win_get_tabpage(curwin) or nil
+  local curwin_shares_tab = curwin_tab ~= nil and is_buf_displayed_in_tab(attached_buf, curwin_tab)
+  local eligible = {}
+  for winid, spec in pairs(diff_fold_wins) do
+    if api.nvim_win_is_valid(winid) and spec.win:is_file_open() then
+      local bufnr = api.nvim_win_get_buf(winid)
+      if bufnr == attached_buf or (winid == curwin and curwin_shares_tab) then
+        eligible[#eligible + 1] = winid
+      end
+    end
+  end
+  return eligible
+end
+
+---@param attached_buf integer
+---@param winids integer[]
+local function dec_attach_in_flight(attached_buf, winids)
+  local bn = (buf_attach_in_flight[attached_buf] or 1) - 1
+  buf_attach_in_flight[attached_buf] = bn > 0 and bn or nil
+  for _, winid in ipairs(winids) do
+    local wn = (win_attach_in_flight[winid] or 1) - 1
+    win_attach_in_flight[winid] = wn > 0 and wn or nil
+  end
+end
+
+---@param attached_buf integer
+---@param curwin integer
+---@param pending_writeback table<integer, boolean>
+local function preserve_diff_folds(attached_buf, curwin, pending_writeback)
+  local curwin_tab = api.nvim_win_is_valid(curwin) and api.nvim_win_get_tabpage(curwin) or nil
+  local curwin_shares_tab = curwin_tab ~= nil and is_buf_displayed_in_tab(attached_buf, curwin_tab)
+  local stale_winids = nil
+  for winid, spec in pairs(diff_fold_wins) do
+    if not api.nvim_win_is_valid(winid) then
+      stale_winids = stale_winids or {}
+      stale_winids[#stale_winids + 1] = winid
+    elseif spec.win:is_file_open() then
+      local bufnr = api.nvim_win_get_buf(winid)
+      if bufnr == attached_buf or (winid == curwin and curwin_shares_tab) then
+        restore_window_diff_fold(winid, spec, bufnr, attached_buf, pending_writeback)
+      end
+    end
+  end
+  if stale_winids then
+    for _, winid in ipairs(stale_winids) do
+      clear_diff_fold_winid(winid)
+    end
+    sync_lsp_fold_autocmd()
+  end
+end
+
+---Keep a single shared `LspAttach` guard (and manual `OptionSet` detector)
+---active while at least one diff window expects diff folding, and remove them
+---once none remain.
+sync_lsp_fold_autocmd = function()
+  if next(diff_fold_wins) ~= nil then
+    if not lsp_fold_autocmd_id then
+      lsp_fold_autocmd_id = api.nvim_create_autocmd("LspAttach", {
+        group = lsp_fold_augroup,
+        callback = function(ev)
+          local attached_buf = ev.buf
+          local curwin = api.nvim_get_current_win()
+          local eligible_winids = collect_eligible_winids(attached_buf, curwin)
+          local pending_writeback = {}
+
+          buf_attach_in_flight[attached_buf] = (buf_attach_in_flight[attached_buf] or 0) + 1
+          for _, winid in ipairs(eligible_winids) do
+            pending_manual_override[winid] = nil
+            win_attach_in_flight[winid] = (win_attach_in_flight[winid] or 0) + 1
+          end
+
+          -- Run immediately to repair synchronous `LspAttach` handlers that ran
+          -- before ours, then on two scheduled turns to catch later `LspAttach`
+          -- handlers, client `on_attach` callbacks (which Neovim runs after
+          -- `LspAttach`), and `vim.schedule` / `vim.schedule_wrap` wrappers.
+          local ok, err = pcall(preserve_diff_folds, attached_buf, curwin, pending_writeback)
+          local outer_ok = pcall(vim.schedule, function()
+            local ok1, err1 = pcall(function()
+              preserve_diff_folds(attached_buf, curwin, pending_writeback)
+              flush_inactive_fold_writebacks(pending_writeback)
+            end)
+            local inner_ok = pcall(vim.schedule, function()
+              local ok2, err2 = pcall(function()
+                preserve_diff_folds(attached_buf, curwin, pending_writeback)
+                flush_inactive_fold_writebacks(pending_writeback)
+              end)
+              dec_attach_in_flight(attached_buf, eligible_winids)
+              if not ok2 then
+                logger:warn(fmt("Failed to preserve diff folds on LspAttach: %s", err2))
+              end
+            end)
+            if not inner_ok then
+              dec_attach_in_flight(attached_buf, eligible_winids)
+            end
+            if not ok1 then
+              logger:warn(fmt("Failed to preserve diff folds on LspAttach: %s", err1))
+            end
+          end)
+          if not outer_ok then
+            dec_attach_in_flight(attached_buf, eligible_winids)
+          end
+          if not ok then
+            logger:warn(fmt("Failed to preserve diff folds on LspAttach: %s", err))
+          end
+        end,
+      })
+      fold_optionset_autocmd_id = api.nvim_create_autocmd("OptionSet", {
+        group = lsp_fold_augroup,
+        pattern = { "diff", "foldmethod", "foldexpr" },
+        callback = function()
+          local winid = api.nvim_get_current_win()
+          if (win_attach_in_flight[winid] or 0) > 0 then
+            return
+          end
+          local spec = diff_fold_wins[winid]
+          if not spec or not api.nvim_win_is_valid(winid) then
+            return
+          end
+          if not window_mismatches_diff_fold(winid, spec) or pending_manual_override[winid] then
+            return
+          end
+          -- Defer unregistration by one tick so a pre-registered `nested = true`
+          -- `LspAttach` callback can claim this window before it is cleared.
+          pending_manual_override[winid] = true
+          vim.schedule(function()
+            if not pending_manual_override[winid] then
+              return
+            end
+            pending_manual_override[winid] = nil
+            if (win_attach_in_flight[winid] or 0) > 0 then
+              return
+            end
+            local cur_spec = diff_fold_wins[winid]
+            if not cur_spec or not api.nvim_win_is_valid(winid) then
+              return
+            end
+            if window_mismatches_diff_fold(winid, cur_spec) then
+              clear_diff_fold_winid(winid)
+              sync_lsp_fold_autocmd()
+            end
+          end)
+        end,
+      })
+    end
+  else
+    if lsp_fold_autocmd_id then
+      pcall(api.nvim_del_autocmd, lsp_fold_autocmd_id)
+      lsp_fold_autocmd_id = nil
+    end
+    if fold_optionset_autocmd_id then
+      pcall(api.nvim_del_autocmd, fold_optionset_autocmd_id)
+      fold_optionset_autocmd_id = nil
+    end
+  end
+end
+
 ---Flush a pending external `BufLeave` repair for `winid` once `winid` has
 ---finished switching away from its outgoing tracked LOCAL buffer.
 ---@param winid integer
@@ -166,6 +471,11 @@ local function flush_pending_leave(winid)
   pending_leave[winid] = nil
   if api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == bufnr then
     return
+  end
+  local spec = diff_fold_wins[winid]
+  if spec and not spec.win:is_file_open() then
+    clear_diff_fold_winid(winid)
+    sync_lsp_fold_autocmd()
   end
   if Window.winopt_store[bufnr] then
     writeback_baseline(bufnr, true)
@@ -331,6 +641,12 @@ do
         return
       end
       pending_leave[closed] = nil
+      pending_manual_override[closed] = nil
+      win_attach_in_flight[closed] = nil
+      if diff_fold_wins[closed] then
+        clear_diff_fold_winid(closed)
+        sync_lsp_fold_autocmd()
+      end
       if internal_close[closed] or not is_live_diff_win(closed) then
         return
       end
@@ -369,6 +685,7 @@ do
         Window._winopt_meta[bufnr] = nil
       end
       Window.winopt_store[bufnr] = nil
+      buf_attach_in_flight[bufnr] = nil
     end,
   })
 end
@@ -418,6 +735,7 @@ function Window:close(force)
     local view = WIN_FREE_EVICTS_NULL_WININFO
         and lib.tabpage_to_view(api.nvim_win_get_tabpage(winid))
       or nil
+    self:set_diff_fold(nil)
     internal_close[winid] = true
     pending_leave[winid] = nil
     local ok, err = pcall(api.nvim_win_close, winid, not not force)
@@ -489,6 +807,7 @@ end)
 function Window:open_fallback()
   self.emitter:emit("pre_open")
 
+  self:set_diff_fold(nil)
   swap_to_null_buf(self.id)
   self:apply_null_winopts()
   vim.wo[self.id].winfixbuf = config.get_config().view.winfixbuf
@@ -567,6 +886,7 @@ Window.open_file = async.void(function(self, is_cancelled)
   vim.b[self.file.bufnr].context_enabled = false -- context.vim
 
   local conf = config.get_config()
+  self:set_diff_fold(nil)
   local set_buf_ok, set_buf_err, recovered = swap_win_buf(self.id, self.file.bufnr)
   if recovered and not Window._set_buf_warned then
     Window._set_buf_warned = true
@@ -609,6 +929,13 @@ Window.open_file = async.void(function(self, is_cancelled)
     self:apply_null_winopts()
   else
     self:apply_file_winopts({ skip_fold = solo_content_side })
+    if
+      not solo_content_side
+      and get_win_local_opt(self.id, "diff")
+      and get_win_local_opt(self.id, "foldmethod") == "diff"
+    then
+      self:set_diff_fold({ foldmethod = "diff" })
+    end
   end
 
   -- `winfixbuf` is a policy on the diff window, not part of the buffer's
@@ -645,9 +972,37 @@ Window.open_file = async.void(function(self, is_cancelled)
   -- window options) so arbitrary options set by user `diff_buf_win_enter`
   -- hooks (e.g., `statuscolumn`) can also be saved and restored via
   -- `winopt_store` instead of leaking into `b_wininfo`.
+  local pre_hook_diff = self:is_valid() and get_win_local_opt(self.id, "diff") or nil
+  local pre_hook_fm = self:is_valid() and get_win_local_opt(self.id, "foldmethod") or nil
+  local pre_hook_fe = self:is_valid() and get_win_local_opt(self.id, "foldexpr") or nil
+
   api.nvim_win_call(self.id, function()
     DiffviewGlobal.emitter:emit("diff_buf_win_enter", self.file.bufnr, self.id, self:diff_buf_ctx())
   end)
+
+  -- Honour any `diff_buf_win_enter` hook that explicitly disabled diff mode or
+  -- changed `'foldmethod'` away from `"diff"`, without mistaking an earlier
+  -- `BufReadPost` -> `LspAttach` / `on_attach` write (awaiting its scheduled
+  -- repair) for a hook override.
+  if self._diff_fold_winid then
+    if not self:is_valid() then
+      self:set_diff_fold(nil)
+    else
+      local post_hook_diff = get_win_local_opt(self.id, "diff")
+      local post_hook_fm = get_win_local_opt(self.id, "foldmethod")
+      local post_hook_fe = get_win_local_opt(self.id, "foldexpr")
+      local hook_disabled_diff = pre_hook_diff ~= post_hook_diff and not post_hook_diff
+      local hook_changed_fm = pre_hook_fm ~= post_hook_fm and post_hook_fm ~= "diff"
+      if hook_disabled_diff or hook_changed_fm then
+        self:set_diff_fold(nil)
+      elseif post_hook_fe ~= pre_hook_fe then
+        local spec = diff_fold_wins[self.id]
+        if spec then
+          spec.last_foldexpr = post_hook_fe
+        end
+      end
+    end
+  end
   ---@diagnostic enable: invisible
 end)
 
@@ -702,6 +1057,7 @@ end
 
 function Window:open_null()
   self:cancel_open()
+  self:set_diff_fold(nil)
   if self:is_valid() then
     self.emitter:emit("pre_open")
     swap_to_null_buf(self.id)
@@ -855,9 +1211,70 @@ function Window:use_winopts(opts)
   end)
 
   Window.mark_buf_dirty(bufnr)
+
+  if opts.diff ~= nil or opts.foldmethod ~= nil or opts.foldexpr ~= nil then
+    if
+      get_win_local_opt(self.id, "diff") and get_win_local_opt(self.id, "foldmethod") == "diff"
+    then
+      self:set_diff_fold({ foldmethod = "diff" })
+    else
+      self:set_diff_fold(nil)
+    end
+  end
+end
+
+---Capture any pending `LspAttach` / `on_attach` folding writes on this window
+---into `Window.winopt_store` before a layout (e.g., `Diff1Inline`) overwrites
+---the window's diff/fold options ahead of the scheduled preservation pass.
+function Window:capture_pending_lsp_fold()
+  local winid = self._diff_fold_winid
+  if not winid or not self:is_file_open() then
+    return
+  end
+  local spec = diff_fold_wins[winid]
+  if not spec then
+    return
+  end
+  local bufnr = api.nvim_win_get_buf(winid)
+  if (buf_attach_in_flight[bufnr] or 0) <= 0 then
+    return
+  end
+  local pending_writeback = {}
+  restore_window_diff_fold(winid, spec, bufnr, bufnr, pending_writeback)
+  if next(pending_writeback) ~= nil then
+    vim.schedule(function()
+      flush_inactive_fold_writebacks(pending_writeback)
+    end)
+  end
+end
+
+---Register or clear the diff-folding state to preserve on this window across
+---`LspAttach` events.
+---@param spec? { foldmethod: string, foldexpr?: string }
+function Window:set_diff_fold(spec)
+  if self._diff_fold_winid then
+    clear_diff_fold_winid(self._diff_fold_winid)
+  end
+  if self.id then
+    pending_manual_override[self.id] = nil
+  end
+  if spec and self:is_valid() then
+    diff_fold_wins[self.id] = {
+      win = self,
+      foldmethod = spec.foldmethod,
+      foldexpr = spec.foldexpr,
+      last_foldexpr = spec.foldexpr or get_win_local_opt(self.id, "foldexpr"),
+    }
+    self._diff_fold_winid = self.id
+  end
+  sync_lsp_fold_autocmd()
 end
 
 function Window:set_id(id)
+  if self._diff_fold_winid and self._diff_fold_winid ~= id then
+    clear_diff_fold_winid(self._diff_fold_winid)
+    sync_lsp_fold_autocmd()
+  end
   self.id = id
 end
 
