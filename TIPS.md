@@ -197,6 +197,10 @@ Common questions, useful patterns, and known compatibility issues.
   default (`view.<type>.disable_codelens = true`) so virtual lines above
   definitions do not misalign side-by-side diff panes. They are restored when
   leaving or closing the view.
+- If an `LspAttach` or `on_attach` callback sets `'foldmethod'` to `"expr"`
+  (or overrides `'foldexpr'`) on a diff window, Diffview preserves diff folding
+  inside the diff window and records the LSP folding options so they are
+  restored on the working-tree buffer when you leave or close the view.
 - Diagnostics and other LSP features only appear for the working tree (LOCAL)
   side of diffs. To see them, compare against the working tree:
   `DiffviewOpen main` (not `main..HEAD`).

@@ -1897,6 +1897,224 @@ describe("diffview.scene.layouts.diff_1_inline folding", function()
       error(err)
     end
   end)
+
+  it(
+    "preserves inline expression folds when LspAttach overwrites foldexpr",
+    helpers.async_test(function()
+      local Window = require("diffview.scene.window").Window
+
+      local original_config = vim.deepcopy(config.get_config())
+      local original_diffopt = vim.deepcopy(get_diffopt_list())
+      local test_augroup =
+        api.nvim_create_augroup("diffview_test_inline_lsp_fold", { clear = true })
+
+      local old = {}
+      for i = 1, 20 do
+        old[i] = "line " .. i
+      end
+      local new = vim.deepcopy(old)
+      table.remove(new, 10)
+
+      local bufnr = api.nvim_create_buf(false, true)
+      api.nvim_buf_set_lines(bufnr, 0, -1, false, new)
+      local winid = api.nvim_open_win(bufnr, false, {
+        relative = "editor",
+        row = 1,
+        col = 1,
+        width = 40,
+        height = 10,
+      })
+      local win = Window({
+        id = winid,
+        file = {
+          bufnr = bufnr,
+          is_valid = function()
+            return api.nvim_buf_is_valid(bufnr)
+          end,
+        },
+      })
+      local inst = setmetatable({ b = win }, { __index = Diff1Inline })
+      Window.winopt_store[bufnr] = { foldmethod = "manual", foldexpr = "0" }
+      Window._winopt_meta[bufnr] = { views = {}, dirty = false }
+      local normal_win = nil
+
+      local ok, err = pcall(function()
+        local diffopt = vim.tbl_filter(function(option)
+          return not option:match("^context:")
+        end, original_diffopt)
+        diffopt[#diffopt + 1] = "context:2"
+        vim.opt.diffopt = diffopt
+        config.setup({ view = { foldlevel = 0, inline = { fold_unchanged = true } } })
+
+        inline_diff.render(bufnr, old, new)
+        inst:_install_window_hooks()
+
+        local expected_expr = "v:lua.require'diffview.scene.inline_diff'.foldexpr(v:lnum)"
+        assert.equals("expr", vim.wo[winid].foldmethod)
+        assert.equals(expected_expr, vim.wo[winid].foldexpr)
+
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          callback = function(ev)
+            for _, w in ipairs(vim.fn.win_findbuf(ev.buf)) do
+              vim.wo[w][0].foldmethod = "expr"
+              vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+            end
+          end,
+        })
+
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        async.await(async.schedule_now())
+        async.await(async.schedule_now())
+
+        assert.equals("expr", vim.wo[winid].foldmethod)
+        assert.equals(expected_expr, vim.wo[winid].foldexpr)
+        assert.equals("expr", Window.winopt_store[bufnr].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", Window.winopt_store[bufnr].foldexpr)
+
+        -- Closing the inline window restores both LSP foldmethod and foldexpr
+        -- when the buffer is reopened in an ordinary window.
+        win:close(true)
+        vim.cmd("new")
+        normal_win = api.nvim_get_current_win()
+        api.nvim_win_set_buf(normal_win, bufnr)
+        assert.equals("expr", vim.wo[normal_win].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", vim.wo[normal_win].foldexpr)
+      end)
+
+      pcall(api.nvim_del_augroup_by_id, test_augroup)
+      inst:teardown_render()
+      if normal_win and api.nvim_win_is_valid(normal_win) then
+        pcall(api.nvim_win_close, normal_win, true)
+      end
+      pcall(api.nvim_win_close, winid, true)
+      Window.winopt_store[bufnr] = nil
+      Window._winopt_meta[bufnr] = nil
+      pcall(api.nvim_buf_delete, bufnr, { force = true })
+      vim.opt.diffopt = original_diffopt
+      config.setup(original_config)
+
+      if not ok then
+        error(err)
+      end
+    end)
+  )
+
+  it(
+    "captures synchronous BufReadPost on_attach LSP folding before inline setup overwrites it",
+    helpers.async_test(function()
+      local File = require("diffview.vcs.file").File
+      local GitRev = require("diffview.vcs.adapters.git.rev").GitRev
+      local Window = require("diffview.scene.window").Window
+
+      local original_config = vim.deepcopy(config.get_config())
+      local original_diffopt = vim.deepcopy(get_diffopt_list())
+      local test_augroup =
+        api.nvim_create_augroup("diffview_test_inline_sync_lsp_fold", { clear = true })
+
+      local old = {}
+      for i = 1, 20 do
+        old[i] = "line " .. i
+      end
+      local new = vim.deepcopy(old)
+      table.remove(new, 10)
+
+      vim.cmd("new")
+      local winid = api.nvim_get_current_win()
+      local bufnr = api.nvim_create_buf(true, true)
+      api.nvim_buf_set_lines(bufnr, 0, -1, false, new)
+      api.nvim_win_set_buf(winid, bufnr)
+      api.nvim_set_option_value("foldmethod", "manual", { scope = "local", win = winid })
+      api.nvim_set_option_value("foldexpr", "0", { scope = "local", win = winid })
+
+      local adapter = {
+        ctx = { toplevel = vim.uv.cwd(), dir = vim.uv.cwd() },
+        is_binary = function()
+          return false
+        end,
+      }
+      local file = File({
+        adapter = adapter,
+        path = "README.md",
+        kind = "working",
+        rev = GitRev(RevType.LOCAL),
+      })
+      file.bufnr = bufnr
+      file.loaded = true
+
+      local win = Window({ id = winid, file = file })
+      win.parent = {
+        name = "diff1_inline",
+        instanceof = function()
+          return false
+        end,
+      }
+      local inst = setmetatable({ b = win }, { __index = Diff1Inline })
+      local normal_win = nil
+
+      local ok, err = pcall(function()
+        local diffopt = vim.tbl_filter(function(option)
+          return not option:match("^context:")
+        end, original_diffopt)
+        diffopt[#diffopt + 1] = "context:2"
+        vim.opt.diffopt = diffopt
+        config.setup({ view = { foldlevel = 0, inline = { fold_unchanged = true } } })
+
+        api.nvim_create_autocmd("BufReadPost", {
+          group = test_augroup,
+          buffer = bufnr,
+          callback = function()
+            api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+            -- Simulate `client.config.on_attach` running synchronously right
+            -- after `LspAttach` during `File:attach_buffer`.
+            for _, w in ipairs(vim.fn.win_findbuf(bufnr)) do
+              vim.wo[w][0].foldmethod = "expr"
+              vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+            end
+          end,
+        })
+
+        inline_diff.render(bufnr, old, new)
+        async.await(win:open_file())
+        -- Runs synchronously right after `open_file()` before scheduled passes.
+        inst:_install_window_hooks()
+
+        async.await(async.schedule_now())
+        async.await(async.schedule_now())
+
+        local expected_expr = "v:lua.require'diffview.scene.inline_diff'.foldexpr(v:lnum)"
+        assert.equals("expr", vim.wo[winid].foldmethod)
+        assert.equals(expected_expr, vim.wo[winid].foldexpr)
+        assert.equals("expr", Window.winopt_store[bufnr].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", Window.winopt_store[bufnr].foldexpr)
+
+        win:close(true)
+        vim.cmd("new")
+        normal_win = api.nvim_get_current_win()
+        api.nvim_win_set_buf(normal_win, bufnr)
+        assert.equals("expr", vim.wo[normal_win].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", vim.wo[normal_win].foldexpr)
+      end)
+
+      pcall(api.nvim_del_augroup_by_id, test_augroup)
+      inst:teardown_render()
+      if normal_win and api.nvim_win_is_valid(normal_win) then
+        pcall(api.nvim_win_close, normal_win, true)
+      end
+      if api.nvim_win_is_valid(winid) then
+        pcall(api.nvim_win_close, winid, true)
+      end
+      Window.winopt_store[bufnr] = nil
+      Window._winopt_meta[bufnr] = nil
+      pcall(api.nvim_buf_delete, bufnr, { force = true })
+      vim.opt.diffopt = original_diffopt
+      config.setup(original_config)
+
+      if not ok then
+        error(err)
+      end
+    end)
+  )
 end)
 
 describe("diffview.layout.set_file_for", function()

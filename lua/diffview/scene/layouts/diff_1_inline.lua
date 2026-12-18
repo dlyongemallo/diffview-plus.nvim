@@ -551,6 +551,9 @@ function Diff1Inline:_update_folds()
       api.nvim_set_option_value("foldexpr", INLINE_FOLDEXPR, { scope = "local", win = winid })
     end
   end)
+  if self.b.set_diff_fold then
+    self.b:set_diff_fold({ foldmethod = "expr", foldexpr = INLINE_FOLDEXPR })
+  end
   Window.mark_buf_dirty(bufnr)
 end
 
@@ -572,6 +575,13 @@ function Diff1Inline:_install_window_hooks()
   local bufnr = self.b.file.bufnr --[[@as integer ]]
   local winid = self.b.id
 
+  -- Capture any synchronous `BufReadPost` -> `LspAttach` / `on_attach` folding
+  -- writes before inline setup overwrites diff and fold options ahead of the
+  -- scheduled preservation pass.
+  if self.b.capture_pending_lsp_fold then
+    self.b:capture_pending_lsp_fold()
+  end
+
   -- Turn off native diff mode on this window so the unified extmark rendering
   -- isn't fighting with diff folds/scrollbind.
   pcall(api.nvim_set_option_value, "diff", false, { scope = "local", win = winid })
@@ -583,6 +593,9 @@ function Diff1Inline:_install_window_hooks()
   else
     pcall(api.nvim_set_option_value, "foldmethod", "manual", { scope = "local", win = winid })
     pcall(api.nvim_set_option_value, "foldenable", false, { scope = "local", win = winid })
+    if self.b.set_diff_fold then
+      self.b:set_diff_fold(nil)
+    end
   end
 
   Window.mark_buf_dirty(bufnr)
@@ -790,6 +803,9 @@ function Diff1Inline:teardown_render()
   self._repaint_bufnr = nil
   self._cached_old_lines = nil
   self._fold_bufnr = nil
+  if self.b and self.b.set_diff_fold then
+    self.b:set_diff_fold(nil)
+  end
   if self.b and self.b.file and self.b.file.bufnr then
     inline_diff.detach(self.b.file.bufnr)
   end

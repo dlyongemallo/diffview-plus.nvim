@@ -662,4 +662,631 @@ describe("diffview.scene.window", function()
       assert.is_nil(file.bufnr)
     end)
   )
+
+  describe("LspAttach diff folding preservation", function()
+    local api = vim.api
+    local original_config
+    local test_augroup
+    local created_wins
+    local created_bufs
+    local hooks_to_clear
+
+    local function stub_parent()
+      return {
+        name = "test",
+        instanceof = function()
+          return false
+        end,
+      }
+    end
+
+    local function new_split_win()
+      vim.cmd("new")
+      local winid = api.nvim_get_current_win()
+      created_wins[#created_wins + 1] = winid
+      return winid
+    end
+
+    local function new_buf(lines)
+      local bufnr = api.nvim_create_buf(true, true)
+      if lines then
+        api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+      end
+      created_bufs[#created_bufs + 1] = bufnr
+      return bufnr
+    end
+
+    local function lsp_fold_autocmds()
+      local ok, autocmds = pcall(api.nvim_get_autocmds, { group = "diffview.window.lsp_fold" })
+      return ok and autocmds or {}
+    end
+
+    local function flush_schedules()
+      async.await(async.schedule_now())
+      async.await(async.schedule_now())
+      async.await(async.schedule_now())
+    end
+
+    before_each(function()
+      original_config = vim.deepcopy(config.get_config())
+      test_augroup = api.nvim_create_augroup("diffview_test_lsp_fold", { clear = true })
+      created_wins = {}
+      created_bufs = {}
+      hooks_to_clear = {}
+    end)
+
+    after_each(function()
+      pcall(api.nvim_del_augroup_by_id, test_augroup)
+      for _, entry in ipairs(hooks_to_clear) do
+        DiffviewGlobal.emitter:off(entry.cb, entry.event)
+      end
+      for _, winid in ipairs(created_wins) do
+        if api.nvim_win_is_valid(winid) then
+          pcall(api.nvim_win_close, winid, true)
+        end
+      end
+      for _, bufnr in ipairs(created_bufs) do
+        Window.winopt_store[bufnr] = nil
+        Window._winopt_meta[bufnr] = nil
+        if api.nvim_buf_is_valid(bufnr) then
+          pcall(api.nvim_buf_delete, bufnr, { force = true })
+        end
+      end
+      config.setup(original_config)
+    end)
+
+    it(
+      "restores foldmethod=diff when a pre-registered LspAttach writes foldmethod=expr",
+      helpers.async_test(function()
+        -- Register the user's LspAttach handler BEFORE Diffview opens the
+        -- window so it runs ahead of Diffview's own LspAttach guard.
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          callback = function(ev)
+            for _, w in ipairs(vim.fn.win_findbuf(ev.buf)) do
+              vim.wo[w][0].foldmethod = "expr"
+              vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+            end
+          end,
+        })
+
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b", "c" })
+        api.nvim_win_set_buf(winid, bufnr)
+        api.nvim_set_option_value("foldmethod", "manual", { scope = "local", win = winid })
+        api.nvim_set_option_value("foldexpr", "0", { scope = "local", win = winid })
+
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        assert.equals("diff", vim.wo[winid].foldmethod)
+        assert.equals("manual", Window.winopt_store[bufnr].foldmethod)
+        assert.equals("0", Window.winopt_store[bufnr].foldexpr)
+
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        -- Pre-registered synchronous handler is repaired immediately.
+        assert.equals("diff", vim.wo[winid].foldmethod)
+
+        flush_schedules()
+        assert.equals("diff", vim.wo[winid].foldmethod)
+        assert.equals("expr", Window.winopt_store[bufnr].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", Window.winopt_store[bufnr].foldexpr)
+
+        -- Closing the diff window repairs b_wininfo so opening the buffer in
+        -- an ordinary window inherits the LSP folding options.
+        win:close(true)
+        local normal_win = new_split_win()
+        api.nvim_win_set_buf(normal_win, bufnr)
+        assert.equals("expr", vim.wo[normal_win].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", vim.wo[normal_win].foldexpr)
+      end)
+    )
+
+    it(
+      "restores foldmethod=diff for post-registered and vim.schedule-deferred LspAttach handlers",
+      helpers.async_test(function()
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b", "c" })
+        api.nvim_win_set_buf(winid, bufnr)
+        api.nvim_set_option_value("foldmethod", "indent", { scope = "local", win = winid })
+
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        assert.equals("diff", vim.wo[winid].foldmethod)
+
+        -- Register AFTER Diffview's guard and defer via vim.schedule (mirrors
+        -- lazy-loaded LSP plugins and `vim.schedule_wrap` `on_attach` hooks).
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          callback = function(ev)
+            vim.schedule(function()
+              for _, w in ipairs(vim.fn.win_findbuf(ev.buf)) do
+                vim.wo[w][0].foldmethod = "expr"
+                vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+              end
+            end)
+          end,
+        })
+
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        flush_schedules()
+
+        assert.equals("diff", vim.wo[winid].foldmethod)
+        assert.equals("expr", Window.winopt_store[bufnr].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", Window.winopt_store[bufnr].foldexpr)
+      end)
+    )
+
+    it(
+      "restores a focused sibling diff window when LspAttach targets nvim_get_current_win",
+      helpers.async_test(function()
+        local winid_a = new_split_win()
+        local buf_a = new_buf({ "old" })
+        local adapter = mock_adapter()
+        local win_a, file_a = make_window(adapter, { rev = GitRev(RevType.COMMIT, "abc1234") })
+        file_a.bufnr = buf_a
+        file_a.loaded = true
+        win_a.parent = stub_parent()
+        async.await(win_a:open_file())
+
+        local winid_b = new_split_win()
+        local buf_b = new_buf({ "new" })
+        local win_b, file_b = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file_b.bufnr = buf_b
+        file_b.loaded = true
+        win_b.parent = stub_parent()
+        async.await(win_b:open_file())
+
+        -- Focus the left-hand COMMIT window while LspAttach fires for the
+        -- right-hand LOCAL buffer, as in `:h vim.lsp.foldexpr()`.
+        api.nvim_set_current_win(winid_a)
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          callback = function()
+            local w = api.nvim_get_current_win()
+            vim.wo[w][0].foldmethod = "expr"
+            vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+          end,
+        })
+
+        api.nvim_exec_autocmds("LspAttach", { buffer = buf_b, modeline = false })
+        flush_schedules()
+
+        assert.equals("diff", vim.wo[winid_a].foldmethod)
+        assert.equals("diff", vim.wo[winid_b].foldmethod)
+        assert.is_nil(Window.winopt_store[buf_a])
+      end)
+    )
+
+    it(
+      "records LSP foldexpr in winopt_store when LspAttach updates only foldexpr",
+      helpers.async_test(function()
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b" })
+        api.nvim_win_set_buf(winid, bufnr)
+        api.nvim_set_option_value("foldmethod", "expr", { scope = "local", win = winid })
+        api.nvim_set_option_value(
+          "foldexpr",
+          "v:lua.vim.treesitter.foldexpr()",
+          { scope = "local", win = winid }
+        )
+
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        assert.equals("diff", vim.wo[winid].foldmethod)
+        assert.equals("v:lua.vim.treesitter.foldexpr()", Window.winopt_store[bufnr].foldexpr)
+
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          callback = function(ev)
+            for _, w in ipairs(vim.fn.win_findbuf(ev.buf)) do
+              vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+            end
+          end,
+        })
+
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        flush_schedules()
+
+        assert.equals("diff", vim.wo[winid].foldmethod)
+        assert.equals("expr", Window.winopt_store[bufnr].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", Window.winopt_store[bufnr].foldexpr)
+      end)
+    )
+
+    it(
+      "respects diff_buf_win_enter hooks that explicitly change foldmethod",
+      helpers.async_test(function()
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b" })
+        api.nvim_win_set_buf(winid, bufnr)
+
+        local hook_cb = function(_, _, w)
+          if w == winid then
+            vim.wo[w][0].foldmethod = "expr"
+          end
+        end
+        DiffviewGlobal.emitter:on("diff_buf_win_enter", hook_cb)
+        hooks_to_clear[#hooks_to_clear + 1] = { event = "diff_buf_win_enter", cb = hook_cb }
+
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        assert.equals("expr", vim.wo[winid].foldmethod)
+
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          callback = function(ev)
+            for _, w in ipairs(vim.fn.win_findbuf(ev.buf)) do
+              vim.wo[w][0].foldmethod = "expr"
+              vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+            end
+          end,
+        })
+
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        flush_schedules()
+
+        assert.equals("expr", vim.wo[winid].foldmethod)
+      end)
+    )
+
+    it(
+      "does not override LspAttach folding on solo content side or non-diff windows",
+      helpers.async_test(function()
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          callback = function(ev)
+            for _, w in ipairs(vim.fn.win_findbuf(ev.buf)) do
+              vim.wo[w][0].foldmethod = "expr"
+              vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+            end
+          end,
+        })
+
+        -- 1. Solo content side of an added/deleted file (paired side nulled).
+        local solo_winid = new_split_win()
+        local solo_buf = new_buf({ "added" })
+        local adapter = mock_adapter()
+        local solo_win, solo_file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        solo_file.bufnr = solo_buf
+        solo_file.loaded = true
+        solo_win.parent = vim.tbl_extend("force", stub_parent(), {
+          windows = { solo_win, { file = { nulled = true } } },
+        })
+        async.await(solo_win:open_file())
+
+        api.nvim_exec_autocmds("LspAttach", { buffer = solo_buf, modeline = false })
+        flush_schedules()
+        assert.equals("expr", vim.wo[solo_winid].foldmethod)
+
+        -- 2. Non-diff window (e.g., `diff1_raw` with `diff = false`).
+        local raw_winid = new_split_win()
+        local raw_buf = new_buf({ "raw" })
+        local raw_win, raw_file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        raw_file.bufnr = raw_buf
+        raw_file.loaded = true
+        raw_file.winopts = {
+          diff = false,
+          scrollbind = false,
+          cursorbind = false,
+          foldmethod = "manual",
+          foldlevel = 99,
+        }
+        raw_win.parent = stub_parent()
+        async.await(raw_win:open_file())
+
+        api.nvim_exec_autocmds("LspAttach", { buffer = raw_buf, modeline = false })
+        flush_schedules()
+        assert.equals("expr", vim.wo[raw_winid].foldmethod)
+      end)
+    )
+
+    it(
+      "does not clobber manual foldmethod changes or diffoff when LspAttach fires",
+      helpers.async_test(function()
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b" })
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        assert.equals("diff", vim.wo[winid].foldmethod)
+
+        -- Manual `:setlocal foldmethod=marker` survives an unrelated LspAttach.
+        api.nvim_set_option_value("foldmethod", "marker", { scope = "local", win = winid })
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        flush_schedules()
+        assert.equals("marker", vim.wo[winid].foldmethod)
+
+        -- After `:diffoff`, LspAttach setting `foldmethod=expr` is left alone.
+        api.nvim_set_option_value("diff", false, { scope = "local", win = winid })
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          callback = function(ev)
+            for _, w in ipairs(vim.fn.win_findbuf(ev.buf)) do
+              vim.wo[w][0].foldmethod = "expr"
+            end
+          end,
+        })
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        flush_schedules()
+        assert.equals("expr", vim.wo[winid].foldmethod)
+      end)
+    )
+
+    it(
+      "removes the LspAttach autocmd once all guarded diff windows close",
+      helpers.async_test(function()
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b" })
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        assert.is_true(#lsp_fold_autocmds() > 0)
+
+        win:close(true)
+        assert.equals(0, #lsp_fold_autocmds())
+      end)
+    )
+
+    it(
+      "flushes inactive-view baseline writeback when a pre-registered LspAttach fires after tab leave",
+      helpers.async_test(function()
+        local lib = require("diffview.lib")
+        local orig_views = lib.views
+
+        -- Pre-register synchronous LspAttach handler so it runs before
+        -- Diffview's guard on the immediate pass.
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          callback = function(ev)
+            for _, w in ipairs(vim.fn.win_findbuf(ev.buf)) do
+              vim.wo[w][0].foldmethod = "expr"
+              vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+            end
+          end,
+        })
+
+        local home_tab = api.nvim_get_current_tabpage()
+        vim.cmd("tabnew")
+        local diff_tab = api.nvim_get_current_tabpage()
+        local diff_winid = api.nvim_get_current_win()
+        local bufnr = new_buf({ "a", "b", "c" })
+        api.nvim_win_set_buf(diff_winid, bufnr)
+        api.nvim_set_option_value("foldmethod", "manual", { scope = "local", win = diff_winid })
+        api.nvim_set_option_value("foldexpr", "0", { scope = "local", win = diff_winid })
+
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        local fake_view = {
+          tabpage = diff_tab,
+          cur_layout = { windows = { win } },
+          closing = Signal(),
+          emitter = { emit = function() end },
+          _tracked_local_bufs = {},
+        }
+        lib.views = { fake_view }
+
+        local ok, err = pcall(function()
+          async.await(win:open_file())
+          assert.equals("diff", vim.wo[diff_winid].foldmethod)
+
+          -- Leave the diff tab back to the ordinary tab before LSP attaches.
+          api.nvim_set_current_tabpage(home_tab)
+          Window.on_view_tab_leave(fake_view)
+
+          api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+          -- Immediate pass repairs the background diff window.
+          assert.equals("diff", vim.wo[diff_winid].foldmethod)
+
+          -- Scheduled pass must flush the updated baseline into b_wininfo even
+          -- though the background window is already back to `foldmethod=diff`.
+          flush_schedules()
+          assert.equals("diff", vim.wo[diff_winid].foldmethod)
+          assert.equals("expr", Window.winopt_store[bufnr].foldmethod)
+          assert.equals("v:lua.vim.lsp.foldexpr()", Window.winopt_store[bufnr].foldexpr)
+
+          local normal_win = new_split_win()
+          api.nvim_win_set_buf(normal_win, bufnr)
+          assert.equals("expr", vim.wo[normal_win].foldmethod)
+          assert.equals("v:lua.vim.lsp.foldexpr()", vim.wo[normal_win].foldexpr)
+        end)
+
+        lib.views = orig_views
+        if api.nvim_tabpage_is_valid(diff_tab) then
+          api.nvim_set_current_tabpage(diff_tab)
+          pcall(vim.cmd, "tabclose!")
+        end
+        if api.nvim_tabpage_is_valid(home_tab) then
+          api.nvim_set_current_tabpage(home_tab)
+        end
+        Window.on_view_close(fake_view)
+
+        if not ok then
+          error(err)
+        end
+      end)
+    )
+
+    it(
+      "does not overwrite manually selected foldmethod=expr on unrelated LspAttach or after OptionSet",
+      helpers.async_test(function()
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b" })
+        local unrelated_buf = new_buf({ "other" })
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        assert.equals("diff", vim.wo[winid].foldmethod)
+
+        -- Manually switch the diff pane to expression folding and trigger an
+        -- unrelated LspAttach without any folding callback.
+        api.nvim_set_current_win(winid)
+        api.nvim_set_option_value("foldmethod", "expr", { scope = "local", win = winid })
+        api.nvim_exec_autocmds("LspAttach", { buffer = unrelated_buf, modeline = false })
+        flush_schedules()
+        assert.equals("expr", vim.wo[winid].foldmethod)
+
+        -- In interactive Neovim (after VimEnter), a manual `:setlocal` also
+        -- fires `OptionSet`, unregistering the window on the next event-loop
+        -- tick even for same-buffer LspAttach events.
+        api.nvim_exec_autocmds("OptionSet", { pattern = "foldmethod", modeline = false })
+        flush_schedules()
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        flush_schedules()
+        assert.equals("expr", vim.wo[winid].foldmethod)
+      end)
+    )
+
+    it(
+      "preserves the guard when BufReadPost triggers synchronous LspAttach and on_attach",
+      helpers.async_test(function()
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b", "c" })
+        api.nvim_win_set_buf(winid, bufnr)
+        api.nvim_set_option_value("foldmethod", "manual", { scope = "local", win = winid })
+        api.nvim_set_option_value("foldexpr", "0", { scope = "local", win = winid })
+
+        -- Simulate a `BufReadPost` handler (emitted inside `File:attach_buffer`)
+        -- that synchronously attaches an already-initialized LSP client: Neovim
+        -- fires `LspAttach` first and then invokes `client.config.on_attach`.
+        api.nvim_create_autocmd("BufReadPost", {
+          group = test_augroup,
+          buffer = bufnr,
+          callback = function()
+            api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+            -- Simulate `client.config.on_attach` running right after LspAttach.
+            for _, w in ipairs(vim.fn.win_findbuf(bufnr)) do
+              vim.wo[w][0].foldmethod = "expr"
+              vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+            end
+          end,
+        })
+
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        flush_schedules()
+
+        assert.equals("diff", vim.wo[winid].foldmethod)
+        assert.equals("expr", Window.winopt_store[bufnr].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", Window.winopt_store[bufnr].foldexpr)
+      end)
+    )
+
+    it(
+      "keeps the guard alive when a pre-registered nested LspAttach fires OptionSet first",
+      helpers.async_test(function()
+        -- Register BEFORE Diffview opens the window, and simulate `nested = true`
+        -- firing `OptionSet` synchronously before Diffview's LspAttach runs.
+        api.nvim_create_autocmd("LspAttach", {
+          group = test_augroup,
+          nested = true,
+          callback = function(ev)
+            for _, w in ipairs(vim.fn.win_findbuf(ev.buf)) do
+              vim.wo[w][0].foldmethod = "expr"
+              vim.wo[w][0].foldexpr = "v:lua.vim.lsp.foldexpr()"
+              api.nvim_win_call(w, function()
+                api.nvim_exec_autocmds("OptionSet", { pattern = "foldmethod", modeline = false })
+              end)
+            end
+          end,
+        })
+
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b", "c" })
+        api.nvim_win_set_buf(winid, bufnr)
+        api.nvim_set_option_value("foldmethod", "manual", { scope = "local", win = winid })
+        api.nvim_set_option_value("foldexpr", "0", { scope = "local", win = winid })
+
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        assert.equals("diff", vim.wo[winid].foldmethod)
+
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        assert.equals("diff", vim.wo[winid].foldmethod)
+        flush_schedules()
+
+        assert.equals("diff", vim.wo[winid].foldmethod)
+        assert.equals("expr", Window.winopt_store[bufnr].foldmethod)
+        assert.equals("v:lua.vim.lsp.foldexpr()", Window.winopt_store[bufnr].foldexpr)
+        assert.is_true(#lsp_fold_autocmds() > 0)
+      end)
+    )
+
+    it(
+      "does not suppress manual OptionSet unregistration on unrelated windows during another buffer's LspAttach",
+      helpers.async_test(function()
+        local winid = new_split_win()
+        local bufnr = new_buf({ "a", "b" })
+        local unrelated_buf = new_buf({ "other" })
+        local adapter = mock_adapter()
+        local win, file = make_window(adapter, { rev = GitRev(RevType.LOCAL) })
+        file.bufnr = bufnr
+        file.loaded = true
+        win.parent = stub_parent()
+
+        async.await(win:open_file())
+        assert.equals("diff", vim.wo[winid].foldmethod)
+
+        -- Start an unrelated attachment (whose scheduled passes are now in
+        -- flight), then manually select `foldmethod=expr` on `winid`.
+        api.nvim_exec_autocmds("LspAttach", { buffer = unrelated_buf, modeline = false })
+        api.nvim_win_call(winid, function()
+          api.nvim_set_option_value("foldmethod", "expr", { scope = "local", win = winid })
+          api.nvim_exec_autocmds("OptionSet", { pattern = "foldmethod", modeline = false })
+        end)
+        flush_schedules()
+
+        -- `winid` must have been unregistered despite the unrelated attachment,
+        -- so a subsequent LspAttach on `bufnr` leaves the manual override alone.
+        api.nvim_exec_autocmds("LspAttach", { buffer = bufnr, modeline = false })
+        flush_schedules()
+        assert.equals("expr", vim.wo[winid].foldmethod)
+      end)
+    )
+  end)
 end)
