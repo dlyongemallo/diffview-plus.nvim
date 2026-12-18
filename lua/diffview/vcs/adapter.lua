@@ -706,6 +706,15 @@ function VCSAdapter:has_local(left, right)
   return left.type == RevType.LOCAL or right.type == RevType.LOCAL
 end
 
+---Return whether a LOCAL buffer at `path` should have LSP detached and
+---`vim.b.autoformat` disabled. Overridden by `NullAdapter` for scratch files.
+---@param path string
+---@return boolean
+---@diagnostic disable-next-line: unused-local
+function VCSAdapter:should_guard_local_buffer(path)
+  return false
+end
+
 VCSAdapter.flags = {
   ---@type FlagOption[]
   switches = {},

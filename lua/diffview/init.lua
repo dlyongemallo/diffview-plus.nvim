@@ -422,14 +422,29 @@ M.completers = {
   end,
   ---@param ctx CmdLineContext
   DiffviewDiffFiles = function(ctx)
+    if ctx.argidx <= ctx.divideridx and ctx.arg_lead:sub(1, 1) == "-" then
+      local comp = arg_parser.FlagValueMap()
+      comp:put({ "scratch-guard" }, { "auto", "true", "false" })
+      return comp:get_completion(ctx.arg_lead) or comp:get_all_names()
+    end
     return vim.fn.getcompletion(ctx.arg_lead, "file", false)
   end,
   ---@param ctx CmdLineContext
   DiffviewMergeFiles = function(ctx)
+    if ctx.argidx <= ctx.divideridx and ctx.arg_lead:sub(1, 1) == "-" then
+      local comp = arg_parser.FlagValueMap()
+      comp:put({ "scratch-guard" }, { "auto", "true", "false" })
+      return comp:get_completion(ctx.arg_lead) or comp:get_all_names()
+    end
     return vim.fn.getcompletion(ctx.arg_lead, "file", false)
   end,
   ---@param ctx CmdLineContext
   DiffviewDiffDirs = function(ctx)
+    if ctx.argidx <= ctx.divideridx and ctx.arg_lead:sub(1, 1) == "-" then
+      local comp = arg_parser.FlagValueMap()
+      comp:put({ "scratch-guard" }, { "auto", "true", "false" })
+      return comp:get_completion(ctx.arg_lead) or comp:get_all_names()
+    end
     return vim.fn.getcompletion(ctx.arg_lead, "dir", false)
   end,
   ---@param ctx CmdLineContext

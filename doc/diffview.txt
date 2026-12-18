@@ -206,15 +206,20 @@ COMMANDS                                        *diffview-commands*
                         is ignored with a warning.
 
                                                 *:DiffviewDiffFiles*
-:DiffviewDiffFiles {file1} {file2}
+:DiffviewDiffFiles [--scratch-guard[=auto|true|false]] {file1} {file2}
 
         Opens a new Diffview comparing two arbitrary files on disk.
         Unlike |:DiffviewOpen|, this command does not require a VCS repository.
         Both {file1} and {file2} must be readable file paths.
 
         This is useful for comparing files outside of version control, or for
-        ad-hoc comparisons within a repository (e.g. comparing a file against
+        ad-hoc comparisons within a repository (e.g., comparing a file against
         a `.orig` backup created during a merge).
+
+        `--scratch-guard[=auto|true|false]` overrides
+        |diffview-config-view.scratch_guard| for this invocation (bare
+        `--scratch-guard` is equivalent to `--scratch-guard=true`). Use `--`
+        before paths that begin with `-`.
 
         Examples: >vim
 
@@ -229,7 +234,7 @@ COMMANDS                                        *diffview-commands*
 <
 
                                                 *:DiffviewDiffDirs*
-:DiffviewDiffDirs {left} {right} [{output}]
+:DiffviewDiffDirs [--scratch-guard[=auto|true|false]] {left} {right} [{output}]
 
         Opens a diff view comparing two directories on disk, with no VCS
         involvement. The file panel lists every path that differs between
@@ -242,6 +247,13 @@ COMMANDS                                        *diffview-commands*
         (3-pane mode), the left and right sides are read-only references
         and the middle buffer points at the matching `{output}/{relpath}`
         file, which is what the user edits.
+
+        `--scratch-guard[=auto|true|false]` overrides
+        |diffview-config-view.scratch_guard| for this invocation. By default
+        (`"auto"`), editable buffers inside the OS temporary directory (such
+        as Jujutsu's `/tmp/jj-diff-*` scratch trees) automatically detach LSP
+        clients and set `vim.b.autoformat = false` so format-on-save does not
+        rewrite scratch copies.
 
         This is the integration point for tools like Jujutsu's diff editor
         (`jj squash -i`, `jj split -i`, `jj diffedit`). Example
@@ -259,7 +271,7 @@ COMMANDS                                        *diffview-commands*
         Drop the `$output` argument for 2-pane mode.
 
                                                 *:DiffviewMergeFiles*
-:DiffviewMergeFiles {output} [{base}] {left} {right}
+:DiffviewMergeFiles [--scratch-guard[=auto|true|false]] {output} [{base}] {left} {right}
 
         Opens a 3-way or 4-way merge view backed by on-disk file paths,
         suitable for use as an external merge tool. Unlike |:DiffviewOpen|,
@@ -268,6 +280,13 @@ COMMANDS                                        *diffview-commands*
 
         {output} is the editable buffer; saving it writes the resolved
         content back to that path. The other paths open read-only.
+
+        `--scratch-guard[=auto|true|false]` overrides
+        |diffview-config-view.scratch_guard| for this invocation. Under the
+        default `"auto"` setting, {output} is guarded when it resides inside
+        the OS temporary directory (e.g., Jujutsu's external merge scratch
+        files), while working-tree files passed by tools like `git mergetool`
+        keep their normal LSP and formatting behaviour.
 
         When {base} is provided, the view starts in a 4-way layout
         (OURS / BASE / THEIRS on top, OUTPUT below); otherwise it starts
@@ -1211,6 +1230,35 @@ view.one_sided_layout
         re-selecting the same file simply reuses it; re-applying
         `diff1_raw` requires a refresh that rebuilds the entry (see
         |diffview-actions-refresh_files|).
+
+                                                *diffview-config-view.scratch_guard*
+view.scratch_guard
+        Type: `"auto"|boolean`, Default: `"auto"`
+
+        Controls whether editable (`LOCAL`) buffers opened by non-VCS views
+        (|:DiffviewDiffDirs|, |:DiffviewMergeFiles|, |:DiffviewDiffFiles|)
+        receive the same LSP-detach (`LspAttach`) and `vim.b.autoformat = false`
+        protection as `diffview://` virtual buffers.
+
+          • `"auto"`: guard buffers whose canonicalised path lies inside the
+            OS temporary directory (`vim.uv.os_tmpdir()`, plus `/tmp` on
+            POSIX). Both temp roots and file paths are resolved via
+            `vim.uv.fs_realpath` with separator-boundary matching, so macOS
+            symlinks (`/var/folders` -> `/private/var/folders`, `/tmp` ->
+            `/private/tmp`) match reliably while unrelated paths (such as
+            `/tmp-project` or real project files opened with
+            `:DiffviewDiffFiles a.lua b.lua`) are left untouched.
+          • `true`: always guard `LOCAL` buffers in non-VCS views, regardless
+            of path.
+          • `false`: disable the guard for `LOCAL` buffers in non-VCS views.
+
+        Read-only sides of 3-pane |:DiffviewDiffDirs| and |:DiffviewMergeFiles|
+        use `diffview://` virtual buffers and are always guarded. For guarded
+        `LOCAL` buffers, the `LspAttach` guard stays active across entry
+        switches within the view and is removed (restoring the previous
+        `vim.b.autoformat` value) when the last guarded view using that buffer
+        closes. Can be overridden per invocation with
+        `--scratch-guard[=auto|true|false]`.
 
 view.cycle_layouts                              *diffview-config-view.cycle_layouts*
         Type: `table`, Default: (see defaults)

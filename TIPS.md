@@ -191,6 +191,13 @@ Common questions, useful patterns, and known compatibility issues.
   do not support the custom URI scheme, and avoids incorrect LSP features on
   historical content.
 - Auto-formatting is disabled on these buffers (`vim.b.autoformat = false`).
+- Editable (`LOCAL`) buffers in non-VCS views (`:DiffviewDiffDirs`,
+  `:DiffviewMergeFiles`, `:DiffviewDiffFiles`) receive the same LSP-detach and
+  `vim.b.autoformat = false` guard when their path lies under the OS temporary
+  directory (e.g., `/tmp/jj-diff-*` scratch trees used by Jujutsu). Real
+  project files (e.g., `:DiffviewDiffFiles a.lua b.lua`) are left untouched.
+  Configure via `view.scratch_guard` (`"auto"`, `true`, or `false`) or override
+  per command with `--scratch-guard[=auto|true|false]`.
 - Inlay hints are automatically disabled for non-working-tree buffers to
   prevent position mismatch errors.
 - On Neovim 0.12+, LSP code lenses are temporarily disabled in diff buffers by

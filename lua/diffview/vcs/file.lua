@@ -48,6 +48,7 @@ local M = {}
 ---@field _orig_ts_context_disable? boolean # Saved `ts_context_disable` before diffview overrode it.
 ---@field _orig_context_enabled? boolean # Saved `context_enabled` before diffview overrode it.
 ---@field _context_state_saved? boolean # Whether the two saved values above are populated.
+---@field _guarded_local_bufnr? integer # LOCAL buffer currently holding a scratch guard on behalf of this File.
 ---@field package _loading? Signal # Owned by the in-flight `create_buffer` call; concurrent callers await it before reading `bufnr`.
 ---@field package _loading_error? string # Error from the most recent failed `create_buffer`, exposed to concurrent waiters once the signal fires.
 local File = oop.create_class("vcs.File")
@@ -57,6 +58,19 @@ File.attached = {}
 
 ---@type table<string, table<string, integer>>
 File.index_bufmap = {}
+
+---@class vcs.File.LocalGuardState
+---@field owners table<vcs.File, boolean>
+---@field autocmd_id? integer
+---@field orig_autoformat any
+---@field had_autoformat boolean
+
+---Tracks active LSP and `autoformat` guards on guarded LOCAL buffers, keyed by
+---`bufnr`. Guards remain active across entry switches within a view and are
+---released (deleting the `LspAttach` autocmd and restoring `vim.b.autoformat`)
+---when the last owning `File` is destroyed.
+---@type table<integer, vcs.File.LocalGuardState>
+File._local_guards = {}
 
 ---Tracks LOCAL buffers that were newly created by diffview (not pre-existing).
 ---@type table<integer, boolean>
@@ -181,10 +195,199 @@ function File:init(opt)
   end
 end
 
+local LSP_GUARD_AUGROUP_NAME = "diffview_lsp_guard"
+local LOCAL_GUARD_WIPE_AUGROUP_NAME = "diffview_lsp_guard_wipe"
+
+-- Deferred: registering the wipe autocmds at module load would call
+-- `nvim_create_augroup` on first `require`, which raises `E5560` when the
+-- require happens in a fast event context (e.g., from a job's exit callback).
+local local_guard_wipe_registered = false
+local function ensure_local_guard_wipe_registered()
+  if local_guard_wipe_registered then
+    return
+  end
+  local_guard_wipe_registered = true
+  local wipe_group = api.nvim_create_augroup(LOCAL_GUARD_WIPE_AUGROUP_NAME, { clear = true })
+  api.nvim_create_autocmd("BufDelete", {
+    group = wipe_group,
+    callback = function(ev)
+      -- `:bdelete` unloads the buffer and clears `b:` variables (including
+      -- `autoformat`) while keeping the buffer handle valid. Invalidate owning
+      -- `File`s so returning to the entry goes through `_create_local_buffer`
+      -- and re-applies `vim.b.autoformat = false` before `bufload`.
+      local state = File._local_guards[ev.buf]
+      if state then
+        for owner in pairs(state.owners) do
+          owner.loaded = false
+        end
+      end
+    end,
+  })
+  api.nvim_create_autocmd("BufWipeout", {
+    group = wipe_group,
+    callback = function(ev)
+      local state = File._local_guards[ev.buf]
+      if state then
+        for owner in pairs(state.owners) do
+          owner.loaded = false
+          if owner._guarded_local_bufnr == ev.buf then
+            owner._guarded_local_bufnr = nil
+          end
+        end
+        File._local_guards[ev.buf] = nil
+      end
+    end,
+  })
+end
+
+---Detach any LSP clients currently attached to `bufnr`. Wrapped in a closure
+---so `pcall` also covers Neovim's lazy-load of `vim.lsp`.
+---@param bufnr integer
+local function detach_existing_lsp_clients(bufnr)
+  pcall(function()
+    local get_clients = vim.lsp.get_clients
+    if type(get_clients) == "function" then
+      for _, client in ipairs(get_clients({ bufnr = bufnr })) do
+        vim.lsp.buf_detach_client(bufnr, client.id)
+      end
+    end
+  end)
+end
+
+---Release `file`'s ownership of any LOCAL scratch guard. When the last owner
+---releases a buffer, deletes the `LspAttach` autocmd and restores the buffer's
+---original `vim.b.autoformat` value.
+---@param file vcs.File
+local function release_local_guard(file)
+  local bufnr = file._guarded_local_bufnr
+  if not bufnr then
+    return
+  end
+  file._guarded_local_bufnr = nil
+
+  local state = File._local_guards[bufnr]
+  if not state then
+    return
+  end
+  state.owners[file] = nil
+  if next(state.owners) ~= nil then
+    return
+  end
+
+  File._local_guards[bufnr] = nil
+  if state.autocmd_id then
+    pcall(api.nvim_del_autocmd, state.autocmd_id)
+  end
+  if api.nvim_buf_is_valid(bufnr) then
+    if state.had_autoformat then
+      vim.b[bufnr].autoformat = state.orig_autoformat
+    else
+      vim.b[bufnr].autoformat = nil
+    end
+  end
+end
+
+---Acquire a ref-counted LSP-detach and `autoformat = false` guard on LOCAL
+---`bufnr` on behalf of `file`. Preserves the original `vim.b[bufnr].autoformat`
+---value so `release_local_guard` restores it when the last owning view closes.
+---@param file vcs.File
+---@param bufnr integer
+---@param detach_existing? boolean Also detach any LSP clients already attached to `bufnr`.
+local function acquire_local_guard(file, bufnr, detach_existing)
+  if file._guarded_local_bufnr and file._guarded_local_bufnr ~= bufnr then
+    release_local_guard(file)
+  end
+
+  ensure_local_guard_wipe_registered()
+
+  local state = File._local_guards[bufnr]
+  if not state then
+    local orig = vim.b[bufnr].autoformat
+    state = {
+      owners = {},
+      orig_autoformat = orig,
+      had_autoformat = orig ~= nil,
+    }
+    File._local_guards[bufnr] = state
+  end
+  state.owners[file] = true
+  file._guarded_local_bufnr = bufnr
+
+  local group = api.nvim_create_augroup(LSP_GUARD_AUGROUP_NAME, { clear = false })
+  local existing = api.nvim_get_autocmds({ group = group, event = "LspAttach", buffer = bufnr })
+  if #existing == 0 then
+    state.autocmd_id = api.nvim_create_autocmd("LspAttach", {
+      group = group,
+      buffer = bufnr,
+      callback = function(ev)
+        local client_id = ev.data and ev.data.client_id
+        if not client_id then
+          return
+        end
+        vim.schedule(function()
+          -- Re-check that the buffer is still valid and still guarded: the
+          -- owning view may have closed before this scheduled callback ran.
+          if File._local_guards[ev.buf] and api.nvim_buf_is_valid(ev.buf) then
+            -- Wrap the indexed call so pcall also covers the lazy-load of
+            -- `vim.lsp` itself: without the wrapper, resolving the function
+            -- (`vim.lsp.buf_detach_client`) happens before pcall begins,
+            -- and any error from Neovim's lazy module loader escapes it.
+            pcall(function()
+              vim.lsp.buf_detach_client(ev.buf, client_id)
+            end)
+          end
+        end)
+      end,
+    })
+  end
+
+  if detach_existing then
+    detach_existing_lsp_clients(bufnr)
+  end
+
+  -- Disable auto-formatting. The `autoformat` variable is a common convention
+  -- (LazyVim, conform.nvim, etc.).
+  vim.b[bufnr].autoformat = false
+end
+
+---Prevent LSP clients from attaching to a `diffview://` virtual buffer and
+---disable auto-formatting for its lifetime.
+---@param bufnr integer
+local function install_virtual_buf_guard(bufnr)
+  local group = api.nvim_create_augroup(LSP_GUARD_AUGROUP_NAME, { clear = false })
+  local existing = api.nvim_get_autocmds({ group = group, event = "LspAttach", buffer = bufnr })
+  if #existing == 0 then
+    api.nvim_create_autocmd("LspAttach", {
+      group = group,
+      buffer = bufnr,
+      callback = function(ev)
+        local client_id = ev.data and ev.data.client_id
+        if not client_id then
+          return
+        end
+        vim.schedule(function()
+          if api.nvim_buf_is_valid(ev.buf) then
+            -- Wrap the indexed call so pcall also covers the lazy-load of
+            -- `vim.lsp` itself: without the wrapper, resolving the function
+            -- (`vim.lsp.buf_detach_client`) happens before pcall begins,
+            -- and any error from Neovim's lazy module loader escapes it.
+            pcall(function()
+              vim.lsp.buf_detach_client(ev.buf, client_id)
+            end)
+          end
+        end)
+      end,
+    })
+  end
+
+  vim.b[bufnr].autoformat = false
+end
+
 ---@param force? boolean Also delete buffers for LOCAL files.
 function File:destroy(force)
   self.active = false
   self:detach_buffer()
+  release_local_guard(self)
 
   if force or self.rev.type ~= RevType.LOCAL and not lib.is_buf_in_use(self.bufnr, { self }) then
     File.safe_delete_buf(self.bufnr)
@@ -209,18 +412,67 @@ end
 
 function File:_create_local_buffer()
   self.bufnr = utils.find_file_buffer(self.absolute_path)
+  local should_guard = self.adapter
+    and self.adapter.should_guard_local_buffer
+    and self.adapter:should_guard_local_buffer(self.absolute_path)
 
   if not self.bufnr then
+    local pre_bufnr
+    local pre_fresh = false
+    if should_guard then
+      -- Allocate the buffer handle before `:edit` so the `LspAttach` detach
+      -- autocmd and `vim.b.autoformat = false` are already in place when
+      -- `BufReadPost` and `FileType` fire.
+      local pre_bufs = {}
+      for _, b in ipairs(api.nvim_list_bufs()) do
+        pre_bufs[b] = true
+      end
+      pre_bufnr = vim.fn.bufadd(self.absolute_path)
+      pre_fresh = not pre_bufs[pre_bufnr]
+      acquire_local_guard(self, pre_bufnr, not pre_fresh and api.nvim_buf_is_loaded(pre_bufnr))
+    end
+
     local winid = utils.temp_win()
     assert(winid ~= 0, "Failed to create temporary window!")
 
-    api.nvim_win_call(winid, function()
+    local ok, err = pcall(api.nvim_win_call, winid, function()
       vim.cmd("edit " .. vim.fn.fnameescape(self.absolute_path))
       self.bufnr = api.nvim_get_current_buf()
       vim.bo[self.bufnr].bufhidden = "hide"
     end)
 
     api.nvim_win_close(winid, true)
+
+    if not ok then
+      release_local_guard(self)
+      if
+        pre_fresh
+        and pre_bufnr
+        and api.nvim_buf_is_valid(pre_bufnr)
+        and not api.nvim_buf_is_loaded(pre_bufnr)
+      then
+        pcall(api.nvim_buf_delete, pre_bufnr, { force = true })
+      end
+      error(err)
+    end
+
+    if should_guard then
+      if pre_bufnr and self.bufnr ~= pre_bufnr then
+        release_local_guard(self)
+        if
+          pre_fresh
+          and api.nvim_buf_is_valid(pre_bufnr)
+          and not api.nvim_buf_is_loaded(pre_bufnr)
+        then
+          pcall(api.nvim_buf_delete, pre_bufnr, { force = true })
+        end
+        acquire_local_guard(self, self.bufnr, true)
+      else
+        -- Re-assert `autoformat = false` in case a `FileType` or `BufReadPost`
+        -- handler overrode it during `:edit`.
+        vim.b[self.bufnr].autoformat = false
+      end
+    end
 
     -- Track this buffer as created by diffview so it can be cleaned up on close.
     File.created_bufs[self.bufnr] = true
@@ -235,7 +487,19 @@ function File:_create_local_buffer()
     -- end). Force a load if the buffer is unloaded so its contents come from
     -- disk before we hand the bufnr to the diff renderer.
     if not api.nvim_buf_is_loaded(self.bufnr) then
-      vim.fn.bufload(self.bufnr)
+      if should_guard then
+        acquire_local_guard(self, self.bufnr, false)
+      end
+      local ok, err = pcall(vim.fn.bufload, self.bufnr)
+      if not ok then
+        release_local_guard(self)
+        error(err)
+      end
+      if should_guard then
+        acquire_local_guard(self, self.bufnr, true)
+      end
+    elseif should_guard then
+      acquire_local_guard(self, self.bufnr, true)
     end
     -- NOTE: LSP servers might load buffers in the background and unlist
     -- them. Explicitly set the buffer as listed when loading it here.
@@ -716,34 +980,11 @@ File.create_buffer = async.wrap(function(self, callback)
     vim.bo[self.bufnr].modifiable = true
     api.nvim_buf_set_lines(self.bufnr, 0, -1, false, lines)
 
-    -- Prevent LSP clients from attaching to diffview:// buffers. LSP servers
-    -- may not support the custom URI scheme, and the buffer content may be
-    -- from a different revision making LSP features incorrect or harmful.
-    api.nvim_create_autocmd("LspAttach", {
-      buffer = self.bufnr,
-      callback = function(ev)
-        local client_id = ev.data and ev.data.client_id
-        if not client_id then
-          return
-        end
-        vim.schedule(function()
-          if api.nvim_buf_is_valid(ev.buf) then
-            -- Wrap the indexed call so pcall also covers the lazy-load of
-            -- `vim.lsp` itself: without the wrapper, resolving the function
-            -- (`vim.lsp.buf_detach_client`) happens before pcall begins,
-            -- and any error from Neovim's lazy module loader escapes it.
-            pcall(function()
-              vim.lsp.buf_detach_client(ev.buf, client_id)
-            end)
-          end
-        end)
-      end,
-    })
-
-    -- Disable auto-formatting. Diffview buffers contain committed or staged
-    -- content that should not be reformatted. The `autoformat` variable is
-    -- a common convention (LazyVim, conform.nvim, etc.).
-    vim.b[self.bufnr].autoformat = false
+    -- Prevent LSP clients from attaching to `diffview://` buffers and disable
+    -- auto-formatting. LSP servers may not support the custom URI scheme, and
+    -- the buffer content may be from a different revision making LSP features
+    -- incorrect or harmful.
+    install_virtual_buf_guard(self.bufnr)
 
     -- Disable treesitter highlighting on large non-LOCAL buffers. Treesitter
     -- may still perform an initial parse during filetype detection, but
@@ -794,6 +1035,9 @@ File.create_buffer = async.wrap(function(self, callback)
     self:post_buf_created()
   end)
 
+  if not ok then
+    release_local_guard(self)
+  end
   if not ok and created_fresh_bufnr then
     -- Wipe the half-built `diffview://` buffer so a retry (or a sibling
     -- File instance) doesn't pick it up via `find_named_buffer`.
@@ -1165,15 +1409,21 @@ end
 function File:dispose_buffer()
   if self.bufnr and api.nvim_buf_is_loaded(self.bufnr) then
     self:detach_buffer()
+    release_local_guard(self)
 
     if not lib.is_buf_in_use(self.bufnr, { self }) then
       File.safe_delete_buf(self.bufnr)
     end
-
-    self.bufnr = nil
-    -- Reset so a later `create_buffer` re-loads from scratch.
-    self.loaded = false
+  else
+    -- Buffer was unloaded out from under us (e.g., via `:bdelete`) before
+    -- dispose. Still release the LOCAL guard so the `LspAttach` autocmd
+    -- and `autoformat = false` don't persist on the stale handle.
+    release_local_guard(self)
   end
+
+  self.bufnr = nil
+  -- Reset so a later `create_buffer` re-loads from scratch.
+  self.loaded = false
 end
 
 function File.safe_delete_buf(bufnr)

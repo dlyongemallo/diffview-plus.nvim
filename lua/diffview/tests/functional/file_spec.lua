@@ -1386,4 +1386,452 @@ describe("diffview.vcs.file", function()
       end)
     end
   end)
+
+  describe("NullAdapter scratch LOCAL buffer guard", function()
+    local NullAdapter = require("diffview.vcs.adapters.null").NullAdapter
+    local NullRev = require("diffview.vcs.adapters.null.rev").NullRev
+    local created_bufs = {}
+    local cleanup_dirs = {}
+    local original_config
+
+    local function lsp_guard_autocmds(bufnr)
+      local ok, aus = pcall(vim.api.nvim_get_autocmds, {
+        group = "diffview_lsp_guard",
+        event = "LspAttach",
+        buffer = bufnr,
+      })
+      return ok and aus or {}
+    end
+
+    local function make_project_tmpdir()
+      local dir = vim.uv.cwd()
+        .. "/.tests-file-scratch-guard-"
+        .. vim.fn.getpid()
+        .. "-"
+        .. math.random(1e9)
+      vim.fn.mkdir(dir, "p")
+      table.insert(cleanup_dirs, dir)
+      return dir
+    end
+
+    before_each(function()
+      original_config = vim.deepcopy(config.get_config())
+      config.setup({ view = { scratch_guard = "auto" } })
+    end)
+
+    after_each(function()
+      for _, bufnr in ipairs(created_bufs) do
+        if vim.api.nvim_buf_is_valid(bufnr) then
+          pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
+        end
+      end
+      created_bufs = {}
+      for _, d in ipairs(cleanup_dirs) do
+        vim.fn.delete(d, "rf")
+      end
+      cleanup_dirs = {}
+      config.setup(original_config)
+    end)
+
+    it(
+      "installs LspAttach guard and autoformat=false before BufReadPost for scratch LOCAL files",
+      helpers.async_test(function()
+        local scratch = vim.fn.tempname()
+        vim.fn.mkdir(scratch, "p")
+        table.insert(cleanup_dirs, scratch)
+        local path = scratch .. "/edit.txt"
+        vim.fn.writefile({ "local x = 1" }, path)
+
+        local seen_autoformat_on_read
+        local read_au = vim.api.nvim_create_autocmd("BufReadPost", {
+          pattern = path,
+          callback = function(ev)
+            seen_autoformat_on_read = vim.b[ev.buf].autoformat
+          end,
+        })
+
+        local adapter = NullAdapter.create({ toplevel = scratch })
+        local file = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+
+        local bufnr = async.await(file:create_buffer())
+        table.insert(created_bufs, bufnr)
+        pcall(vim.api.nvim_del_autocmd, read_au)
+
+        assert.is_false(seen_autoformat_on_read)
+        assert.is_false(vim.b[bufnr].autoformat)
+        assert.equals(1, #lsp_guard_autocmds(bufnr))
+      end)
+    )
+
+    it(
+      "detaches LSP clients on LspAttach for guarded LOCAL buffers",
+      helpers.async_test(function()
+        local scratch = vim.fn.tempname()
+        vim.fn.mkdir(scratch, "p")
+        table.insert(cleanup_dirs, scratch)
+        local path = scratch .. "/lsp_detach.txt"
+        vim.fn.writefile({ "local x = 1" }, path)
+
+        local adapter = NullAdapter.create({ toplevel = scratch })
+        local file = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+
+        local bufnr = async.await(file:create_buffer())
+        table.insert(created_bufs, bufnr)
+
+        local detached = {}
+        local orig_detach = vim.lsp.buf_detach_client
+        vim.lsp.buf_detach_client = function(b, cid)
+          table.insert(detached, { buf = b, client_id = cid })
+        end
+
+        vim.api.nvim_exec_autocmds("LspAttach", {
+          buffer = bufnr,
+          data = { client_id = 42 },
+        })
+
+        local ok = vim.wait(1000, function()
+          return #detached == 1
+        end, 10)
+        vim.lsp.buf_detach_client = orig_detach
+
+        assert.is_true(ok, "expected LspAttach guard to detach client 42")
+        assert.equals(bufnr, detached[1].buf)
+        assert.equals(42, detached[1].client_id)
+      end)
+    )
+
+    it(
+      "does not guard non-scratch LOCAL files under default 'auto' mode",
+      helpers.async_test(function()
+        local proj = make_project_tmpdir()
+        local path = proj .. "/real.txt"
+        vim.fn.writefile({ "local x = 1" }, path)
+
+        local adapter = NullAdapter.create({ toplevel = proj })
+        local file = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+
+        local bufnr = async.await(file:create_buffer())
+        table.insert(created_bufs, bufnr)
+
+        assert.is_nil(vim.b[bufnr].autoformat)
+        assert.equals(0, #lsp_guard_autocmds(bufnr))
+      end)
+    )
+
+    it(
+      "guards non-scratch LOCAL files when scratch_guard=true and detaches already-attached LSP clients",
+      helpers.async_test(function()
+        local proj = make_project_tmpdir()
+        local path = proj .. "/preloaded.txt"
+        vim.fn.writefile({ "local x = 1" }, path)
+
+        -- Pre-load the buffer so `_create_local_buffer` takes the reuse path.
+        local existing = vim.fn.bufadd(path)
+        vim.fn.bufload(existing)
+        table.insert(created_bufs, existing)
+
+        local detached = {}
+        local orig_get_clients = vim.lsp.get_clients
+        local orig_detach = vim.lsp.buf_detach_client
+        vim.lsp.get_clients = function(filter)
+          if filter and filter.bufnr == existing then
+            return { { id = 7 }, { id = 9 } }
+          end
+          return {}
+        end
+        vim.lsp.buf_detach_client = function(b, cid)
+          table.insert(detached, { buf = b, client_id = cid })
+        end
+
+        local adapter = NullAdapter.create({ toplevel = proj, scratch_guard = true })
+        local file = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+
+        local ok, bufnr = pcall(function()
+          return async.await(file:create_buffer())
+        end)
+        vim.lsp.get_clients = orig_get_clients
+        vim.lsp.buf_detach_client = orig_detach
+
+        assert.is_true(ok, tostring(bufnr))
+        assert.equals(existing, bufnr)
+        assert.is_false(vim.b[bufnr].autoformat)
+        assert.equals(1, #lsp_guard_autocmds(bufnr))
+        assert.equals(2, #detached)
+        assert.equals(7, detached[1].client_id)
+        assert.equals(9, detached[2].client_id)
+      end)
+    )
+
+    it(
+      "does not guard scratch LOCAL files when scratch_guard=false",
+      helpers.async_test(function()
+        local scratch = vim.fn.tempname()
+        vim.fn.mkdir(scratch, "p")
+        table.insert(cleanup_dirs, scratch)
+        local path = scratch .. "/unguarded.txt"
+        vim.fn.writefile({ "local x = 1" }, path)
+
+        local adapter = NullAdapter.create({ toplevel = scratch, scratch_guard = false })
+        local file = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+
+        local bufnr = async.await(file:create_buffer())
+        table.insert(created_bufs, bufnr)
+
+        assert.is_nil(vim.b[bufnr].autoformat)
+        assert.equals(0, #lsp_guard_autocmds(bufnr))
+      end)
+    )
+
+    it(
+      "is idempotent on repeated buffer reuse and preserves autoformat=false after detach_buffer",
+      helpers.async_test(function()
+        local scratch = vim.fn.tempname()
+        vim.fn.mkdir(scratch, "p")
+        table.insert(cleanup_dirs, scratch)
+        local path = scratch .. "/reuse.txt"
+        vim.fn.writefile({ "local x = 1" }, path)
+
+        local adapter = NullAdapter.create({ toplevel = scratch })
+        local f1 = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+        local bufnr1 = async.await(f1:create_buffer())
+        table.insert(created_bufs, bufnr1)
+
+        -- Attach and detach (simulates `<Tab>` moving to another entry before `:wqa`).
+        f1:attach_buffer()
+        f1:detach_buffer()
+        assert.is_false(vim.b[bufnr1].autoformat)
+        assert.equals(1, #lsp_guard_autocmds(bufnr1))
+
+        -- A second `File` reusing the same buffer must not stack autocmds.
+        local f2 = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+        local bufnr2 = async.await(f2:create_buffer())
+        assert.equals(bufnr1, bufnr2)
+        assert.equals(1, #lsp_guard_autocmds(bufnr2))
+      end)
+    )
+
+    it(
+      "does not guard LOCAL buffers for non-NullAdapter VCS adapters even under /tmp",
+      helpers.async_test(function()
+        local scratch = vim.fn.tempname()
+        vim.fn.mkdir(scratch, "p")
+        table.insert(cleanup_dirs, scratch)
+        local path = scratch .. "/vcs_repo_file.txt"
+        vim.fn.writefile({ "local x = 1" }, path)
+
+        local VCSAdapter = require("diffview.vcs.adapter").VCSAdapter
+        local vcs_adapter = setmetatable({
+          ctx = { toplevel = scratch, dir = scratch },
+          is_binary = function()
+            return false
+          end,
+          on_local_buffer_reused = function() end,
+        }, { __index = VCSAdapter })
+
+        local file = File({
+          adapter = vcs_adapter,
+          path = "vcs_repo_file.txt",
+          kind = "working",
+          rev = GitRev(RevType.LOCAL),
+        })
+
+        local bufnr = async.await(file:create_buffer())
+        table.insert(created_bufs, bufnr)
+
+        assert.is_nil(vim.b[bufnr].autoformat)
+        assert.equals(0, #lsp_guard_autocmds(bufnr))
+      end)
+    )
+
+    it(
+      "releases LOCAL guard and restores original autoformat only when the last owner is destroyed",
+      helpers.async_test(function()
+        local proj = make_project_tmpdir()
+        local path = proj .. "/shared.txt"
+        vim.fn.writefile({ "hello" }, path)
+
+        -- Pre-load with an explicit `autoformat = true` to verify restoration.
+        local existing = vim.fn.bufadd(path)
+        vim.fn.bufload(existing)
+        vim.b[existing].autoformat = true
+        table.insert(created_bufs, existing)
+
+        local adapter = NullAdapter.create({ toplevel = proj, scratch_guard = true })
+        local f1 = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+        local f2 = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+
+        local b1 = async.await(f1:create_buffer())
+        local b2 = async.await(f2:create_buffer())
+        assert.equals(existing, b1)
+        assert.equals(existing, b2)
+        assert.is_false(vim.b[existing].autoformat)
+        assert.equals(1, #lsp_guard_autocmds(existing))
+
+        -- Destroying the first owner keeps the guard active for the second.
+        f1:destroy()
+        assert.is_false(vim.b[existing].autoformat)
+        assert.equals(1, #lsp_guard_autocmds(existing))
+
+        -- Destroying the last owner removes the autocmd and restores `autoformat`.
+        f2:destroy()
+        assert.is_true(vim.b[existing].autoformat)
+        assert.equals(0, #lsp_guard_autocmds(existing))
+        assert.is_nil(File._local_guards[existing])
+      end)
+    )
+
+    it(
+      "skips pending scheduled LSP detach if the guard was released before it runs",
+      helpers.async_test(function()
+        local scratch = vim.fn.tempname()
+        vim.fn.mkdir(scratch, "p")
+        table.insert(cleanup_dirs, scratch)
+        local path = scratch .. "/pending_detach.txt"
+        vim.fn.writefile({ "hello" }, path)
+
+        local adapter = NullAdapter.create({ toplevel = scratch })
+        local file = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+
+        local bufnr = async.await(file:create_buffer())
+        table.insert(created_bufs, bufnr)
+
+        local scheduled
+        local orig_schedule = vim.schedule
+        vim.schedule = function(f)
+          scheduled = f
+        end
+
+        vim.api.nvim_exec_autocmds("LspAttach", {
+          buffer = bufnr,
+          data = { client_id = 99 },
+        })
+        vim.schedule = orig_schedule
+        assert.is_function(scheduled)
+
+        -- Release the guard before the scheduled callback runs.
+        file:destroy()
+        assert.is_nil(vim.b[bufnr].autoformat)
+        assert.equals(0, #lsp_guard_autocmds(bufnr))
+
+        local detached = false
+        local orig_detach = vim.lsp.buf_detach_client
+        vim.lsp.buf_detach_client = function()
+          detached = true
+        end
+        scheduled()
+        vim.lsp.buf_detach_client = orig_detach
+
+        assert.is_false(detached)
+      end)
+    )
+
+    it(
+      "re-applies autoformat=false before reload after :bdelete on a hidden guarded buffer",
+      helpers.async_test(function()
+        local scratch = vim.fn.tempname()
+        vim.fn.mkdir(scratch, "p")
+        table.insert(cleanup_dirs, scratch)
+        local path = scratch .. "/bdelete_reload.txt"
+        vim.fn.writefile({ "hello" }, path)
+
+        local adapter = NullAdapter.create({ toplevel = scratch })
+        local file = File({
+          adapter = adapter,
+          path = path,
+          kind = "working",
+          rev = NullRev(RevType.LOCAL),
+        })
+
+        local bufnr = async.await(file:create_buffer())
+        table.insert(created_bufs, bufnr)
+        assert.is_true(file:is_valid())
+        assert.is_false(vim.b[bufnr].autoformat)
+        assert.equals(1, #lsp_guard_autocmds(bufnr))
+
+        -- Simulate the user deleting the hidden scratch buffer with `:bdelete`:
+        -- buffer handle stays valid, `b:autoformat` is wiped, and `BufDelete`
+        -- invalidates `file.loaded`.
+        vim.cmd("bdelete " .. bufnr)
+        assert.is_true(vim.api.nvim_buf_is_valid(bufnr))
+        assert.is_false(vim.api.nvim_buf_is_loaded(bufnr))
+        assert.is_nil(vim.b[bufnr].autoformat)
+        assert.is_false(file:is_valid())
+
+        -- Returning to the entry must re-acquire `autoformat = false` before
+        -- `BufReadPost` and without duplicating the `LspAttach` autocmd.
+        local seen_autoformat_on_reload
+        local read_au = vim.api.nvim_create_autocmd("BufReadPost", {
+          buffer = bufnr,
+          callback = function(ev)
+            seen_autoformat_on_reload = vim.b[ev.buf].autoformat
+          end,
+        })
+
+        local reloaded = async.await(file:create_buffer())
+        pcall(vim.api.nvim_del_autocmd, read_au)
+
+        assert.equals(bufnr, reloaded)
+        assert.is_true(file:is_valid())
+        assert.is_false(seen_autoformat_on_reload)
+        assert.is_false(vim.b[bufnr].autoformat)
+        assert.equals(1, #lsp_guard_autocmds(bufnr))
+
+        -- Closing the view still releases the guard cleanly.
+        file:destroy()
+        assert.is_nil(vim.b[bufnr].autoformat)
+        assert.equals(0, #lsp_guard_autocmds(bufnr))
+        assert.is_nil(File._local_guards[bufnr])
+      end)
+    )
+  end)
 end)

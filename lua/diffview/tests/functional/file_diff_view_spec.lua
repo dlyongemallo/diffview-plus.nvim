@@ -147,6 +147,140 @@ describe("diffview.scene.views.diff.file_diff_view", function()
       os.remove(left)
       os.remove(right)
     end)
+
+    it(
+      "parses --scratch-guard[=auto|true|false] and leaves real project files unguarded by default",
+      helpers.async_test(function()
+        local async = require("diffview.async")
+        local proj = vim.uv.cwd()
+          .. "/.tests-file-diff-view-"
+          .. vim.fn.getpid()
+          .. "-"
+          .. math.random(1e9)
+        vim.fn.mkdir(proj, "p")
+        local a_path = proj .. "/a.txt"
+        local b_path = proj .. "/b.txt"
+        vim.fn.writefile({ "local a = 1" }, a_path)
+        vim.fn.writefile({ "local b = 2" }, b_path)
+
+        local function dispose(view)
+          for i, v in ipairs(lib.views) do
+            if v == view then
+              table.remove(lib.views, i)
+              break
+            end
+          end
+        end
+
+        local function lsp_guard_count(bufnr)
+          local ok, aus = pcall(vim.api.nvim_get_autocmds, {
+            group = "diffview_lsp_guard",
+            event = "LspAttach",
+            buffer = bufnr,
+          })
+          return ok and #aus or 0
+        end
+
+        local created_bufs = {}
+        local ok, err = pcall(function()
+          -- Default ("auto"): real project files must NOT be guarded.
+          local v_auto = lib.diffview_diff_files({ a_path, b_path })
+          assert.is_not_nil(v_auto)
+          assert.is_nil(v_auto.adapter.scratch_guard)
+          local e_auto = v_auto.files.working[1]
+          e_auto:set_active(true)
+          local ba = async.await(e_auto.layout.a.file:create_buffer())
+          local bb = async.await(e_auto.layout.b.file:create_buffer())
+          table.insert(created_bufs, ba)
+          table.insert(created_bufs, bb)
+          assert.is_nil(vim.b[ba].autoformat)
+          assert.is_nil(vim.b[bb].autoformat)
+          assert.equals(0, lsp_guard_count(ba))
+          assert.equals(0, lsp_guard_count(bb))
+          dispose(v_auto)
+
+          -- Explicit `--scratch-guard`: forces guard on real project files.
+          local v_forced = lib.diffview_diff_files({ "--scratch-guard", "--", a_path, b_path })
+          assert.is_not_nil(v_forced)
+          assert.is_true(v_forced.adapter.scratch_guard)
+          local e_forced = v_forced.files.working[1]
+          e_forced:set_active(true)
+          local ba2 = async.await(e_forced.layout.a.file:create_buffer())
+          local bb2 = async.await(e_forced.layout.b.file:create_buffer())
+          assert.is_false(vim.b[ba2].autoformat)
+          assert.is_false(vim.b[bb2].autoformat)
+          assert.equals(1, lsp_guard_count(ba2))
+          assert.equals(1, lsp_guard_count(bb2))
+
+          -- Closing the guarded view releases the LOCAL guard so reopening
+          -- with `--scratch-guard=false` restores normal buffer behaviour.
+          e_forced:destroy()
+          dispose(v_forced)
+          assert.is_nil(vim.b[ba2].autoformat)
+          assert.is_nil(vim.b[bb2].autoformat)
+          assert.equals(0, lsp_guard_count(ba2))
+          assert.equals(0, lsp_guard_count(bb2))
+
+          local v_disabled =
+            lib.diffview_diff_files({ "--scratch-guard=false", "--", a_path, b_path })
+          assert.is_not_nil(v_disabled)
+          assert.is_false(v_disabled.adapter.scratch_guard)
+          local e_disabled = v_disabled.files.working[1]
+          e_disabled:set_active(true)
+          local ba3 = async.await(e_disabled.layout.a.file:create_buffer())
+          local bb3 = async.await(e_disabled.layout.b.file:create_buffer())
+          assert.equals(ba2, ba3)
+          assert.equals(bb2, bb3)
+          assert.is_nil(vim.b[ba3].autoformat)
+          assert.is_nil(vim.b[bb3].autoformat)
+          assert.equals(0, lsp_guard_count(ba3))
+          assert.equals(0, lsp_guard_count(bb3))
+
+          local detached = false
+          local orig_detach = vim.lsp.buf_detach_client
+          vim.lsp.buf_detach_client = function()
+            detached = true
+          end
+          vim.api.nvim_exec_autocmds("LspAttach", {
+            buffer = ba3,
+            data = { client_id = 77 },
+          })
+          vim.wait(50, function()
+            return detached
+          end, 10)
+          vim.lsp.buf_detach_client = orig_detach
+          assert.is_false(detached)
+
+          e_disabled:destroy()
+          dispose(v_disabled)
+        end)
+
+        for _, bufnr in ipairs(created_bufs) do
+          if vim.api.nvim_buf_is_valid(bufnr) then
+            pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
+          end
+        end
+        vim.fn.delete(proj, "rf")
+        assert.is_true(ok, tostring(err))
+      end)
+    )
+
+    it("completes --scratch-guard for non-VCS commands", function()
+      local diffview = require("diffview")
+      for _, cmd in ipairs({ "DiffviewDiffFiles", "DiffviewMergeFiles", "DiffviewDiffDirs" }) do
+        local line = cmd .. " --scr"
+        local cands = diffview.completion("--scr", line, #line)
+        assert.is_table(cands)
+        assert.is_true(vim.tbl_contains(cands, "--scratch-guard"))
+
+        local eq_line = cmd .. " --scratch-guard="
+        local val_cands = diffview.completion("--scratch-guard=", eq_line, #eq_line)
+        assert.is_table(val_cands)
+        assert.is_true(vim.tbl_contains(val_cands, "--scratch-guard=auto"))
+        assert.is_true(vim.tbl_contains(val_cands, "--scratch-guard=true"))
+        assert.is_true(vim.tbl_contains(val_cands, "--scratch-guard=false"))
+      end
+    end)
   end)
 
   describe("FileDiffView:update_files", function()
