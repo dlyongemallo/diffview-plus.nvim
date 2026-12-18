@@ -50,9 +50,19 @@ local function write_store(path, data)
       error("mkdir failed: " .. dir)
     end
     local json = vim.json.encode(data)
-    local tmp = path .. ".tmp"
-    if vim.fn.writefile({ json }, tmp) ~= 0 then
-      error("writefile failed: " .. tmp)
+    -- Each writer needs its own file in the destination directory. A
+    -- shared `.tmp` lets another editor replace or rename our pending
+    -- data, mirroring the sidecar race fixed in `session.lua`.
+    local fd, tmp = vim.uv.fs_mkstemp(path .. ".XXXXXX")
+    if not fd then
+      error("mkstemp failed: " .. tostring(tmp))
+    end
+    local payload = json .. "\n"
+    local written = vim.uv.fs_write(fd, payload, 0)
+    local closed = vim.uv.fs_close(fd)
+    if written ~= #payload or not closed then
+      pcall(vim.fn.delete, tmp)
+      error("write failed: " .. tmp)
     end
     local rename_ok, rename_err = vim.uv.fs_rename(tmp, path)
     if not rename_ok then

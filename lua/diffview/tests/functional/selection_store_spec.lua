@@ -153,8 +153,10 @@ describe("diffview.selection_store", function()
       -- The rename failure should be caught and logged with the rename error.
       assert.is_true(#warns == 1)
       assert.is_truthy(warns[1]:find("mock fs_rename failure", 1, true))
-      -- The .tmp file should be cleaned up.
+      -- No tempfile should be left behind under either the legacy `.tmp`
+      -- name or the per-writer `.XXXXXX` suffix.
       eq(0, vim.fn.filereadable(target .. ".tmp"))
+      eq({}, vim.fn.glob(target .. ".*", false, true))
     end)
   end)
 
