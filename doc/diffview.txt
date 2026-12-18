@@ -2020,6 +2020,14 @@ hooks                                           *diffview-config-hooks*
                 that |:setlocal| will apply settings to the relevant buffer /
                 window.
 
+                Any window-local options mutated synchronously during
+                `diff_buf_win_enter` (including `diff_buf_read` and their
+                `User` autocmds) on working-tree (`"LOCAL"`) buffers (e.g.,
+                `statuscolumn`, `number`, `colorcolumn`) are automatically
+                recorded and restored when the buffer leaves Diffview. Use
+                `:setlocal`, `vim.opt_local`, or `vim.wo[winid][0]` (rather
+                than `vim.wo[winid]`) so global defaults are not mutated.
+
                 Callback Parameters: ~
                     {bufnr} (`integer`)
                         The buffer number of the new buffer.

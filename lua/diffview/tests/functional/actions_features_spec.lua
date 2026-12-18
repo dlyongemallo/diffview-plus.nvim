@@ -444,12 +444,15 @@ end)
 -----------------------------------------------------------------------
 
 describe("window winopt lifecycle", function()
+  local async = require("diffview.async")
+  local config = require("diffview.config")
   local lib = require("diffview.lib")
   local Diff1Inline = require("diffview.scene.layouts.diff_1_inline").Diff1Inline
   local StandardView = require("diffview.scene.views.standard.standard_view").StandardView
   local api = vim.api
 
   local saved_go = {}
+  local saved_config
   local saved_views = {}
   local created_bufs = {}
   local created_files = {}
@@ -495,6 +498,7 @@ describe("window winopt lifecycle", function()
   end
 
   before_each(function()
+    saved_config = vim.deepcopy(config.get_config())
     saved_go = {
       diff = vim.go.diff,
       scrollbind = vim.go.scrollbind,
@@ -506,6 +510,10 @@ describe("window winopt lifecycle", function()
       foldcolumn = vim.go.foldcolumn,
       winbar = vim.go.winbar,
       winhighlight = vim.go.winhighlight,
+      statuscolumn = vim.go.statuscolumn,
+      statusline = vim.go.statusline,
+      number = vim.go.number,
+      signcolumn = vim.go.signcolumn,
       scrollopt = vim.o.scrollopt,
     }
     saved_views = vim.list_extend({}, lib.views)
@@ -519,10 +527,15 @@ describe("window winopt lifecycle", function()
     vim.go.foldcolumn = "0"
     vim.go.winbar = ""
     vim.go.winhighlight = ""
+    vim.go.statuscolumn = "GLOBAL_SC"
+    vim.go.statusline = "GLOBAL_STL"
+    vim.go.number = true
+    vim.go.signcolumn = "yes"
     vim.o.scrollopt = "ver,jump"
   end)
 
   after_each(function()
+    config.setup(saved_config)
     lib.views = saved_views
     vim.cmd("silent! tabonly! | silent! only!")
     for _, b in ipairs(created_bufs) do
@@ -924,6 +937,423 @@ describe("window winopt lifecycle", function()
     assert.is_false(vim.go.foldenable)
     assert.is_false(vim.go.diff)
   end)
+
+  it(
+    "restores arbitrary hook-set window options (statuscolumn, etc.) across leave, switch, and close",
+    helpers.async_test(function()
+      local home_winid = api.nvim_get_current_win()
+      local b1, path1 = make_temp_file_buf()
+      local _, path2 = make_temp_file_buf()
+
+      config.setup({
+        hooks = {
+          diff_buf_win_enter = function(_, winid)
+            vim.wo[winid][0].statuscolumn = "DIFF_SC"
+            vim.opt_local.number = false
+            vim.opt_local.signcolumn = "no"
+            vim.opt_local.statusline = "DIFF_STL"
+            vim.opt_local.winhighlight:append("CursorLine:DiffviewCursorLine")
+          end,
+        },
+      })
+
+      vim.cmd("tabnew")
+      local diff_winid = api.nvim_get_current_win()
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      -- Give `b1` a custom pre-Diffview `statuscolumn` while inheriting global
+      -- `statusline` (`""`).
+      setlocal(diff_winid, "statuscolumn", "USER_SC")
+      setlocal(diff_winid, "statusline", "")
+
+      local win = Window({ id = diff_winid })
+      win.parent = {
+        name = "diff2_horizontal",
+        windows = { win },
+        instanceof = function()
+          return false
+        end,
+      }
+      win:set_file(make_local_file(b1, path1))
+      local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+      async.await(win:open_file())
+      -- Clear `diff` so Neovim actually writes/reads `b_wininfo` on leave.
+      setlocal(diff_winid, "diff", false)
+
+      eq("DIFF_SC", vim.wo[diff_winid].statuscolumn)
+      assert.is_false(vim.wo[diff_winid].number)
+      eq("no", vim.wo[diff_winid].signcolumn)
+      eq("DIFF_STL", vim.wo[diff_winid].statusline)
+
+      -- 1. Tab leave repairs `b_wininfo` while the diff pane stays open.
+      Window.on_view_tab_leave(view)
+      vim.cmd("tabfirst")
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      eq("USER_SC", vim.wo[home_winid].statuscolumn)
+      assert.is_true(vim.wo[home_winid].number)
+      eq("yes", vim.wo[home_winid].signcolumn)
+      eq("GLOBAL_STL", vim.wo[home_winid].statusline)
+      eq("", api.nvim_get_option_value("statusline", { scope = "local", win = home_winid }))
+      eq("", vim.wo[home_winid].winhighlight)
+
+      -- Move `home_winid` away so the next check tests `b_wininfo` cleanly.
+      vim.cmd("edit " .. vim.fn.fnameescape(path2))
+
+      -- 2. Raw `:edit other` inside the diff pane repairs `b1`'s `b_wininfo`
+      -- synchronously and resets the diff pane for `path2`.
+      vim.cmd("tabnext")
+      vim.cmd("edit " .. vim.fn.fnameescape(path2))
+      eq("GLOBAL_SC", vim.wo[diff_winid].statuscolumn)
+      assert.is_true(vim.wo[diff_winid].number)
+
+      -- 3. Re-open `b1` via `open_file`, then close the view cleanly.
+      async.await(win:open_file())
+      setlocal(diff_winid, "diff", false)
+      eq("DIFF_SC", vim.wo[diff_winid].statuscolumn)
+
+      Window.mark_view_active_bufs_dirty(view)
+      vim.cmd("tabclose")
+      Window.on_view_close(view)
+
+      assert.is_nil(Window.winopt_store[b1])
+      assert.is_nil(Window._winopt_meta[b1])
+
+      api.nvim_set_current_win(home_winid)
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      eq("USER_SC", vim.wo[home_winid].statuscolumn)
+      assert.is_true(vim.wo[home_winid].number)
+      eq("yes", vim.wo[home_winid].signcolumn)
+      eq("GLOBAL_STL", vim.wo[home_winid].statusline)
+      eq("", vim.wo[home_winid].winhighlight)
+    end)
+  )
+
+  it("Window:use_winopts plugs into view-owned _winopt_meta and restores on close", function()
+    local home_winid = api.nvim_get_current_win()
+    local b1, path1 = make_temp_file_buf()
+
+    vim.cmd("tabnew")
+    local diff_winid = api.nvim_get_current_win()
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    setlocal(diff_winid, "statuscolumn", "USER_SC")
+
+    local win = Window({ id = diff_winid })
+    win:set_file(make_local_file(b1, path1))
+    local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+    -- Call `use_winopts` directly (even without a prior `_save_winopts`) using
+    -- a short alias (`stc` -> `statuscolumn`), a canonical name replacing an
+    -- existing short alias (`winhl` -> `winhighlight`), and a window-only option.
+    win:use_winopts({
+      stc = "USE_WINOPTS_SC",
+      winhighlight = "Normal:Comment",
+      winfixwidth = true,
+    })
+
+    eq("USE_WINOPTS_SC", vim.wo[diff_winid].statuscolumn)
+    eq("Normal:Comment", vim.wo[diff_winid].winhighlight)
+    assert.is_true(vim.wo[diff_winid].winfixwidth)
+    eq("USER_SC", Window.winopt_store[b1].statuscolumn)
+    eq("", Window.winopt_store[b1].winhighlight)
+    assert.is_nil(Window.winopt_store[b1].stc)
+    assert.is_nil(Window.winopt_store[b1].winhl)
+    assert.is_nil(Window.winopt_store[b1].winfixwidth)
+    -- `file.winopts` stores canonical keys without duplicate aliases.
+    eq("USE_WINOPTS_SC", win.file.winopts.statuscolumn)
+    assert.is_nil(win.file.winopts.stc)
+    eq("Normal:Comment", win.file.winopts.winhighlight)
+    assert.is_nil(win.file.winopts.winhl)
+    assert.is_true(Window._winopt_meta[b1].views[view])
+    assert.is_true(Window._winopt_meta[b1].dirty)
+    assert.is_true(view._tracked_local_bufs[b1])
+
+    Window.mark_view_active_bufs_dirty(view)
+    vim.cmd("tabclose")
+    Window.on_view_close(view)
+
+    assert.is_nil(Window.winopt_store[b1])
+    assert.is_nil(Window._winopt_meta[b1])
+
+    api.nvim_set_current_win(home_winid)
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+    eq("USER_SC", vim.wo[home_winid].statuscolumn)
+    eq("", vim.wo[home_winid].winhighlight)
+  end)
+
+  it("Window:use_winopts registers diff-fold tracking via short fold aliases", function()
+    local b1, path1 = make_temp_file_buf()
+
+    vim.cmd("tabnew")
+    local diff_winid = api.nvim_get_current_win()
+    vim.cmd("edit " .. vim.fn.fnameescape(path1))
+
+    local win = Window({ id = diff_winid })
+    win:set_file(make_local_file(b1, path1))
+    register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+    -- Short aliases `fdm` / `fde` must still gate `set_diff_fold` so a
+    -- caller re-enabling diff folding registers in `diff_fold_wins`.
+    win:use_winopts({ diff = true, fdm = "diff" })
+    eq(diff_winid, win._diff_fold_winid)
+
+    -- Flipping `fdm` away from `diff` (via short alias) clears tracking.
+    win:use_winopts({ fdm = "marker" })
+    assert.is_nil(win._diff_fold_winid)
+
+    vim.cmd("tabclose")
+  end)
+
+  it(
+    "Window.merge_winopts preserves layout override precedence across winhl/winhighlight aliases",
+    function()
+      local b1, path1 = make_temp_file_buf()
+
+      vim.cmd("tabnew")
+      local diff_winid = api.nvim_get_current_win()
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+
+      local win = Window({ id = diff_winid })
+      local file = make_local_file(b1, path1)
+      win:set_file(file)
+      local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+      -- `use_winopts` with only window-only options must not allocate an empty
+      -- `winopt_store` entry.
+      win:use_winopts({ winfixwidth = true })
+      assert.is_nil(Window.winopt_store[b1])
+
+      -- `use_winopts` with `file.winopts == nil` initializes `file.winopts` and
+      -- stores canonical `winhighlight`.
+      file.winopts = nil
+      win:use_winopts({ winhl = "Normal:Comment" })
+      eq("Normal:Comment", file.winopts.winhighlight)
+      assert.is_nil(file.winopts.winhl)
+
+      -- Merging `StandardView` layout overrides (which use `winhl` for
+      -- `enhanced_diff_hl`) replaces canonical `winhighlight` cleanly with no
+      -- duplicate alias key.
+      local enhanced = {
+        "DiffAdd:DiffviewDiffAddAsDelete",
+        "DiffDelete:DiffviewDiffDeleteDim",
+        opt = { method = "prepend" },
+      }
+      file.winopts = Window.merge_winopts(file.winopts, { winhl = enhanced })
+      assert.is_nil(file.winopts.winhl)
+      assert.same(enhanced, file.winopts.winhighlight)
+
+      setlocal(diff_winid, "winhighlight", "")
+      win:apply_file_winopts()
+      assert.is_truthy(
+        vim.wo[diff_winid].winhighlight:find("DiffAdd:DiffviewDiffAddAsDelete", 1, true)
+      )
+      assert.is_nil(vim.wo[diff_winid].winhighlight:find("Normal:Comment", 1, true))
+
+      Window.mark_view_active_bufs_dirty(view)
+      vim.cmd("tabclose")
+      Window.on_view_close(view)
+    end
+  )
+
+  it(
+    "restores hook-mutated options when diff_buf_win_enter synchronously switches buffers",
+    helpers.async_test(function()
+      local home_winid = api.nvim_get_current_win()
+      local b1, path1 = make_temp_file_buf()
+      local _, path2 = make_temp_file_buf()
+
+      config.setup({
+        hooks = {
+          diff_buf_win_enter = function(_, winid)
+            setlocal(winid, "diff", false)
+            vim.wo[winid][0].statuscolumn = "HOOK_SC"
+            vim.cmd("edit " .. vim.fn.fnameescape(path2))
+          end,
+        },
+      })
+
+      vim.cmd("tabnew")
+      local diff_winid = api.nvim_get_current_win()
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      setlocal(diff_winid, "statuscolumn", "USER_SC")
+
+      local win = Window({ id = diff_winid })
+      win.parent = {
+        name = "diff2_horizontal",
+        windows = { win },
+        instanceof = function()
+          return false
+        end,
+      }
+      win:set_file(make_local_file(b1, path1))
+      local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+      async.await(win:open_file())
+
+      -- Baseline was captured before the synchronous buffer swap and repaired
+      -- immediately on leave.
+      eq("USER_SC", Window.winopt_store[b1].statuscolumn)
+
+      vim.cmd("tabclose")
+      Window.on_view_close(view)
+      assert.is_nil(Window.winopt_store[b1])
+
+      api.nvim_set_current_win(home_winid)
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      eq("USER_SC", vim.wo[home_winid].statuscolumn)
+    end)
+  )
+
+  it(
+    "restores hook-mutated options when diff_buf_win_enter switches buffers under noautocmd",
+    helpers.async_test(function()
+      local home_winid = api.nvim_get_current_win()
+      local b1, path1 = make_temp_file_buf()
+      local _, path2 = make_temp_file_buf()
+
+      config.setup({
+        hooks = {
+          diff_buf_win_enter = function(_, winid)
+            setlocal(winid, "diff", false)
+            vim.wo[winid][0].statuscolumn = "HOOK_NOAU_SC"
+            vim.cmd("noautocmd edit " .. vim.fn.fnameescape(path2))
+          end,
+        },
+      })
+
+      vim.cmd("tabnew")
+      local diff_winid = api.nvim_get_current_win()
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      setlocal(diff_winid, "statuscolumn", "USER_SC")
+
+      local win = Window({ id = diff_winid })
+      win.parent = {
+        name = "diff2_horizontal",
+        windows = { win },
+        instanceof = function()
+          return false
+        end,
+      }
+      win:set_file(make_local_file(b1, path1))
+      local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+      async.await(win:open_file())
+
+      -- Only mutated options are recorded; untouched options stay nil so
+      -- global defaults still propagate outside Diffview.
+      eq("USER_SC", Window.winopt_store[b1].statuscolumn)
+      assert.is_nil(Window.winopt_store[b1].number)
+      assert.is_nil(Window.winopt_store[b1].signcolumn)
+
+      vim.cmd("tabclose")
+      Window.on_view_close(view)
+
+      api.nvim_set_current_win(home_winid)
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      eq("USER_SC", vim.wo[home_winid].statuscolumn)
+    end)
+  )
+
+  it(
+    "restores hook-mutated options after leave, return, further mutation, and noautocmd leave",
+    helpers.async_test(function()
+      local home_winid = api.nvim_get_current_win()
+      local b1, path1 = make_temp_file_buf()
+      local _, path2 = make_temp_file_buf()
+
+      config.setup({
+        hooks = {
+          diff_buf_win_enter = function(_, winid)
+            setlocal(winid, "diff", false)
+            vim.wo[winid][0].statuscolumn = "HOOK_SC"
+            vim.cmd("edit " .. vim.fn.fnameescape(path2))
+            -- Return to `b1`, mutate another option, then leave silently.
+            vim.cmd("edit " .. vim.fn.fnameescape(path1))
+            vim.opt_local.number = false
+            vim.cmd("noautocmd edit " .. vim.fn.fnameescape(path2))
+          end,
+        },
+      })
+
+      vim.cmd("tabnew")
+      local diff_winid = api.nvim_get_current_win()
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      setlocal(diff_winid, "statuscolumn", "USER_SC")
+
+      local win = Window({ id = diff_winid })
+      win.parent = {
+        name = "diff2_horizontal",
+        windows = { win },
+        instanceof = function()
+          return false
+        end,
+      }
+      win:set_file(make_local_file(b1, path1))
+      local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+      async.await(win:open_file())
+
+      eq("USER_SC", Window.winopt_store[b1].statuscolumn)
+      assert.is_true(Window.winopt_store[b1].number)
+      assert.is_nil(Window.winopt_store[b1].signcolumn)
+
+      vim.cmd("tabclose")
+      Window.on_view_close(view)
+
+      api.nvim_set_current_win(home_winid)
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      eq("USER_SC", vim.wo[home_winid].statuscolumn)
+      assert.is_true(vim.wo[home_winid].number)
+    end)
+  )
+
+  it(
+    "restores hook-mutated options when diff_buf_win_enter closes the diff window",
+    helpers.async_test(function()
+      local home_winid = api.nvim_get_current_win()
+      local b1, path1 = make_temp_file_buf()
+
+      config.setup({
+        hooks = {
+          diff_buf_win_enter = function(_, winid)
+            setlocal(winid, "diff", false)
+            vim.wo[winid][0].statuscolumn = "HOOK_CLOSE_SC"
+            api.nvim_win_close(winid, true)
+          end,
+        },
+      })
+
+      vim.cmd("tabnew")
+      vim.cmd("vsplit")
+      local diff_winid = api.nvim_get_current_win()
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      setlocal(diff_winid, "statuscolumn", "USER_SC")
+
+      local win = Window({ id = diff_winid })
+      win.parent = {
+        name = "diff2_horizontal",
+        windows = { win },
+        instanceof = function()
+          return false
+        end,
+      }
+      win:set_file(make_local_file(b1, path1))
+      local view = register_fake_view(api.nvim_get_current_tabpage(), { win })
+
+      async.await(win:open_file())
+      vim.wait(50, function()
+        return Window._winopt_meta[b1] and not Window._winopt_meta[b1].dirty
+      end)
+
+      eq("USER_SC", Window.winopt_store[b1].statuscolumn)
+
+      vim.cmd("tabclose")
+      Window.on_view_close(view)
+
+      api.nvim_set_current_win(home_winid)
+      vim.cmd("edit " .. vim.fn.fnameescape(path1))
+      eq("USER_SC", vim.wo[home_winid].statuscolumn)
+    end)
+  )
 end)
 
 -----------------------------------------------------------------------

@@ -52,6 +52,39 @@ Window._set_buf_warned = false
 -- Fold-related winopts skipped when `skip_fold` is set. See #299.
 local FOLD_OPTS = { foldmethod = true, foldexpr = true, foldenable = true, foldlevel = true }
 
+-- Window-local policy/computed options to exclude from `winopt_store`
+-- capture even though Neovim persists them in `b_wininfo`: `winfix*` are
+-- layout policies Diffview itself sets after `_save_winopts`, `previewwindow`
+-- is managed by `:pedit` and friends, and `scroll` is auto-sized from the
+-- window height. Capturing any of them would latch a Diffview or runtime
+-- value as the "user baseline" and leak it to unrelated reopens.
+local WIN_ONLY_OPTS = {
+  previewwindow = true,
+  scroll = true,
+  winfixbuf = true,
+  winfixheight = true,
+  winfixwidth = true,
+}
+
+-- Cached list of window-scoped options that Neovim persists in `b_wininfo`
+-- (`w_onebuf_opt`), populated from `nvim_get_all_options_info()` so it adapts
+-- to the running Neovim version.
+---@type string[]
+local TRACKABLE_WIN_OPTS = {}
+do
+  local ok, all_opts = pcall(api.nvim_get_all_options_info)
+  if ok and type(all_opts) == "table" then
+    for name, info in pairs(all_opts) do
+      if type(info) == "table" and info.scope == "win" and not WIN_ONLY_OPTS[name] then
+        TRACKABLE_WIN_OPTS[#TRACKABLE_WIN_OPTS + 1] = name
+      end
+    end
+  end
+  if #TRACKABLE_WIN_OPTS == 0 then
+    logger:warn("Failed to enumerate window-local options for hook capture.")
+  end
+end
+
 -- Neovim < 0.11's `win_free()` deletes any existing `wi_win == NULL` entry in
 -- `b_wininfo` whenever it clears `wi_win` for a closing window across all
 -- buffers, which can evict an earlier `writeback_baseline` entry and resurface
@@ -70,6 +103,11 @@ local internal_close = {}
 -- synchronously on `BufEnter` and via `vim.schedule` as a fallback.
 ---@type table<integer, integer>
 local pending_leave = {}
+-- Active pre-hook window-local option snapshots (`{ [winid] = ... }`) during
+-- `diff_buf_win_enter` so synchronous buffer swaps or closes inside a hook
+-- flush mutated baselines before `writeback_baseline` runs.
+---@type table<integer, { bufnr: integer, snapshot: table<string, any> }>
+local active_hook_snapshot = {}
 
 local LSP_FOLD_AUGROUP_NAME = "diffview.window.lsp_fold"
 local lsp_fold_augroup = api.nvim_create_augroup(LSP_FOLD_AUGROUP_NAME, { clear = true })
@@ -94,11 +132,18 @@ local buf_attach_in_flight = {}
 ---@type table<integer, boolean>
 local pending_manual_override = {}
 
+---Return the canonical full option name when `option` is window-scoped, or
+---`nil` otherwise. Resolving aliases (e.g., `winhl` to `winhighlight`) keeps
+---`Window.winopt_store` keys consistent across `File.winopts`,
+---`Window:use_winopts`, and hook capture.
 ---@param option string
----@return boolean
-local function is_win_option(option)
+---@return string?
+local function canonical_win_option(option)
   local ok, info = pcall(api.nvim_get_option_info2, option, {})
-  return ok and info ~= nil and info.scope == "win"
+  if ok and info ~= nil and info.scope == "win" then
+    return info.name
+  end
+  return nil
 end
 
 ---@param winid integer
@@ -106,6 +151,93 @@ end
 ---@return any
 local function get_win_local_opt(winid, option)
   return api.nvim_get_option_value(option, { scope = "local", win = winid })
+end
+
+---Snapshot all `b_wininfo`-persisted window-local options on `winid`.
+---@param winid integer
+---@return table<string, any>
+local function snapshot_win_local_opts(winid)
+  local snap = {}
+  for _, option in ipairs(TRACKABLE_WIN_OPTS) do
+    snap[option] = get_win_local_opt(winid, option)
+  end
+  return snap
+end
+
+---Diff `winid`'s current window-local options against `pre_hook_opts`,
+---recording any newly mutated option's pre-hook baseline in
+---`Window.winopt_store[bufnr]` and marking `bufnr` dirty.
+---@param winid integer
+---@param bufnr integer
+---@param pre_hook_opts table<string, any>
+---@return boolean changed
+local function capture_hook_winopts(winid, bufnr, pre_hook_opts)
+  local baseline = Window.winopt_store[bufnr]
+  if not baseline then
+    return false
+  end
+  local changed = false
+  for option, prev_val in pairs(pre_hook_opts) do
+    local cur_val = get_win_local_opt(winid, option)
+    if cur_val ~= prev_val then
+      changed = true
+      if baseline[option] == nil then
+        baseline[option] = prev_val
+      end
+    end
+  end
+  if changed then
+    Window.mark_buf_dirty(bufnr)
+  end
+  return changed
+end
+
+---Flush any in-flight `diff_buf_win_enter` pre-hook snapshot for
+---`(winid, bufnr)` before `winid` leaves `bufnr` or closes.
+---@param winid integer
+---@param bufnr integer
+---@return boolean matched
+local function capture_active_hook_for_win(winid, bufnr)
+  local active = active_hook_snapshot[winid]
+  if
+    active
+    and active.bufnr == bufnr
+    and api.nvim_win_is_valid(winid)
+    and api.nvim_win_get_buf(winid) == bufnr
+  then
+    capture_hook_winopts(winid, bufnr, active.snapshot)
+    return true
+  end
+  return false
+end
+
+---Ensure `Window.winopt_store[bufnr]` and `Window._winopt_meta[bufnr]` exist
+---and register the owning view (if any) so `Window.on_view_close` cleans them
+---up deterministically.
+---@param winid integer
+---@param bufnr integer
+---@return table<string, any> baseline
+local function ensure_winopt_tracking(winid, bufnr)
+  local baseline = Window.winopt_store[bufnr]
+  if not baseline then
+    baseline = {}
+    Window.winopt_store[bufnr] = baseline
+  end
+
+  local meta = Window._winopt_meta[bufnr]
+  if not meta then
+    meta = { views = {}, dirty = false }
+    Window._winopt_meta[bufnr] = meta
+  end
+
+  local view = lib.tabpage_to_view(api.nvim_win_get_tabpage(winid))
+  if view then
+    meta.views[view] = true
+    view._tracked_local_bufs = view._tracked_local_bufs or {}
+    view._tracked_local_bufs[bufnr] = true
+  end
+
+  return baseline
 end
 
 ---True when `winid` belongs to a live, non-closing view's active layout.
@@ -492,6 +624,9 @@ end
 ---@return boolean recovered
 local function swap_win_buf(winid, new_bufnr)
   local old_bufnr = api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) or nil
+  if old_bufnr then
+    capture_active_hook_for_win(winid, old_bufnr)
+  end
   internal_swap[winid] = true
   pending_leave[winid] = nil
   local call_ok, set_ok, set_err, recovered = pcall(utils.set_win_buf, winid, new_bufnr)
@@ -510,6 +645,9 @@ end
 ---@param winid integer
 local function swap_to_null_buf(winid)
   local old_bufnr = api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) or nil
+  if old_bufnr then
+    capture_active_hook_for_win(winid, old_bufnr)
+  end
   internal_swap[winid] = true
   pending_leave[winid] = nil
   local ok, err = pcall(File.load_null_buffer, winid)
@@ -520,6 +658,27 @@ local function swap_to_null_buf(winid)
   if old_bufnr and old_bufnr ~= File.NULL_FILE.bufnr and Window.winopt_store[old_bufnr] then
     writeback_baseline(old_bufnr, true)
   end
+end
+
+---Merge two winopt tables using canonical window option names so short aliases
+---and full names (e.g., `winhl` and `winhighlight`) do not coexist and collide
+---during `pairs()` iteration in `apply_file_winopts`.
+---@param base? table<string, any>
+---@param overrides? table<string, any>
+---@return table<string, any>
+function Window.merge_winopts(base, overrides)
+  local merged = {}
+  if base then
+    for k, v in pairs(base) do
+      merged[canonical_win_option(k) or k] = v
+    end
+  end
+  if overrides then
+    for k, v in pairs(overrides) do
+      merged[canonical_win_option(k) or k] = v
+    end
+  end
+  return merged
 end
 
 ---Mark `bufnr` as having Diffview window-local options applied so the next
@@ -544,6 +703,7 @@ function Window.mark_view_active_bufs_dirty(view)
   for _, win in ipairs(layout.windows) do
     if win:is_valid() then
       local bufnr = api.nvim_win_get_buf(win.id)
+      capture_active_hook_for_win(win.id, bufnr)
       local meta = Window._winopt_meta[bufnr]
       if meta then
         meta.dirty = true
@@ -613,7 +773,8 @@ do
         return
       end
       local winid = api.nvim_get_current_win()
-      if internal_swap[winid] or not is_live_diff_win(winid) then
+      local had_active_hook = capture_active_hook_for_win(winid, ev.buf)
+      if internal_swap[winid] or (not had_active_hook and not is_live_diff_win(winid)) then
         return
       end
       pending_leave[winid] = ev.buf
@@ -647,16 +808,17 @@ do
         clear_diff_fold_winid(closed)
         sync_lsp_fold_autocmd()
       end
-      if internal_close[closed] or not is_live_diff_win(closed) then
+      if not api.nvim_win_is_valid(closed) then
         return
       end
-      if not api.nvim_win_is_valid(closed) then
+      local bufnr = api.nvim_win_get_buf(closed)
+      local had_active_hook = capture_active_hook_for_win(closed, bufnr)
+      if internal_close[closed] or (not had_active_hook and not is_live_diff_win(closed)) then
         return
       end
       if WIN_FREE_EVICTS_NULL_WININFO then
         mark_view_tracked_bufs_dirty(lib.tabpage_to_view(api.nvim_win_get_tabpage(closed)))
       end
-      local bufnr = api.nvim_win_get_buf(closed)
       if not Window.winopt_store[bufnr] then
         return
       end
@@ -732,6 +894,7 @@ function Window:close(force)
   if self:is_valid() then
     local winid = self.id
     local old_bufnr = api.nvim_win_get_buf(winid)
+    capture_active_hook_for_win(winid, old_bufnr)
     local view = WIN_FREE_EVICTS_NULL_WININFO
         and lib.tabpage_to_view(api.nvim_win_get_tabpage(winid))
       or nil
@@ -968,17 +1131,11 @@ Window.open_file = async.void(function(self, is_cancelled)
 
   self.emitter:emit("post_open")
 
-  -- TODO: Consider offering a `Window` helper (or capturing extra local
-  -- window options) so arbitrary options set by user `diff_buf_win_enter`
-  -- hooks (e.g., `statuscolumn`) can also be saved and restored via
-  -- `winopt_store` instead of leaking into `b_wininfo`.
   local pre_hook_diff = self:is_valid() and get_win_local_opt(self.id, "diff") or nil
   local pre_hook_fm = self:is_valid() and get_win_local_opt(self.id, "foldmethod") or nil
   local pre_hook_fe = self:is_valid() and get_win_local_opt(self.id, "foldexpr") or nil
 
-  api.nvim_win_call(self.id, function()
-    DiffviewGlobal.emitter:emit("diff_buf_win_enter", self.file.bufnr, self.id, self:diff_buf_ctx())
-  end)
+  self:_emit_diff_buf_win_enter()
 
   -- Honour any `diff_buf_win_enter` hook that explicitly disabled diff mode or
   -- changed `'foldmethod'` away from `"diff"`, without mistaking an earlier
@@ -1005,6 +1162,80 @@ Window.open_file = async.void(function(self, is_cancelled)
   end
   ---@diagnostic enable: invisible
 end)
+
+---Emit `diff_buf_win_enter` (and any synchronous `diff_buf_read` / `User`
+---autocmds it triggers) while capturing arbitrary window-local option
+---mutations on `LOCAL` buffers into `Window.winopt_store` so they are
+---restored when the buffer leaves Diffview instead of leaking into `b_wininfo`.
+---@private
+function Window:_emit_diff_buf_win_enter()
+  local winid = self.id
+  local bufnr = self.file.bufnr
+  ---@type { bufnr: integer, snapshot: table<string, any> }?
+  local active
+  if
+    bufnr
+    and self:is_valid()
+    and self.file.rev.type == RevType.LOCAL
+    and not self:is_nulled()
+    and Window.winopt_store[bufnr] ~= nil
+  then
+    active = { bufnr = bufnr, snapshot = snapshot_win_local_opts(winid) }
+  end
+  local prev_active = active and active_hook_snapshot[winid] or nil
+  if active then
+    active_hook_snapshot[winid] = active
+  end
+
+  local ok, err = pcall(api.nvim_win_call, winid, function()
+    DiffviewGlobal.emitter:emit("diff_buf_win_enter", bufnr, winid, self:diff_buf_ctx())
+  end)
+
+  if active then
+    active_hook_snapshot[winid] = prev_active
+    local tracked_bufnr = active.bufnr
+    if api.nvim_win_is_valid(winid) and api.nvim_win_get_buf(winid) == tracked_bufnr then
+      capture_hook_winopts(winid, tracked_bufnr, active.snapshot)
+    else
+      -- The hook left `tracked_bufnr` or closed `winid` (including under
+      -- `:noautocmd` or after an earlier leave-and-return), so the live
+      -- `BufLeave` / `WinClosed` capture may have missed some mutations.
+      -- Read `tracked_bufnr`'s current `b_wininfo` via a short-lived
+      -- floating window (Neovim updates `b_wininfo` synchronously on
+      -- buffer switch and window close, including under `:noautocmd`)
+      -- and diff it against the pre-hook snapshot to record only options
+      -- the hook actually mutated.
+      if api.nvim_buf_is_loaded(tracked_bufnr) then
+        local baseline = Window.winopt_store[tracked_bufnr]
+        if baseline then
+          pcall(utils.no_win_event_call, function()
+            local tmp = utils.temp_win(tracked_bufnr)
+            local changed = false
+            for option, prev_val in pairs(active.snapshot) do
+              if get_win_local_opt(tmp, option) ~= prev_val then
+                changed = true
+                if baseline[option] == nil then
+                  baseline[option] = prev_val
+                end
+              end
+            end
+            if changed then
+              Window.mark_buf_dirty(tracked_bufnr)
+            end
+            if api.nvim_win_is_valid(tmp) then
+              api.nvim_win_close(tmp, true)
+            end
+          end)
+        end
+      end
+      writeback_baseline(tracked_bufnr, true)
+    end
+  end
+
+  if not ok then
+    error(err, 0)
+  end
+end
 
 ---@return boolean
 function Window:show_winbar_info()
@@ -1088,20 +1319,18 @@ function Window:_save_winopts(opt)
   local bufnr = assert(self.file.bufnr)
   local skip_fold = opt and opt.skip_fold or false
 
-  local baseline = Window.winopt_store[bufnr]
-  if not baseline then
-    baseline = {}
-    Window.winopt_store[bufnr] = baseline
-  end
+  local baseline = ensure_winopt_tracking(self.id, bufnr)
 
   if self.file.winopts then
     for option in pairs(self.file.winopts) do
+      local canon = canonical_win_option(option)
       if
-        baseline[option] == nil
-        and is_win_option(option)
-        and not (skip_fold and FOLD_OPTS[option])
+        canon
+        and not WIN_ONLY_OPTS[canon]
+        and baseline[canon] == nil
+        and not (skip_fold and FOLD_OPTS[canon])
       then
-        baseline[option] = get_win_local_opt(self.id, option)
+        baseline[canon] = get_win_local_opt(self.id, canon)
       end
     end
   end
@@ -1114,19 +1343,6 @@ function Window:_save_winopts(opt)
   end
   if baseline.winbar == nil then
     baseline.winbar = get_win_local_opt(self.id, "winbar")
-  end
-
-  local meta = Window._winopt_meta[bufnr]
-  if not meta then
-    meta = { views = {}, dirty = false }
-    Window._winopt_meta[bufnr] = meta
-  end
-
-  local view = lib.tabpage_to_view(api.nvim_win_get_tabpage(self.id))
-  if view then
-    meta.views[view] = true
-    view._tracked_local_bufs = view._tracked_local_bufs or {}
-    view._tracked_local_bufs[bufnr] = true
   end
 end
 
@@ -1148,7 +1364,8 @@ function Window:apply_file_winopts(opt)
   local skip_fold = opt and opt.skip_fold or false
   local filtered = {}
   for k, v in pairs(self.file.winopts) do
-    if is_win_option(k) and not (skip_fold and FOLD_OPTS[k]) then
+    local canon = canonical_win_option(k)
+    if canon and not (skip_fold and FOLD_OPTS[canon]) then
       filtered[k] = v
     end
   end
@@ -1179,14 +1396,15 @@ function Window:apply_null_winopts()
     utils.set_local(self.id, File.NULL_FILE.winopts)
   end
 
-  local file_winhl = utils.tbl_access(self, "file.winopts.winhl")
+  local file_winhl = utils.tbl_access(self, "file.winopts.winhighlight")
+    or utils.tbl_access(self, "file.winopts.winhl")
   if file_winhl then
     utils.set_local(self.id, { winhl = file_winhl })
   end
 end
 
----Use the given map of local options. These options are saved and restored
----when the buffer leaves Diffview.
+---Use the given map of local options. On `LOCAL` buffers, `b_wininfo`-persisted
+---options are saved and restored when the buffer leaves Diffview.
 ---@param opts WindowOptions
 function Window:use_winopts(opts)
   if not self:is_file_open() then
@@ -1194,25 +1412,55 @@ function Window:use_winopts(opts)
     return
   end
 
-  local bufnr = self.file.bufnr
-  local opt_store = utils.tbl_ensure(Window.winopt_store, { bufnr })
+  local bufnr = assert(self.file.bufnr)
+  local track = self.file.rev.type == RevType.LOCAL and not self:is_nulled()
+  local baseline
+  local tracked_changed = false
+  local diff_fold_changed = false
+  self.file.winopts = self.file.winopts or {}
+
+  -- When called from inside a `diff_buf_win_enter` hook that first wrote
+  -- some options directly, flush the in-flight hook snapshot so direct
+  -- writes contribute their pre-hook baselines instead of the mutated
+  -- current values being latched as baselines below.
+  if track then
+    capture_active_hook_for_win(self.id, bufnr)
+  end
 
   api.nvim_win_call(self.id, function()
     for option, v in pairs(opts) do
-      if is_win_option(option) then
-        if opt_store[option] == nil then
-          opt_store[option] = get_win_local_opt(self.id, option)
+      local canon = canonical_win_option(option)
+      if canon then
+        if canon == "diff" or canon == "foldmethod" or canon == "foldexpr" then
+          diff_fold_changed = true
         end
 
-        self.file.winopts[option] = v
-        utils.set_local(self.id, { [option] = v })
+        if track and not WIN_ONLY_OPTS[canon] then
+          if not baseline then
+            baseline = ensure_winopt_tracking(self.id, bufnr)
+          end
+          if baseline[canon] == nil then
+            baseline[canon] = get_win_local_opt(self.id, canon)
+          end
+          tracked_changed = true
+        end
+
+        for existing in pairs(self.file.winopts) do
+          if existing ~= canon and canonical_win_option(existing) == canon then
+            self.file.winopts[existing] = nil
+          end
+        end
+        self.file.winopts[canon] = v
+        utils.set_local(self.id, { [canon] = v })
       end
     end
   end)
 
-  Window.mark_buf_dirty(bufnr)
+  if tracked_changed then
+    Window.mark_buf_dirty(bufnr)
+  end
 
-  if opts.diff ~= nil or opts.foldmethod ~= nil or opts.foldexpr ~= nil then
+  if diff_fold_changed then
     if
       get_win_local_opt(self.id, "diff") and get_win_local_opt(self.id, "foldmethod") == "diff"
     then

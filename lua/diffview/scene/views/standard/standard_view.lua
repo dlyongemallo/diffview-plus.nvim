@@ -8,6 +8,7 @@ local Diff3 = lazy.access("diffview.scene.layouts.diff_3", "Diff3") ---@type Dif
 local Diff4 = lazy.access("diffview.scene.layouts.diff_4", "Diff4") ---@type Diff4|LazyModule
 local Panel = lazy.access("diffview.ui.panel", "Panel") ---@type Panel|LazyModule
 local View = lazy.access("diffview.scene.view", "View") ---@type View|LazyModule
+local Window = lazy.access("diffview.scene.window", "Window") ---@type Window|LazyModule
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local line_map = lazy.require("diffview.line_map") ---@module "diffview.line_map"
 local oop = lazy.require("diffview.oop") ---@module "diffview.oop"
@@ -625,7 +626,7 @@ StandardView.use_entry = async.void(function(self, entry, is_cancelled)
   for _, sym in ipairs({ "a", "b", "c", "d" }) do
     if entry.layout[sym] then
       entry.layout[sym].file.winopts =
-        vim.tbl_extend("force", entry.layout[sym].file.winopts, self.winopts[layout_key][sym] or {})
+        Window.merge_winopts(entry.layout[sym].file.winopts, self.winopts[layout_key][sym])
     end
   end
 
