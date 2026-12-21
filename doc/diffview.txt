@@ -1477,6 +1477,42 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
         to `width` take effect when a layout is created or reopened (e.g.,
         cycling layouts or toggling ribbons off and back on).
 
+        Highlight groups used: ~
+            By default, ribbon colours follow the add/change/delete
+            backgrounds as displayed in the adjacent diff panes (|hl-DiffAdd|
+            and |hl-DiffChange|, honouring per-window |'winhighlight'| remaps
+            so `enhanced_diff_hl` still drives the left-side delete colour).
+
+            To pin a ribbon colour independently of the line body, define
+            any of these groups:
+                • `DiffviewRibbonAdd`
+                • `DiffviewRibbonChange`
+                • `DiffviewRibbonDelete`
+
+            Each is read globally (|'winhighlight'| remaps do not apply) and
+            merges on top of the window-local fallback per channel: a
+            GUI-only override keeps the fallback `ctermbg` (so terminals
+            without |'termguicolors'| stay coloured), and a cterm-only
+            override keeps the fallback `bg` (so Unicode and Kitty ribbons
+            keep their GUI colour). An unset or empty group lets the
+            fallback carry both channels. Useful when a colourscheme follows
+            the two-intensity model (a pale |hl-DiffChange| line background
+            with a stronger |hl-DiffText| for changed fragments), where the
+            default ribbon otherwise reads as the pale line colour.
+
+            `DiffviewRibbonDelete` applies to every delete band regardless
+            of layout, so overrides take effect in 2-way (with or without
+            `enhanced_diff_hl`), 3-way, and 4-way views alike. When unset,
+            the fallback follows the left pane's |hl-DiffAdd| via
+            |'winhighlight'|, which keeps `enhanced_diff_hl`'s red
+            `DiffviewDiffAddAsDelete` on the left of a 2-way diff and
+            otherwise matches |hl-DiffAdd| so left-only bands read as the
+            add colour.
+
+            A colourscheme change clears highlight groups (|:hi-clear|), so
+            set overrides from a |ColorScheme| autocmd to keep them across
+            `:colorscheme`.
+
 view.file_history.pin_local                     *diffview-config-view.file_history.pin_local*
         Type: `boolean`, Default: `false`
 
