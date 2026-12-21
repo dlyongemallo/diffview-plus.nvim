@@ -1,5 +1,6 @@
 local assert = require("luassert")
 local async = require("diffview.async")
+local Job = require("plenary.job")
 
 local await, pawait = async.await, async.pawait
 
@@ -34,14 +35,37 @@ function M.async_test(test_func)
 end
 
 --- Run a system command synchronously and return the completed result.
+---
+--- Uses Plenary's `Job`, not `vim.system`: on nvim 0.10.x, `vim.system(...)`
+--- `wait()` can return a zero-exit result with empty `stdout`/`stderr` when
+--- the child wrote a small payload and exited quickly, because its exit
+--- callback force-closes the stdout/stderr pipes before libuv has delivered
+--- their buffered reads. Plenary waits for both pipes to close (EOF) before
+--- considering the job done, so its result captures the full output.
 ---@param cmd string[]
 ---@param cwd? string
 ---@param opts? { env?: table<string, string>, allow_nonzero?: boolean }
+---@return { code: integer, stdout: string, stderr: string }
 function M.system(cmd, cwd, opts)
   opts = opts or {}
-  local res = vim.system(cmd, { cwd = cwd, env = opts.env, text = true }):wait()
+  local env
+  if opts.env then
+    env = vim.tbl_extend("force", vim.fn.environ(), opts.env)
+  end
+  local job = Job:new({
+    command = cmd[1],
+    args = { select(2, unpack(cmd)) },
+    cwd = cwd,
+    env = env,
+  })
+  job:sync()
+  local res = {
+    code = job.code,
+    stdout = table.concat(job:result(), "\n"),
+    stderr = table.concat(job:stderr_result(), "\n"),
+  }
   if not opts.allow_nonzero then
-    assert.equals(0, res.code, (table.concat(cmd, " ") .. "\n" .. (res.stderr or "")))
+    assert.equals(0, res.code, (table.concat(cmd, " ") .. "\n" .. res.stderr))
   end
   return res
 end
@@ -94,6 +118,18 @@ function M.cleanup_repo(repo)
 end
 
 --- Close a view and its tabpage, then dispose of it.
+---
+--- Pumps the event loop briefly before disposing so any in-flight
+--- refresh on this view can settle: `DiffView:update_files` is
+--- `debounce.debounce_trailing(100, true, ...)`, so a refresh started
+--- by the test body can still be past its first `closing:check()`
+--- with a `git` subprocess running in diffview's own job when the test
+--- body returns. If the caller then runs `cleanup_repo`, the directory
+--- disappears under that git process; `diff_file_list` sees the
+--- non-zero exit and emits `utils.err("Failed to get git status for
+--- ...")`, which the next `it`'s `before_each` captures into its fresh
+--- `errors` list and mis-fails `assert.matches` on `errors[1]`. The
+--- 300 ms pump covers the trailing re-run window plus a `git` call.
 ---@param view any
 function M.close_view(view)
   if not view then
@@ -103,6 +139,8 @@ function M.close_view(view)
   if view.tabpage and vim.api.nvim_tabpage_is_valid(view.tabpage) then
     view:close()
   end
+
+  vim.wait(300)
 
   require("diffview.lib").dispose_view(view)
 end

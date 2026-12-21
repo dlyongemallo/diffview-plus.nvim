@@ -6,20 +6,61 @@ function M.root(root)
 end
 
 ---@param plugin string
-function M.load(plugin)
+---@param rev? string Commit SHA to pin to. When given, fetches only that
+---                   commit instead of cloning the default branch.
+function M.load(plugin, rev)
   local name = plugin:match(".*/(.*)")
   local package_root = M.root(".tests/site/pack/deps/start/")
-  if not vim.loop.fs_stat(package_root .. name) then
-    print("Installing " .. plugin)
-    vim.fn.mkdir(package_root, "p")
+  local target = package_root .. name
+  if vim.loop.fs_stat(target) then
+    return
+  end
+  print("Installing " .. plugin .. (rev and (" @ " .. rev) or ""))
+  vim.fn.mkdir(package_root, "p")
+  local url = "https://github.com/" .. plugin .. ".git"
+  if rev then
+    -- Mirror the pinned-fetch pattern used by the `.dev/lua/plenary`
+    -- target in the Makefile: init, add remote, fetch just the pinned
+    -- SHA, check it out.
+    vim.fn.system({ "git", "init", "-q", target })
+    vim.fn.system({ "git", "-C", target, "remote", "add", "origin", url })
     vim.fn.system({
       "git",
-      "clone",
+      "-C",
+      target,
+      "-c",
+      "advice.detachedHead=false",
+      "fetch",
       "--depth=1",
-      "https://github.com/" .. plugin .. ".git",
-      package_root .. "/" .. name,
+      "--filter=blob:none",
+      "origin",
+      rev,
     })
+    vim.fn.system({
+      "git",
+      "-C",
+      target,
+      "-c",
+      "advice.detachedHead=false",
+      "checkout",
+      "FETCH_HEAD",
+    })
+  else
+    vim.fn.system({ "git", "clone", "--depth=1", url, target })
   end
+end
+
+---Read the pinned plenary SHA from `scripts/plenary.rev`. The same file
+---is read by the Makefile so the LuaLS vendor and the test-time clone
+---stay in lockstep.
+local function plenary_rev()
+  local f = io.open(M.root("scripts/plenary.rev"), "r")
+  if not f then
+    return nil
+  end
+  local rev = f:read("*l")
+  f:close()
+  return rev and rev:match("^%s*(%S+)")
 end
 
 function M.setup()
@@ -34,7 +75,7 @@ function M.setup()
   vim.opt.shadafile = "NONE"
   vim.opt.runtimepath:append(M.root())
   vim.opt.packpath = { M.root(".tests/site") }
-  M.load("nvim-lua/plenary.nvim")
+  M.load("nvim-lua/plenary.nvim", plenary_rev())
   -- Give each parallel test worker its own `XDG_*` root inside Neovim's
   -- per-process temp dir (cleaned up automatically on exit) so workers
   -- cannot race on `mkdir` or clobber shared state/cache files.

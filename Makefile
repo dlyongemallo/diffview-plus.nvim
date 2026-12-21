@@ -116,7 +116,9 @@ dev: .dev/lua/nvim .dev/lua/plenary
 # sources on disk lets LuaLS resolve `assert.equals`, `assert.truthy`, etc.
 # Pinned to a specific commit so upstream changes cannot silently introduce
 # new diagnostics in the type-check job; bump intentionally when needed.
-PLENARY_REV := 74b06c6c75e4eeb3108ec01852001636d85a932b
+# The same SHA is read by `scripts/test_init.lua` to pin the test-time
+# clone, so LuaLS and the runtime runner always see identical sources.
+PLENARY_REV := $(shell cat scripts/plenary.rev)
 .dev/lua/plenary:
 	mkdir -p "$@"
 	cd "$@" && \
