@@ -204,7 +204,17 @@ describe("conflict_choose_side integration (git modify/delete)", function()
       assert.is_false(api.nvim_buf_is_valid(main_buf))
 
       -- Git index is resolved (`D  <file>`) and `git commit` succeeds.
-      eq("D  " .. file, helpers.run({ "git", "status", "--porcelain=v1", file }, repo))
+      -- Poll because `actions.conflict_choose_side` kicks off a trailing
+      -- `view:update_files` immediately after `accept_delete` returns; its
+      -- own git commands run concurrently with this one against the same
+      -- repo, and under CI load one `git status` snapshot can transiently
+      -- read empty even though the index is already staged for deletion.
+      assert.is_true(
+        vim.wait(3000, function()
+          return helpers.run({ "git", "status", "--porcelain=v1", file }, repo) == "D  " .. file
+        end),
+        "git status did not report a staged deletion within 3 s"
+      )
       helpers.run({ "git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "resolved" }, repo)
 
       -- View refreshes and clears `conflicting`.
@@ -343,7 +353,19 @@ describe("conflict_choose_side integration (git modify/delete)", function()
       await(actions.conflict_choose_side("theirs")())
 
       assert.is_nil(vim.uv.fs_lstat(abs))
-      eq("D  " .. file, helpers.run({ "git", "status", "--porcelain=v1", file }, repo))
+      -- The 100 ms trailing-debounced `update_files_impl` kicks off after
+      -- `accept_delete` returns and pumps git commands on the same repo
+      -- via `helpers.run`'s `vim.wait`; without a bounded wait, the first
+      -- snapshot can hit a window where one `git status` returns nothing
+      -- for the pathspec, even though the index is already staged
+      -- (reproduced on 0.10.4 before switching `helpers.system` off
+      -- `vim.system`, and still rare on 0.13.0 CI).
+      assert.is_true(
+        vim.wait(3000, function()
+          return helpers.run({ "git", "status", "--porcelain=v1", file }, repo) == "D  " .. file
+        end),
+        "git status did not report a staged deletion within 3 s"
+      )
       assert.is_true(vim.wait(3000, function()
         return #view.files.conflicting == 0
       end))
@@ -397,7 +419,13 @@ describe("conflict_choose_side integration (git modify/delete)", function()
 
       assert.is_false(prompted)
       assert.is_nil(vim.uv.fs_lstat(abs))
-      eq("D  " .. file, helpers.run({ "git", "status", "--porcelain=v1", file }, repo))
+      -- See the comment on the equivalent poll in the first `it` above.
+      assert.is_true(
+        vim.wait(3000, function()
+          return helpers.run({ "git", "status", "--porcelain=v1", file }, repo) == "D  " .. file
+        end),
+        "git status did not report a staged deletion within 3 s"
+      )
       assert.is_true(vim.wait(3000, function()
         return #view.files.conflicting == 0
       end))
