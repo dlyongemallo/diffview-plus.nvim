@@ -30,13 +30,11 @@ local function resolve_winhl_group(win, group)
   return group
 end
 
----Extract a colour specification from `group` as displayed in `win`.
----@param win integer
----@param group string
+---Extract a colour specification from `hl` (an `nvim_get_hl` table), preferring
+---`bg` / `ctermbg` over `fg` / `ctermfg`.
+---@param hl table?
 ---@return diffview.RibbonColor?
-local function window_hl_color(win, group)
-  local target = resolve_winhl_group(win, group)
-  local hl = api.nvim_get_hl(0, { name = target, link = false })
+local function hl_to_color(hl)
   if not hl then
     return nil
   end
@@ -54,17 +52,69 @@ local function window_hl_color(win, group)
   return { gui = gui, cterm = cterm }
 end
 
+---Extract a colour specification from `group` as displayed in `win`.
+---@param win integer
+---@param group string
+---@return diffview.RibbonColor?
+local function window_hl_color(win, group)
+  local target = resolve_winhl_group(win, group)
+  return hl_to_color(api.nvim_get_hl(0, { name = target, link = false }))
+end
+
+---Extract a colour specification from a globally defined highlight group,
+---bypassing any window-local `'winhighlight'` remaps.
+---@param group string
+---@return diffview.RibbonColor?
+local function global_hl_color(group)
+  return hl_to_color(api.nvim_get_hl(0, { name = group, link = false }))
+end
+
+---Merge `override` on top of `fallback`, independently per `gui` / `cterm`
+---channel so a GUI-only or cterm-only override keeps the other channel's
+---fallback colour instead of nulling it. Returns `nil` only when both inputs
+---are `nil`.
+---@param override? diffview.RibbonColor
+---@param fallback? diffview.RibbonColor
+---@return diffview.RibbonColor?
+local function merge_colors(override, fallback)
+  if not override then
+    return fallback
+  end
+  if not fallback then
+    return override
+  end
+  return {
+    gui = override.gui or fallback.gui,
+    cterm = override.cterm or fallback.cterm,
+  }
+end
+
 ---Resolve add/delete/change ribbon colours for one pair of windows.
+---
+---`DiffviewRibbonAdd` / `DiffviewRibbonChange` / `DiffviewRibbonDelete` act as
+---opt-in overrides: a colorscheme (or the user) can define any of them to pin
+---the ribbon colour independently of the line body. Each group is read
+---globally (`winhighlight` does not apply), and merges on top of the
+---window-local fallback per channel: a GUI-only or cterm-only override keeps
+---the opposite channel's fallback intact so terminals without
+---`'termguicolors'` still see a `ctermbg` and Kitty ribbons still see a
+---`gui` colour. An unset or empty group lets the fallback carry both
+---channels, so `enhanced_diff_hl` and per-window `winhighlight` remaps still
+---drive the ribbon colour out of the box.
 ---@param left_win integer
 ---@param right_win integer
 ---@return diffview.RibbonPalette
 local function resolve_palette(left_win, right_win)
-  -- Lines unique to either side use `DiffAdd` in that window; `enhanced_diff_hl`
-  -- remaps `DiffAdd` to `DiffviewDiffAddAsDelete` on the left of 2-way diffs.
   return {
-    delete = window_hl_color(left_win, "DiffAdd"),
-    add = window_hl_color(right_win, "DiffAdd"),
-    change = window_hl_color(right_win, "DiffChange"),
+    delete = merge_colors(
+      global_hl_color("DiffviewRibbonDelete"),
+      window_hl_color(left_win, "DiffAdd")
+    ),
+    add = merge_colors(global_hl_color("DiffviewRibbonAdd"), window_hl_color(right_win, "DiffAdd")),
+    change = merge_colors(
+      global_hl_color("DiffviewRibbonChange"),
+      window_hl_color(right_win, "DiffChange")
+    ),
   }
 end
 

@@ -1112,6 +1112,202 @@ describe("diffview.scene.connector_ribbons", function()
     end)
   end)
 
+  describe("ribbon override groups", function()
+    local override_groups = {
+      "DiffviewRibbonAdd",
+      "DiffviewRibbonChange",
+      "DiffviewRibbonDelete",
+    }
+
+    local function clear_overrides()
+      for _, name in ipairs(override_groups) do
+        api.nvim_set_hl(0, name, {})
+      end
+    end
+
+    before_each(clear_overrides)
+    after_each(clear_overrides)
+
+    it("falls back to window-local DiffAdd / DiffChange when unset", function()
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x11aa22, ctermbg = 2 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x2244aa, ctermbg = 4 })
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0x11aa22, pal.add.gui)
+      eq(2, pal.add.cterm)
+      eq(0x11aa22, pal.delete.gui)
+      eq(2, pal.delete.cterm)
+      eq(0x2244aa, pal.change.gui)
+      eq(4, pal.change.cterm)
+
+      close_tab(tab)
+    end)
+
+    it("uses DiffviewRibbonAdd / Change / Delete when they have a usable bg", function()
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x11aa22 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x2244aa })
+      api.nvim_set_hl(0, "DiffviewRibbonAdd", { bg = 0x33ff44, ctermbg = 10 })
+      api.nvim_set_hl(0, "DiffviewRibbonChange", { bg = 0x5588ff, ctermbg = 12 })
+      api.nvim_set_hl(0, "DiffviewRibbonDelete", { bg = 0xff5566, ctermbg = 9 })
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0x33ff44, pal.add.gui)
+      eq(10, pal.add.cterm)
+      eq(0x5588ff, pal.change.gui)
+      eq(12, pal.change.cterm)
+      eq(0xff5566, pal.delete.gui)
+      eq(9, pal.delete.cterm)
+
+      close_tab(tab)
+    end)
+
+    it("falls back to fg when the override has no bg", function()
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x2244aa })
+      api.nvim_set_hl(0, "DiffviewRibbonChange", { fg = 0xdeadbe, ctermfg = 7 })
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0xdeadbe, pal.change.gui)
+      eq(7, pal.change.cterm)
+
+      close_tab(tab)
+    end)
+
+    it("falls back when the override resolves to an empty group", function()
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x2244aa })
+      api.nvim_set_hl(0, "DiffviewRibbonChange", {})
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0x2244aa, pal.change.gui)
+
+      close_tab(tab)
+    end)
+
+    it("ignores winhighlight remaps on the override group", function()
+      -- The override is read globally, so a per-window remap of
+      -- `DiffviewRibbonAdd` must not affect ribbon resolution.
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x11aa22 })
+      api.nvim_set_hl(0, "DiffviewRibbonAdd", { bg = 0x33ff44 })
+      api.nvim_set_hl(0, "DiffviewTestAlt", { bg = 0xabcdef })
+      vim.wo[win_b].winhighlight = "DiffviewRibbonAdd:DiffviewTestAlt"
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0x33ff44, pal.add.gui)
+
+      close_tab(tab)
+    end)
+
+    it("merges GUI-only overrides with the fallback cterm channel", function()
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x11aa22, ctermbg = 2 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x2244aa, ctermbg = 4 })
+      api.nvim_set_hl(0, "DiffviewRibbonAdd", { bg = 0x33ff44 })
+      api.nvim_set_hl(0, "DiffviewRibbonChange", { bg = 0x5588ff })
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0x33ff44, pal.add.gui)
+      eq(2, pal.add.cterm)
+      eq(0x5588ff, pal.change.gui)
+      eq(4, pal.change.cterm)
+
+      close_tab(tab)
+    end)
+
+    it("merges cterm-only overrides with the fallback gui channel", function()
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x11aa22, ctermbg = 2 })
+      api.nvim_set_hl(0, "DiffChange", { bg = 0x2244aa, ctermbg = 4 })
+      api.nvim_set_hl(0, "DiffviewRibbonAdd", { ctermbg = 10 })
+      api.nvim_set_hl(0, "DiffviewRibbonChange", { ctermbg = 12 })
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0x11aa22, pal.add.gui)
+      eq(10, pal.add.cterm)
+      eq(0x2244aa, pal.change.gui)
+      eq(12, pal.change.cterm)
+
+      close_tab(tab)
+    end)
+
+    it("applies DiffviewRibbonDelete to delete bands under production winhighlight", function()
+      -- `vcs.File` installs `"DiffAdd:DiffviewDiffAdd"` on every real
+      -- Diffview pane; only `enhanced_diff_hl` additionally rewrites the
+      -- left pane of a 2-way diff to `"DiffAdd:DiffviewDiffAddAsDelete"`.
+      -- `DiffviewRibbonDelete` must still pin the delete band in 3-way and
+      -- 4-way layouts, and in 2-way with `enhanced_diff_hl` off, so a user
+      -- who sets it gets a consistent delete colour across every layout.
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffviewDiffAdd", { bg = 0x11aa22, ctermbg = 2 })
+      api.nvim_set_hl(0, "DiffviewRibbonAdd", { bg = 0x33ff44, ctermbg = 10 })
+      api.nvim_set_hl(0, "DiffviewRibbonDelete", { bg = 0xff5566, ctermbg = 9 })
+      vim.wo[win_a].winhighlight = "DiffAdd:DiffviewDiffAdd"
+      vim.wo[win_b].winhighlight = "DiffAdd:DiffviewDiffAdd"
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0xff5566, pal.delete.gui)
+      eq(9, pal.delete.cterm)
+      eq(0x33ff44, pal.add.gui)
+      eq(10, pal.add.cterm)
+
+      close_tab(tab)
+    end)
+
+    it("preserves enhanced_diff_hl delete colour when the override is unset", function()
+      -- `enhanced_diff_hl` relies on a left-window `winhighlight` that remaps
+      -- `DiffAdd` to `DiffviewDiffAddAsDelete`; the fallback must still honour
+      -- it when `DiffviewRibbonDelete` is not set.
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      api.nvim_set_hl(0, "DiffAdd", { bg = 0x11aa22 })
+      api.nvim_set_hl(0, "DiffviewDiffAddAsDelete", { bg = 0xcc2222 })
+      vim.wo[win_a].winhighlight = "DiffAdd:DiffviewDiffAddAsDelete"
+      vim.wo[win_b].winhighlight = ""
+
+      local pal = rt.resolve_palette(win_a, win_b)
+      eq(0xcc2222, pal.delete.gui)
+      eq(0x11aa22, pal.add.gui)
+
+      -- Setting the override pins the delete colour independently of the
+      -- left window's remap.
+      api.nvim_set_hl(0, "DiffviewRibbonDelete", { bg = 0x445566 })
+      pal = rt.resolve_palette(win_a, win_b)
+      eq(0x445566, pal.delete.gui)
+      eq(0x11aa22, pal.add.gui)
+
+      close_tab(tab)
+    end)
+  end)
+
   describe("layout integration", function()
     it("creates no divider windows when disabled (default)", function()
       local tab, pivot = open_scratch_tab()
