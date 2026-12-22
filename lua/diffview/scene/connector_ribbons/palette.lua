@@ -118,6 +118,88 @@ local function resolve_palette(left_win, right_win)
   }
 end
 
+---GUI underline-style keys read from `DiffviewRibbonGap`. Any other attribute
+---(including `bg`, `fg`, `sp`, `bold`, etc.) is ignored so themes cannot
+---accidentally repaint the gap through the style group.
+local GAP_STYLE_KEYS = {
+  "underline",
+  "underdouble",
+  "underdashed",
+  "underdotted",
+  "undercurl",
+}
+
+---Resolve underline style attributes for 0-line gap markers. Reads
+---`DiffviewRibbonGap` globally for the underline-style keys (`underline`,
+---`underdouble`, `underdashed`, `underdotted`, `undercurl`) on both the
+---GUI channel and the `cterm` map. Non-underline attributes are stripped
+---so themes cannot repaint the gap through the style group, including
+---the cterm mirror `nvim_set_hl` adds when `cterm` is omitted. GUI and
+---`cterm` fall back independently to `underdouble` + `underline` when
+---neither channel contains any underline-style key.
+---@return { gui: table, cterm: table }
+local function resolve_gap_style()
+  local hl = api.nvim_get_hl(0, { name = "DiffviewRibbonGap", link = false })
+  local gui, cterm
+  if hl then
+    local user_gui = {}
+    local has_gui_style = false
+    for _, key in ipairs(GAP_STYLE_KEYS) do
+      if hl[key] then
+        user_gui[key] = true
+        has_gui_style = true
+      end
+    end
+    if has_gui_style then
+      gui = user_gui
+    end
+    if type(hl.cterm) == "table" then
+      local user_cterm = {}
+      local has_cterm_style = false
+      for _, key in ipairs(GAP_STYLE_KEYS) do
+        if hl.cterm[key] then
+          user_cterm[key] = true
+          has_cterm_style = true
+        end
+      end
+      if has_cterm_style then
+        cterm = user_cterm
+      end
+    end
+  end
+  return {
+    gui = gui or { underdouble = true },
+    cterm = cterm or { underline = true },
+  }
+end
+
+---Encode a resolved gap style as a stable string, so cache keys invalidate
+---when any of its attributes change. Both channels are included even though
+---no two keys collide, to keep `g*`/`c*` origins visible in debug dumps.
+---@param style { gui: table, cterm: table }
+---@return string
+local function gap_style_token(style)
+  local parts = {}
+  for _, key in ipairs(GAP_STYLE_KEYS) do
+    if style.gui[key] then
+      parts[#parts + 1] = "g" .. key
+    end
+  end
+  for _, key in ipairs(GAP_STYLE_KEYS) do
+    if style.cterm[key] then
+      parts[#parts + 1] = "c" .. key
+    end
+  end
+  return table.concat(parts, "_")
+end
+
+---Convenience for callers that only need the token for the currently
+---resolved style (e.g., the gutter-render cache key in `connector_ribbons.lua`).
+---@return string
+local function current_gap_style_token()
+  return gap_style_token(resolve_gap_style())
+end
+
 ---@param c? diffview.RibbonColor
 ---@return string
 local function color_token(c)
@@ -165,12 +247,23 @@ local function get_gutter_hl_group(bg, gap)
   end
   local bg_tok = color_token(bg)
   local gap_tok = color_token(gap)
+  local style, style_tok
   local key = "gutter__" .. bg_tok .. "__gap__" .. gap_tok
+  if gap then
+    style = resolve_gap_style()
+    style_tok = gap_style_token(style)
+    key = key .. "__s__" .. style_tok
+  end
   local cached = hl_cache[key]
   if cached then
     return cached
   end
-  local name = "DiffviewRibbonGutter_" .. bg_tok .. (gap and ("_G_" .. gap_tok) or "")
+  -- The generated Neovim highlight group name must also carry `style_tok`
+  -- so that reverting to a previously used style (A -> B -> A) does not hit
+  -- a cached group whose spec was overwritten by style B.
+  local name = "DiffviewRibbonGutter_"
+    .. bg_tok
+    .. (gap and ("_G_" .. gap_tok .. "_S_" .. style_tok) or "")
   local spec = {}
   if bg then
     if bg.gui ~= nil then
@@ -181,8 +274,10 @@ local function get_gutter_hl_group(bg, gap)
     end
   end
   if gap then
-    spec.underdouble = true
-    spec.cterm = { underline = true }
+    for style_key, val in pairs(style.gui) do
+      spec[style_key] = val
+    end
+    spec.cterm = style.cterm
     if gap.gui ~= nil then
       spec.sp = gap.gui
     end
@@ -201,16 +296,21 @@ local function get_gap_line_hl_group(gap)
     return nil
   end
   local token = color_token(gap)
-  local key = "gapline__" .. token
+  local style = resolve_gap_style()
+  local style_tok = gap_style_token(style)
+  local key = "gapline__" .. token .. "__s__" .. style_tok
   local cached = hl_cache[key]
   if cached then
     return cached
   end
-  local name = "DiffviewRibbonGap_" .. token
-  local spec = {
-    underdouble = true,
-    cterm = { underline = true },
-  }
+  -- The generated Neovim highlight group name must also carry `style_tok`
+  -- so that reverting to a previously used style (A -> B -> A) does not hit
+  -- a cached group whose spec was overwritten by style B.
+  local name = "DiffviewRibbonGap_" .. token .. "_S_" .. style_tok
+  local spec = { cterm = style.cterm }
+  for style_key, val in pairs(style.gui) do
+    spec[style_key] = val
+  end
   if gap.gui ~= nil then
     spec.sp = gap.gui
   end
@@ -286,6 +386,8 @@ end
 M.resolve_winhl_group = resolve_winhl_group
 M.window_hl_color = window_hl_color
 M.resolve_palette = resolve_palette
+M.resolve_gap_style = resolve_gap_style
+M.current_gap_style_token = current_gap_style_token
 M.color_token = color_token
 M.get_hl_group = get_hl_group
 M.get_gutter_hl_group = get_gutter_hl_group

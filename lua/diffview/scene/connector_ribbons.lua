@@ -105,6 +105,7 @@ local color_token = palette.color_token
 local get_hl_group = palette.get_hl_group
 local get_gutter_hl_group = palette.get_gutter_hl_group
 local get_gap_line_hl_group = palette.get_gap_line_hl_group
+local current_gap_style_token = palette.current_gap_style_token
 local resolve_separator_gui_color = palette.resolve_separator_gui_color
 local get_winbar_sep_hl_group = palette.get_winbar_sep_hl_group
 
@@ -1677,6 +1678,11 @@ function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
     end
   end
 
+  -- Fold the current `DiffviewRibbonGap` style into the per-window cache key so
+  -- runtime changes to the style group invalidate the render cache alongside
+  -- buffer and colour changes (the palette-level cache also keys on it).
+  local gap_style_tok = current_gap_style_token()
+
   -- Write gutter tints and wrapped-aware gap underlines independently for each
   -- per-window namespace, and merged per buffer on `_gutter_ns` (which only
   -- sees multi-window buffers when window scoping is unavailable).
@@ -1706,6 +1712,7 @@ function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
           tostring(ns),
           tostring(buf),
           tostring(api.nvim_buf_get_changedtick(buf)),
+          gap_style_tok,
         }
         for _, lnum in ipairs(lnums) do
           local m = marks[lnum]
@@ -1813,6 +1820,7 @@ function ConnectorRibbons:_render_gutter(hunks_per_slot, slot_palettes)
       tostring(self._gutter_ns),
       tostring(buf),
       tostring(api.nvim_buf_get_changedtick(buf)),
+      gap_style_tok,
     }
     for _, lnum in ipairs(lnums) do
       local m = marks[lnum]
@@ -2017,6 +2025,7 @@ M._test = {
   compute_hunks_from_lines = compute_hunks_from_lines,
   resolve_winhl_group = resolve_winhl_group,
   resolve_palette = resolve_palette,
+  resolve_gap_style = palette.resolve_gap_style,
   measure_viewport = measure_viewport,
   compute_ribbons = compute_ribbons,
   sextant_char = sextant_char,

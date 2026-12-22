@@ -1308,6 +1308,191 @@ describe("diffview.scene.connector_ribbons", function()
     end)
   end)
 
+  describe("gap style override", function()
+    local function clear_gap_style()
+      api.nvim_set_hl(0, "DiffviewRibbonGap", {})
+    end
+
+    before_each(clear_gap_style)
+    after_each(clear_gap_style)
+
+    it("defaults to underdouble GUI + cterm underline when unset", function()
+      local style = rt.resolve_gap_style()
+      assert.is_true(style.gui.underdouble)
+      eq(nil, style.gui.underline)
+      eq(nil, style.gui.underdashed)
+      eq(nil, style.gui.underdotted)
+      eq(nil, style.gui.undercurl)
+      assert.is_true(style.cterm.underline)
+    end)
+
+    it("honours a GUI underline style on DiffviewRibbonGap", function()
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { underline = true })
+      local style = rt.resolve_gap_style()
+      assert.is_true(style.gui.underline)
+      eq(nil, style.gui.underdouble)
+      assert.is_true(style.cterm.underline)
+    end)
+
+    it("honours all five underline-style keys", function()
+      for _, key in ipairs({ "underline", "underdouble", "underdashed", "underdotted", "undercurl" }) do
+        api.nvim_set_hl(0, "DiffviewRibbonGap", { [key] = true })
+        local style = rt.resolve_gap_style()
+        assert.is_true(style.gui[key])
+      end
+    end)
+
+    it("ignores non-style attributes (bg, fg, sp, bold) on both channels", function()
+      -- `nvim_set_hl` mirrors GUI attributes into `cterm` when `cterm` is
+      -- omitted, so verify that leaked non-underline keys do not leak onto
+      -- either returned channel and neither channel's default is dropped.
+      api.nvim_set_hl(0, "DiffviewRibbonGap", {
+        bg = 0x112233,
+        fg = 0xaabbcc,
+        sp = 0xddeeff,
+        bold = true,
+        italic = true,
+      })
+      local style = rt.resolve_gap_style()
+      assert.is_true(style.gui.underdouble)
+      eq(nil, style.gui.bg)
+      eq(nil, style.gui.fg)
+      eq(nil, style.gui.sp)
+      eq(nil, style.gui.bold)
+      eq(nil, style.gui.italic)
+      assert.is_true(style.cterm.underline)
+      eq(nil, style.cterm.bold)
+      eq(nil, style.cterm.italic)
+    end)
+
+    it("merges GUI-only overrides with the default cterm channel", function()
+      -- Use `underdashed` so the `cterm` mirror cannot coincidentally match
+      -- the default `underline`; the cterm channel must still fall back.
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { underdashed = true, cterm = {} })
+      local style = rt.resolve_gap_style()
+      assert.is_true(style.gui.underdashed)
+      eq(nil, style.gui.underdouble)
+      assert.is_true(style.cterm.underline)
+      eq(nil, style.cterm.underdashed)
+    end)
+
+    it("merges cterm-only overrides with the default GUI channel", function()
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { cterm = { undercurl = true } })
+      local style = rt.resolve_gap_style()
+      -- GUI stays at default underdouble.
+      assert.is_true(style.gui.underdouble)
+      assert.is_true(style.cterm.undercurl)
+      eq(nil, style.cterm.underline)
+    end)
+
+    it("falls back to defaults when the group is empty", function()
+      api.nvim_set_hl(0, "DiffviewRibbonGap", {})
+      local style = rt.resolve_gap_style()
+      assert.is_true(style.gui.underdouble)
+      assert.is_true(style.cterm.underline)
+    end)
+
+    it("produces a DiffviewRibbonGap_ group reflecting the chosen style", function()
+      rt.clear_hl_cache()
+      api.nvim_set_hl(0, "DiffviewRibbonGap", {
+        underline = true,
+        cterm = { undercurl = true },
+      })
+      local palette = require("diffview.scene.connector_ribbons.palette")
+      local name = palette.get_gap_line_hl_group({ gui = 0x1f3a1f })
+      assert.is_not_nil(name)
+      local hl = api.nvim_get_hl(0, { name = name })
+      assert.is_true(hl.underline)
+      eq(nil, hl.underdouble)
+      eq(0x1f3a1f, hl.sp)
+      assert.is_true(hl.cterm.undercurl)
+      rt.clear_hl_cache()
+    end)
+
+    it("combines a custom gap style with gutter bg tint in a single group", function()
+      rt.clear_hl_cache()
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { undercurl = true })
+      local palette = require("diffview.scene.connector_ribbons.palette")
+      local name = palette.get_gutter_hl_group({ gui = 0x2244aa, cterm = 4 }, { gui = 0x1f3a1f })
+      assert.is_not_nil(name)
+      local hl = api.nvim_get_hl(0, { name = name })
+      eq(0x2244aa, hl.bg)
+      eq(4, hl.ctermbg)
+      assert.is_true(hl.undercurl)
+      eq(nil, hl.underdouble)
+      eq(0x1f3a1f, hl.sp)
+      rt.clear_hl_cache()
+    end)
+
+    it("refreshes the cached DiffviewRibbonGap_ group when the style changes", function()
+      -- Changing `DiffviewRibbonGap` between calls (without clearing the
+      -- palette cache) must produce a group whose spec reflects the new
+      -- style, so runtime `:hi DiffviewRibbonGap ...` updates take effect.
+      rt.clear_hl_cache()
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { underline = true })
+      local palette = require("diffview.scene.connector_ribbons.palette")
+      local name1 = palette.get_gap_line_hl_group({ gui = 0x1f3a1f })
+      local hl1 = api.nvim_get_hl(0, { name = name1 })
+      assert.is_true(hl1.underline)
+      eq(nil, hl1.underdouble)
+
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { undercurl = true })
+      local name2 = palette.get_gap_line_hl_group({ gui = 0x1f3a1f })
+      local hl2 = api.nvim_get_hl(0, { name = name2 })
+      assert.is_true(hl2.undercurl)
+      eq(nil, hl2.underline)
+      rt.clear_hl_cache()
+    end)
+
+    it("recovers correctly on A -> B -> A gap-style transitions", function()
+      -- Reverting to a previously used style must re-apply that style's
+      -- attributes rather than returning a cached group name whose spec
+      -- was overwritten in place by the intermediate style.
+      rt.clear_hl_cache()
+      local palette = require("diffview.scene.connector_ribbons.palette")
+      local gap = { gui = 0x1f3a1f }
+
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { underline = true })
+      local name_a1 = palette.get_gap_line_hl_group(gap)
+      local hl_a1 = api.nvim_get_hl(0, { name = name_a1 })
+      assert.is_true(hl_a1.underline)
+      eq(nil, hl_a1.undercurl)
+
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { undercurl = true })
+      local name_b = palette.get_gap_line_hl_group(gap)
+      local hl_b = api.nvim_get_hl(0, { name = name_b })
+      assert.is_true(hl_b.undercurl)
+      eq(nil, hl_b.underline)
+
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { underline = true })
+      local name_a2 = palette.get_gap_line_hl_group(gap)
+      local hl_a2 = api.nvim_get_hl(0, { name = name_a2 })
+      assert.is_true(hl_a2.underline)
+      eq(nil, hl_a2.undercurl)
+
+      -- Same check for the combined gutter+gap group.
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { underline = true })
+      local gut_a1 = palette.get_gutter_hl_group({ gui = 0x2244aa, cterm = 4 }, gap)
+      local gutter_hl_a1 = api.nvim_get_hl(0, { name = gut_a1 })
+      assert.is_true(gutter_hl_a1.underline)
+      eq(nil, gutter_hl_a1.undercurl)
+
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { undercurl = true })
+      local gut_b = palette.get_gutter_hl_group({ gui = 0x2244aa, cterm = 4 }, gap)
+      local gutter_hl_b = api.nvim_get_hl(0, { name = gut_b })
+      assert.is_true(gutter_hl_b.undercurl)
+      eq(nil, gutter_hl_b.underline)
+
+      api.nvim_set_hl(0, "DiffviewRibbonGap", { underline = true })
+      local gut_a2 = palette.get_gutter_hl_group({ gui = 0x2244aa, cterm = 4 }, gap)
+      local gutter_hl_a2 = api.nvim_get_hl(0, { name = gut_a2 })
+      assert.is_true(gutter_hl_a2.underline)
+      eq(nil, gutter_hl_a2.undercurl)
+
+      rt.clear_hl_cache()
+    end)
+  end)
+
   describe("layout integration", function()
     it("creates no divider windows when disabled (default)", function()
       local tab, pivot = open_scratch_tab()
