@@ -431,45 +431,82 @@ describe("diffview.scene.connector_ribbons_kitty", function()
   end)
 
   describe("cell pixel metrics", function()
-    it("follows override -> cached -> ioctl -> fallback precedence and clamps bounds", function()
-      -- Fallback when ioctl reports nothing.
-      local fb = kitty.get_cell_px({
-        ioctl_fn = function()
-          return nil, nil
-        end,
-      })
-      eq(kitty.DEFAULT_CELL_W, fb.width)
-      eq(kitty.DEFAULT_CELL_H, fb.height)
-      eq("fallback", fb.source)
+    it(
+      "follows override -> cached -> ioctl -> fallback precedence and rejects out-of-range values",
+      function()
+        -- Fallback when ioctl reports nothing.
+        local fb = kitty.get_cell_px({
+          ioctl_fn = function()
+            return nil, nil
+          end,
+        })
+        eq(kitty.DEFAULT_CELL_W, fb.width)
+        eq(kitty.DEFAULT_CELL_H, fb.height)
+        eq("fallback", fb.source)
 
-      -- Ioctl value is cached until invalidated.
-      local calls = 0
-      local ioctl_mock = function()
-        calls = calls + 1
-        return 12, 26
+        -- Ioctl value is cached until invalidated.
+        local calls = 0
+        local ioctl_mock = function()
+          calls = calls + 1
+          return 12, 26
+        end
+        local m1 = kitty.get_cell_px({ ioctl_fn = ioctl_mock })
+        eq(12, m1.width)
+        eq(26, m1.height)
+        eq("ioctl", m1.source)
+        eq(1, calls)
+
+        local m2 = kitty.get_cell_px({ ioctl_fn = ioctl_mock })
+        eq(12, m2.width)
+        eq(1, calls)
+
+        -- Out-of-range override is rejected (not clamped) and falls through to
+        -- the next source so the renderer never draws with a wrong-but-in-range
+        -- measurement; here it lands on the cached ioctl value.
+        local ov = kitty.get_cell_px({ cell_px = { width = 500, height = 2 } })
+        eq(12, ov.width)
+        eq(26, ov.height)
+        eq("ioctl", ov.source)
+
+        -- An in-range override takes precedence over the cached ioctl value.
+        local ov2 = kitty.get_cell_px({ cell_px = { width = 16, height = 32 } })
+        eq(16, ov2.width)
+        eq(32, ov2.height)
+        eq("override", ov2.source)
+
+        -- Invalidating forces re-query.
+        kitty.invalidate_cell_px()
+        local m3 = kitty.get_cell_px({ ioctl_fn = ioctl_mock })
+        eq(12, m3.width)
+        eq(2, calls)
+
+        -- Large-font / high-DPI cell metrics (well past the old 48x96 cap) are
+        -- accepted both as `ioctl` readings and as explicit overrides, and the
+        -- same measurement reported by tmux is also preserved.
+        kitty.invalidate_cell_px()
+        local big_ioctl = kitty.get_cell_px({
+          ioctl_fn = function()
+            return 50, 100
+          end,
+        })
+        eq(50, big_ioctl.width)
+        eq(100, big_ioctl.height)
+        eq("ioctl", big_ioctl.source)
+
+        kitty.invalidate_cell_px()
+        local big_ov = kitty.get_cell_px({ cell_px = { width = 50, height = 100 } })
+        eq(50, big_ov.width)
+        eq(100, big_ov.height)
+        eq("override", big_ov.source)
+
+        local ok_big, _, big_px = kitty.parse_tmux_info(
+          "3.4|on|kitty(0.51.1)|xterm-256color|RGB|50|100|/dev/pts/1|%0|1|1|0"
+        )
+        assert.is_true(ok_big)
+        eq(50, big_px.width)
+        eq(100, big_px.height)
       end
-      local m1 = kitty.get_cell_px({ ioctl_fn = ioctl_mock })
-      eq(12, m1.width)
-      eq(26, m1.height)
-      eq("ioctl", m1.source)
-      eq(1, calls)
-
-      local m2 = kitty.get_cell_px({ ioctl_fn = ioctl_mock })
-      eq(12, m2.width)
-      eq(1, calls)
-
-      -- Explicit override bypasses cache and clamps extreme values.
-      local ov = kitty.get_cell_px({ cell_px = { width = 500, height = 2 } })
-      eq(128, ov.width)
-      eq(6, ov.height)
-      eq("override", ov.source)
-
-      -- Invalidating forces re-query.
-      kitty.invalidate_cell_px()
-      local m3 = kitty.get_cell_px({ ioctl_fn = ioctl_mock })
-      eq(12, m3.width)
-      eq(2, calls)
-    end)
+    )
   end)
 
   describe("cubic Bézier RGBA rasteriser", function()
@@ -870,6 +907,22 @@ describe("diffview.scene.connector_ribbons_kitty", function()
       assert.is_false(ok_kon)
       assert.is_truthy(r_kon and r_kon:match("Konsole"))
 
+      -- Missing, zero, or out-of-range client cell pixel dimensions (e.g., when
+      -- an intermediate container PTY drops `ws_xpixel`/`ws_ypixel`) must fail
+      -- the tmux probe rather than letting `get_cell_px` accept tmux's synthetic
+      -- `16x32` pane PTY default.
+      for _, bad_px in ipairs({
+        "3.4|on|kitty(0.51.1)|xterm-256color|RGB|126|0|/dev/pts/1|%0|1|1|0",
+        "3.4|on|kitty(0.51.1)|xterm-256color|RGB|0|0|/dev/pts/1|%0|1|1|0",
+        "3.4|on|kitty(0.51.1)|xterm-256color|RGB|||/dev/pts/1|%0|1|1|0",
+        "3.4|on|kitty(0.51.1)|xterm-256color|RGB|133|32|/dev/pts/1|%0|1|1|0",
+      }) do
+        local ok_bad, r_bad, px_bad = kitty.parse_tmux_info(bad_px)
+        assert.is_false(ok_bad)
+        assert.is_nil(px_bad)
+        assert.is_truthy(r_bad and r_bad:match("cell pixel dimensions"))
+      end
+
       -- Full async tmux probe (targeting `TMUX_PANE` via `-t`) + FocusGained
       -- full capability re-validation (upgrade & downgrade) + DCS cleanup after
       -- session invalidation + tmux probe timeout + sibling process ID isolation.
@@ -1086,6 +1139,97 @@ describe("diffview.scene.connector_ribbons_kitty", function()
       eq("supported", kitty.get_probe_state())
       eq(18, kitty.get_cell_px().width)
       eq(36, kitty.get_cell_px().height)
+
+      -- Inside tmux, `get_cell_px()` must never fall back to `query_tiocgwinsz()`
+      -- (which reads tmux's synthetic `16x32` pane PTY default), and `VimResized`
+      -- keeps cached tmux metrics while the async refresh is in flight before
+      -- downgrading cleanly if client cell dimensions disappear.
+      kitty.reset()
+      local ioctl_called = 0
+      local orig_ioctl = kitty.query_tiocgwinsz
+      kitty.query_tiocgwinsz = function()
+        ioctl_called = ioctl_called + 1
+        return 16, 32
+      end
+
+      local ok_tmux_px, err_tmux_px = pcall(function()
+        local resize_cbs = {}
+        local reply = "3.4|on|kitty(0.51.1)|xterm-256color|RGB|126|0|/dev/pts/1|%7|1|1|0\n"
+        local bad_ok, bad_reason
+        kitty.probe(function(ok, reason)
+          bad_ok = ok
+          bad_reason = reason
+        end, {
+          ui_send = function() end,
+          termguicolors = true,
+          env = { TMUX = "/tmp/tmux-0/default,36,1", TMUX_PANE = "%7" },
+          uis = { { stdout_tty = true } },
+          neovide = false,
+          system_fn = function(_, _, on_exit)
+            if reply == "defer" then
+              resize_cbs[#resize_cbs + 1] = on_exit
+            else
+              on_exit({ code = 0, stdout = reply })
+            end
+          end,
+        })
+        vim.wait(100, function()
+          return kitty.get_probe_state() ~= "probing"
+        end)
+        assert.is_false(bad_ok)
+        eq("unsupported", kitty.get_probe_state())
+        assert.is_false(kitty.is_tmux_passthrough())
+        assert.is_truthy(bad_reason and bad_reason:match("cell pixel dimensions"))
+
+        -- Pane-PTY `ioctl` must be skipped inside tmux; returns unverified fallback.
+        local fb_px = kitty.get_cell_px()
+        eq("fallback", fb_px.source)
+        eq(0, ioctl_called)
+
+        -- Explicit `cell_px` override still works inside tmux.
+        local ov_px = kitty.get_cell_px({ cell_px = { width = 14, height = 29 } })
+        eq("override", ov_px.source)
+        eq(14, ov_px.width)
+        eq(29, ov_px.height)
+
+        -- Recovering valid client cell metrics on `FocusGained` upgrades to supported.
+        reply = "3.4|on|kitty(0.51.1)|xterm-256color|RGB|14|29|/dev/pts/1|%7|1|1|0\n"
+        api.nvim_exec_autocmds("FocusGained", {})
+        vim.wait(100, function()
+          return kitty.get_probe_state() == "supported"
+        end)
+        eq("supported", kitty.get_probe_state())
+        eq(14, kitty.get_cell_px().width)
+        eq(29, kitty.get_cell_px().height)
+        eq("tmux", kitty.get_cell_px().source)
+
+        -- On `VimResized` inside tmux, previous verified metrics stay cached while
+        -- the async refresh is in flight (no bogus pane-PTY `ioctl` or flash).
+        reply = "defer"
+        api.nvim_exec_autocmds("VimResized", {})
+        eq(1, #resize_cbs)
+        eq(14, kitty.get_cell_px().width)
+        eq(29, kitty.get_cell_px().height)
+        eq("tmux", kitty.get_cell_px().source)
+        eq(0, ioctl_called)
+
+        -- If the resize wipes client cell metrics to `0x0`, the refresh downgrades
+        -- to unsupported and `get_cell_px()` returns fallback without calling ioctl.
+        resize_cbs[1]({
+          code = 0,
+          stdout = "3.4|on|kitty(0.51.1)|xterm-256color|RGB|0|0|/dev/pts/1|%7|1|1|0\n",
+        })
+        vim.wait(100, function()
+          return kitty.get_probe_state() == "unsupported"
+        end)
+        eq("unsupported", kitty.get_probe_state())
+        assert.is_false(kitty.is_tmux_passthrough())
+        eq("fallback", kitty.get_cell_px().source)
+        eq(0, ioctl_called)
+      end)
+
+      kitty.query_tiocgwinsz = orig_ioctl
+      assert.is_true(ok_tmux_px, err_tmux_px)
 
       -- Sibling Neovim processes (distinct PIDs, including `pid` and `pid + 3072`)
       -- allocate disjoint image IDs across the 24-bit pool.
