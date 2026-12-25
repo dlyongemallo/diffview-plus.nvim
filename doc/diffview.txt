@@ -1513,6 +1513,16 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
             set overrides from a |ColorScheme| autocmd to keep them across
             `:colorscheme`.
 
+        0-line gap marker style: ~
+            The underline marking pure insertion/deletion anchor lines
+            defaults to `underdouble` on the GUI and `underline` in
+            `cterm`. To change it, define `DiffviewRibbonGap` with any of
+            `underline`, `underdouble`, `underdashed`, `underdotted`,
+            `undercurl`, or a `cterm` attribute map; other attributes are
+            ignored, and GUI and `cterm` fall back to their defaults
+            independently. As with the colour overrides, set it from a
+            |ColorScheme| autocmd.
+
 view.file_history.pin_local                     *diffview-config-view.file_history.pin_local*
         Type: `boolean`, Default: `false`
 
