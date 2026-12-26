@@ -24,6 +24,9 @@ local MAX_RASTER_BYTES = 16 * 1024 * 1024
 local TMUX_RECHECK_MIN_NS = 2 * 1e9
 local DEFAULT_CELL_W = 10
 local DEFAULT_CELL_H = 20
+-- Bounds are permissive so legitimate large-font or high-DPI measurements
+-- (cells well past 48x96) are not rejected. `MAX_RASTER_BYTES` caps raster
+-- allocations independently.
 local MIN_CELL_W, MAX_CELL_W = 4, 128
 local MIN_CELL_H, MAX_CELL_H = 6, 256
 -- Visibility of the centred vertical divider stroke showing through solid
@@ -245,8 +248,8 @@ local bezier_lut_cache_count = 0
 ---@field occupied table<integer, boolean> 0-based `row * cols + col` cells with non-zero alpha.
 ---@field has_pixels boolean True when at least one pixel has non-zero alpha.
 
----Clamp a positive cell pixel dimension into sane bounds, returning `nil` if
----non-positive or non-numeric.
+---Validate a positive cell pixel dimension against sane bounds, returning `nil`
+---if non-numeric, non-positive, or out of range.
 ---@param v any
 ---@param lo integer
 ---@param hi integer
@@ -257,10 +260,8 @@ local function sanitize_px(v, lo, hi)
     return nil
   end
   n = math.floor(n + 0.5)
-  if n < lo then
-    return lo
-  elseif n > hi then
-    return hi
+  if n < lo or n > hi then
+    return nil
   end
   return n
 end
@@ -635,8 +636,17 @@ function M.parse_tmux_info(stdout, expected_pane_id)
     return false, u1_reason, nil
   end
 
-  local metrics = (cw and ch) and { width = cw, height = ch } or nil
-  return true, nil, metrics
+  if not (cw and ch) then
+    return false,
+      string.format(
+        "tmux client did not report valid cell pixel dimensions (`%s` x `%s`)",
+        fields[6] ~= "" and fields[6] or "0",
+        fields[7] ~= "" and fields[7] or "0"
+      ),
+      nil
+  end
+
+  return true, nil, { width = cw, height = ch }
 end
 
 ---Register a callback invoked when session eligibility changes or when Kitty
@@ -816,9 +826,10 @@ local function ensure_session_watchers()
   api.nvim_create_autocmd("VimResized", {
     group = session_augroup,
     callback = function()
-      cached_cell_px = nil
       if can_refresh_tmux() then
         refresh_tmux_client()
+      else
+        cached_cell_px = nil
       end
     end,
   })
@@ -860,9 +871,12 @@ end
 
 ---Return the best known terminal cell pixel dimensions, checking in order:
 ---1. Explicit `opts.cell_px` override.
----2. Cached `TIOCGWINSZ` measurement.
----3. Live `TIOCGWINSZ` ioctl (cached until `VimResized`).
----4. Conservative default (`10x20`).
+---2. Cached measurement (from tmux client metadata or `TIOCGWINSZ`).
+---3. Live `TIOCGWINSZ` ioctl outside tmux (cached until `VimResized`). Inside
+---   tmux, pane PTYs carry tmux's synthetic `16x32` default whenever the client
+---   lacks pixel dimensions, so ioctl is skipped unless `opts.ioctl_fn` is
+---   supplied explicitly.
+---4. Conservative default (`10x20`, `source = "fallback"`).
 ---@param opts? diffview.KittyCellPxOpts
 ---@return diffview.KittyCellMetrics
 function M.get_cell_px(opts)
@@ -878,14 +892,19 @@ function M.get_cell_px(opts)
     return cached_cell_px
   end
 
-  local ioctl_fn = (opts and opts.ioctl_fn) or M.query_tiocgwinsz
-  local iw, ih = ioctl_fn()
-  local cw = sanitize_px(iw, MIN_CELL_W, MAX_CELL_W)
-  local ch = sanitize_px(ih, MIN_CELL_H, MAX_CELL_H)
-  if cw and ch then
-    cached_cell_px = { width = cw, height = ch, source = "ioctl" }
-    ensure_session_watchers()
-    return cached_cell_px
+  local ioctl_fn = opts and opts.ioctl_fn
+  local in_tmux = in_tmux_env
+    or using_tmux
+    or (probe_state == "idle" and vim.env.TMUX ~= nil and vim.env.TMUX ~= "")
+  if ioctl_fn or not in_tmux then
+    local iw, ih = (ioctl_fn or M.query_tiocgwinsz)()
+    local cw = sanitize_px(iw, MIN_CELL_W, MAX_CELL_W)
+    local ch = sanitize_px(ih, MIN_CELL_H, MAX_CELL_H)
+    if cw and ch then
+      cached_cell_px = { width = cw, height = ch, source = "ioctl" }
+      ensure_session_watchers()
+      return cached_cell_px
+    end
   end
 
   return { width = DEFAULT_CELL_W, height = DEFAULT_CELL_H, source = "fallback" }
@@ -905,6 +924,11 @@ local function finish_probe(supported, reason)
 
   if supported then
     ensure_session_watchers()
+  else
+    -- Drop any cell metrics cached during the probe (or by an earlier
+    -- `get_cell_px` call made before `in_tmux_env` was set) so a failed probe
+    -- cannot leave a stale `ioctl` 16x32 reading in place.
+    cached_cell_px = nil
   end
 
   local cbs = probe_callbacks
@@ -967,6 +991,12 @@ function M.probe(callback, opts)
 
   local eligible, elig_reason = M.can_probe(opts)
   if not eligible then
+    -- Keep `in_tmux_env`/`using_tmux` in sync with the current environment so
+    -- a later `get_cell_px()` call does not run `TIOCGWINSZ` against the tmux
+    -- pane PTY (which reports tmux's synthetic 16x32 default).
+    local env = (opts and opts.env) or vim.env
+    in_tmux_env = env.TMUX ~= nil and env.TMUX ~= ""
+    using_tmux = false
     probe_generation = probe_generation + 1
     if probe_state == "probing" then
       cleanup_probe_handles()
