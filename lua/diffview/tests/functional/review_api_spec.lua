@@ -7,7 +7,7 @@ local lib = require("diffview.lib")
 local eq = helpers.eq
 
 describe("diffview.api for review tools", function()
-  local repo, view, original, notify
+  local repo, view, original, unregister, notify
 
   local function open(conf)
     config.setup(conf or {})
@@ -30,6 +30,10 @@ describe("diffview.api for review tools", function()
     return result[1], result[2]
   end
 
+  local function panel_lines()
+    return api.nvim_buf_get_lines(view.panel.bufid, 0, -1, false)
+  end
+
   before_each(function()
     original = vim.deepcopy(config.get_config())
     notify = vim.notify
@@ -48,6 +52,10 @@ describe("diffview.api for review tools", function()
   end)
 
   after_each(function()
+    if unregister then
+      unregister()
+      unregister = nil
+    end
     vim.notify = notify
     helpers.close_view(view)
     view = nil
@@ -206,6 +214,139 @@ describe("diffview.api for review tools", function()
       local loc, err = go("a.txt")
       assert.is_nil(loc)
       assert.is_truthy(err)
+    end)
+  end)
+
+  describe("file_panel", function()
+    local function order()
+      return vim.tbl_map(function(file)
+        return file.path
+      end, view.panel:ordered_file_list())
+    end
+
+    it("orders files for display and navigation, and restores the default", function()
+      open()
+      local usual = order()
+      eq("tree", view.panel.listing_style)
+
+      dv_api.file_panel.set_order({ "c.txt", "a.txt" })
+      eq({ "c.txt", "a.txt", "b.txt", "gone.txt", "new.txt" }, order())
+      local shown = {}
+      for _, line in ipairs(panel_lines()) do
+        shown[#shown + 1] = line:match("(%w+%.txt)")
+      end
+      eq(order(), shown)
+
+      go("c.txt")
+      view:next_file()
+      eq("a.txt", view.panel.cur_file.path)
+
+      dv_api.file_panel.set_order({ "b.txt" })
+      dv_api.file_panel.set_order(nil)
+      eq(usual, order())
+      eq("tree", view.panel.listing_style)
+    end)
+
+    it("orders a view in another tabpage without visiting it", function()
+      open()
+      vim.cmd("tabnew")
+      local visits = 0
+      local id = api.nvim_create_autocmd("TabEnter", {
+        callback = function()
+          visits = visits + 1
+        end,
+      })
+      dv_api.file_panel.set_order({ "c.txt" }, { view = view })
+      api.nvim_del_autocmd(id)
+      vim.cmd("tabclose")
+      eq(0, visits)
+      eq("c.txt", order()[1])
+    end)
+
+    it("puts the cursor back on the file after ordering from another tabpage", function()
+      open()
+      go("c.txt")
+      vim.cmd("tabnew")
+      dv_api.file_panel.set_order({ "new.txt", "c.txt" }, { view = view })
+      vim.cmd("tabclose")
+      vim.wait(200)
+      assert.is_truthy(helpers.line_at(view.panel.winid):find("c.txt", 1, true))
+    end)
+
+    it("rejects an order that is not a list without harming the panel", function()
+      open()
+      local usual = order()
+      assert.is_false(pcall(dv_api.file_panel.set_order, "a.txt"))
+      dv_api.file_panel.refresh()
+      eq(usual, order())
+      eq("tree", view.panel.listing_style)
+    end)
+
+    it("keeps the order across a refresh", function()
+      open()
+      dv_api.file_panel.set_order({ "new.txt", "c.txt" })
+      local done = false
+      view:update_files(function()
+        done = true
+      end)
+      assert.is_true(vim.wait(10000, function()
+        return done
+      end))
+      eq({ "new.txt", "c.txt", "a.txt", "b.txt", "gone.txt" }, order())
+    end)
+
+    it("renders annotations and drops them once unregistered", function()
+      open()
+      local seen = {}
+      unregister = dv_api.file_panel.register_annotation_provider(function(ctx)
+        seen[ctx.path] = ctx
+        return ctx.path == "b.txt" and "2\nopen" or nil, "DiagnosticInfo"
+      end)
+      dv_api.file_panel.refresh()
+      assert.matches(
+        "b%.txt.* 2 open$",
+        table.concat(
+          vim.tbl_filter(function(line)
+            return line:find("open", 1, true) ~= nil
+          end, panel_lines()),
+          "\n"
+        )
+      )
+      eq("working", seen["b.txt"].kind)
+      eq(repo, seen["b.txt"].toplevel)
+
+      unregister()
+      dv_api.file_panel.refresh()
+      assert.is_nil(table.concat(panel_lines()):find("open", 1, true))
+    end)
+
+    it("ignores a highlight that is not a group name", function()
+      open()
+      for _, hl in ipairs({ 1, true, {} }) do
+        unregister = dv_api.file_panel.register_annotation_provider(function()
+          return "note", hl
+        end)
+        dv_api.file_panel.refresh()
+        assert.is_truthy(table.concat(panel_lines()):find("b.txt.- note"))
+        assert.is_false(vim.bo[view.panel.bufid].modifiable)
+        unregister()
+      end
+    end)
+
+    it("survives a failing provider and reports it once", function()
+      open()
+      local errors = 0
+      vim.notify = function()
+        errors = errors + 1
+      end
+      unregister = dv_api.file_panel.register_annotation_provider(function()
+        error("boom")
+      end)
+      dv_api.file_panel.refresh()
+      dv_api.file_panel.refresh()
+      vim.wait(50)
+      eq(1, errors)
+      assert.is_truthy(table.concat(panel_lines()):find("b.txt", 1, true))
     end)
   end)
 end)

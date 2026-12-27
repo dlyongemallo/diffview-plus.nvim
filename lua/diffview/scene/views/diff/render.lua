@@ -108,6 +108,32 @@ local function dir_all_hidden(panel, comp)
   return true
 end
 
+---Render the text supplied by registered annotation providers.
+---@param panel FilePanel
+---@param comp RenderComponent
+---@param file FileEntry
+local function render_annotations(panel, comp, file)
+  local providers = require("diffview.scene.views.diff.file_panel").annotation_providers
+  for _, provider in ipairs(providers) do
+    local ok, text, hl_group = pcall(provider.fn, {
+      path = file.path,
+      oldpath = file.oldpath,
+      kind = file.kind,
+      status = file.status,
+      toplevel = panel.adapter.ctx.toplevel,
+    })
+    if ok and type(text) == "string" and text ~= "" then
+      comp:add_text(" ")
+      -- A line break would split the row, which the renderer cannot represent.
+      comp:add_text((text:gsub("[\r\n]+", " ")), type(hl_group) == "string" and hl_group or nil)
+    elseif not ok and not provider.failed then
+      -- Report only the first failure, as this runs per file and render.
+      provider.failed = true
+      utils.err(("File annotation provider failed: %s"):format(text), true)
+    end
+  end
+end
+
 ---@param conf DiffviewConfig
 ---@param panel FilePanel
 ---@param comp  RenderComponent
@@ -183,6 +209,8 @@ local function render_file(conf, panel, comp, show_path, depth, sign_pad)
   if file.kind == "conflicting" and not (file.stats and file.stats.conflicts) then
     comp:add_text(" !", "DiffviewFilePanelConflicts")
   end
+
+  render_annotations(panel, comp, file)
 
   if show_path and path_style ~= "full" then
     comp:add_text(" " .. file.parent_path, "DiffviewFilePanelPath")

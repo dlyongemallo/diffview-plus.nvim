@@ -169,7 +169,12 @@ return function(view)
         view:set_file(file, false, false)
       end
 
-      view:restore_panel_cursor()
+      if view.panel.highlight_pending then
+        -- The saved row may hold another file now.
+        view.panel:highlight_cur_file()
+      else
+        view:restore_panel_cursor()
+      end
 
       if view.ready then
         view:update_files()
@@ -572,12 +577,18 @@ return function(view)
         -- state (like the git branch's `next_file`) would race with the close
         -- policy when the resolved file was the last conflict.
         local saved_path = item.path
+        -- Conflicts as the panel lists them: in its order, without hidden ones.
+        local function listed_conflicts(include)
+          return vim.tbl_filter(function(e)
+            return e.kind == "conflicting"
+          end, view.panel:ordered_file_list(include))
+        end
         -- Record the successor before refresh so mid-list resolution advances
-        -- downward rather than snapping to `conflicting[1]`.
+        -- downward rather than snapping to the first conflict.
         local next_after_path
         do
           local seen_self = false
-          for _, e in ipairs(view.files.conflicting) do
+          for _, e in ipairs(listed_conflicts(item)) do
             if seen_self then
               next_after_path = e.path
               break
@@ -598,18 +609,19 @@ return function(view)
               end
             end
             if not still_conflicting then
-              -- Prefer the pre-refresh successor; fall back to `conflicting[1]`
-              -- if it was resolved out-of-band or the resolved file was last.
+              -- Prefer the pre-refresh successor; fall back to the first listed
+              -- conflict if it is gone or hidden, or the resolved file was last.
+              local conflicts = listed_conflicts()
               local next_entry
               if next_after_path then
-                for _, e in ipairs(view.files.conflicting) do
+                for _, e in ipairs(conflicts) do
                   if e.path == next_after_path then
                     next_entry = e
                     break
                   end
                 end
               end
-              next_entry = next_entry or view.files.conflicting[1]
+              next_entry = next_entry or conflicts[1]
               if next_entry and view.cur_entry ~= next_entry then
                 view:set_file(next_entry, false, true)
               end

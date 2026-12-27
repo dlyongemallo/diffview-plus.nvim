@@ -6,6 +6,20 @@ local Panel = require("diffview.ui.panel").Panel
 local api = vim.api
 local M = {}
 
+---What an annotation provider is told about the file being rendered.
+---@class diffview.FileAnnotationContext
+---@field path string # Relative to `toplevel`.
+---@field oldpath? string
+---@field kind vcs.FileKind
+---@field status string
+---@field toplevel string
+
+---@alias diffview.FileAnnotationProvider fun(ctx: diffview.FileAnnotationContext): string?, string? # Text and highlight group.
+
+---See `diffview.api.file_panel`.
+---@type { fn: diffview.FileAnnotationProvider, failed?: boolean }[]
+M.annotation_providers = {}
+
 ---@class FilePanel : Panel
 ---@field adapter VCSAdapter
 ---@field files FileDict
@@ -21,6 +35,9 @@ local M = {}
 ---@field selected_files table<string, true>
 ---@field stale_files table<string, true> # Selected files whose changes differ from when they were marked. Keyed like `selected_files`.
 ---@field hide_selected boolean
+---@field file_order? table<string, integer> # Rank by path. Applies to the "list" listing style. See `set_file_order`.
+---@field _unordered_listing_style? "list"|"tree" # The listing style to go back to once `file_order` is cleared.
+---@field highlight_pending? boolean # The rows changed while the panel was in another tabpage.
 ---@field on_selection_changed fun(selected_files: table<string, true>)?
 local FilePanel = oop.create_class("FilePanel", Panel)
 
@@ -125,9 +142,9 @@ function FilePanel:update_components()
   local staged_files
 
   if self.listing_style == "list" then
-    conflicting_files = build_file_list(self.files.conflicting)
-    working_files = build_file_list(self.files.working)
-    staged_files = build_file_list(self.files.staged)
+    conflicting_files = build_file_list(self:_apply_file_order(self.files.conflicting))
+    working_files = build_file_list(self:_apply_file_order(self.files.working))
+    staged_files = build_file_list(self:_apply_file_order(self.files.staged))
   elseif self.listing_style == "tree" then
     conflicting_files = build_file_tree(self.files.conflicting_tree, self.tree_options)
     working_files = build_file_tree(self.files.working_tree, self.tree_options)
@@ -169,15 +186,83 @@ function FilePanel:update_components()
   })
 end
 
+---Sort one section's files by `file_order`, unlisted files last.
+---@param files FileEntry[]
+---@return FileEntry[] # `files` itself when no order is set.
+function FilePanel:_apply_file_order(files)
+  local order = self.file_order
+  if not order then
+    return files
+  end
+
+  local sorted, index = {}, {}
+  for i, file in ipairs(files) do
+    sorted[i] = file
+    index[file] = i
+  end
+  table.sort(sorted, function(a, b)
+    local rank_a, rank_b = order[a.path] or math.huge, order[b.path] or math.huge
+    if rank_a ~= rank_b then
+      return rank_a < rank_b
+    end
+    return index[a] < index[b]
+  end)
+  return sorted
+end
+
+---Show and navigate files in the order of `paths` within each section, or in
+---the usual order when `paths` is nil.
+---@param paths string[]?
+function FilePanel:set_file_order(paths)
+  local ranks = {} ---@type table<string, integer>
+  for i, path in ipairs(paths or {}) do
+    ranks[path] = ranks[path] or i
+  end
+
+  if paths then
+    self._unordered_listing_style = self._unordered_listing_style or self.listing_style
+    self.listing_style = "list"
+    self.file_order = ranks
+  else
+    self.listing_style = self._unordered_listing_style or self.listing_style
+    self._unordered_listing_style = nil
+    self.file_order = nil
+  end
+
+  if self:buf_loaded() then
+    self:update_components()
+    self:render()
+    self:redraw()
+    -- Highlighting visits the panel window, which would switch tabpages.
+    if self:is_open(0) then
+      self:highlight_cur_file()
+    else
+      self.highlight_pending = true
+    end
+  end
+end
+
 ---@param include? FileEntry # List this file even if it is hidden.
 ---@return FileEntry[]
 function FilePanel:ordered_file_list(include)
   if self.listing_style == "list" then
     local list = {}
 
-    for _, file in self.files:iter() do
+    local function add(file)
       if file == include or not self:is_hidden(file) then
         list[#list + 1] = file
+      end
+    end
+
+    if self.file_order then
+      for _, set in ipairs(self.files.sets) do
+        for _, file in ipairs(self:_apply_file_order(set)) do
+          add(file)
+        end
+      end
+    else
+      for _, file in self.files:iter() do
+        add(file)
       end
     end
 
@@ -412,6 +497,7 @@ function FilePanel:highlight_file(file)
 end
 
 function FilePanel:highlight_cur_file()
+  self.highlight_pending = nil
   if self.cur_file then
     self:highlight_file(self.cur_file)
   end

@@ -3086,6 +3086,53 @@ api.goto_location({path}, {opts?}, {callback?})
             require("diffview.api").goto_location("src/a.lua", { line = 42 })
 <
 
+FILE PANEL API                                  *diffview-file-panel-api*
+
+Access via: >lua
+    local file_panel = require("diffview.api").file_panel
+<
+                                *diffview-file-panel-api-register_annotation_provider*
+file_panel.register_annotation_provider({provider})
+        Show text after each file's stats, in the file panel of every
+        DiffView.
+
+        Parameters: ~
+            {provider}  (function)  `fun(ctx): string?, string?`, returning
+                                    the text and its highlight group, or
+                                    `nil` to show nothing. {ctx} has the
+                                    fields `path`, `oldpath`, `kind`,
+                                    `status` and `toplevel`. It is called
+                                    for every file on every render, so it
+                                    should only look up a cached value.
+
+        Returns: ~
+            A function that unregisters the provider.
+
+        Example: >lua
+            local counts = { ["src/a.lua"] = 2 }
+            file_panel.register_annotation_provider(function(ctx)
+              local n = counts[ctx.path]
+              return n and ("%d open"):format(n), "DiagnosticInfo"
+            end)
+<
+                                                *diffview-file-panel-api-refresh*
+file_panel.refresh({view?})
+        Rerender the file panel. Call this when what a provider returns has
+        changed.
+
+                                                *diffview-file-panel-api-set_order*
+file_panel.set_order({paths}, {opts?})
+        Show and navigate files in the given order. The order applies within
+        each section, and files that are not listed come last, in their
+        usual order. The panel is switched to the "list" listing style, as
+        the order has no effect on the tree.
+
+        Parameters: ~
+            {paths}  (string[]|nil)  Paths relative to the VCS root. `nil`
+                                     restores the usual order and listing
+                                     style.
+            {opts}   (table|nil)     Optional table with a `view` field.
+
 ==============================================================================
 
 MAPS                                            *diffview-maps*

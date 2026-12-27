@@ -13,6 +13,7 @@ local lib = lazy.require("diffview.lib") ---@module "diffview.lib"
 local M = {}
 
 M.selections = lazy.require("diffview.api.selections") ---@module "diffview.api.selections"
+M.file_panel = lazy.require("diffview.api.file_panel") ---@module "diffview.api.file_panel"
 
 ---Replace the revision range of an open DiffView in-place.
 ---
