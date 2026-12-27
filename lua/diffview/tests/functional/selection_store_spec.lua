@@ -394,16 +394,23 @@ describe("diffview.selection_store", function()
       eq({ a, b }, panel:ordered_file_list())
     end)
 
-    it("count_selected counts selected files regardless of kind", function()
+    it("count_marked counts hidden and stale files regardless of kind", function()
       local a = { path = "a.lua", kind = "working" }
       local b = { path = "b.lua", kind = "staged" }
       local c = { path = "c.lua", kind = "working" }
       local panel = make_panel({ a, b, c })
 
-      eq(0, panel:count_selected())
+      eq({ 0, 0 }, { panel:count_marked() })
       panel:select_file(a)
       panel:select_file(b)
-      eq(2, panel:count_selected())
+      eq({ 0, 0 }, { panel:count_marked() })
+      panel.hide_selected = true
+      eq({ 2, 0 }, { panel:count_marked() })
+      panel.stale_files["staged:b.lua"] = true
+      eq({ 1, 1 }, { panel:count_marked() })
+      -- Only a selected file can be stale.
+      panel.stale_files["working:c.lua"] = true
+      eq({ 1, 1 }, { panel:count_marked() })
     end)
 
     it("count_visible returns total/total when filter is off", function()

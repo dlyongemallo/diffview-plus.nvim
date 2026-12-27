@@ -679,8 +679,12 @@ describe("diffview.ui.panel", function()
       panel:select_file(f2)
       eq("all", panel:dir_selection_state(a_data))
 
+      eq({ "all", false }, { panel:dir_selection_state(a_data) })
+      panel.stale_files["working:a/x.lua"] = true
+      eq({ "all", true }, { panel:dir_selection_state(a_data) })
+
       panel:deselect_file(f1)
-      eq("some", panel:dir_selection_state(a_data))
+      eq({ "some", false }, { panel:dir_selection_state(a_data) })
     end)
 
     it("dir_selection_state returns none without _node", function()

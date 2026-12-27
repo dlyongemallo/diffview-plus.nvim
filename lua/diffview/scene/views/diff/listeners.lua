@@ -35,7 +35,7 @@ local function find_visible_neighbor(files, anchor, excluded)
   end
 end
 
----Find the unmarked file closest to the contiguous block of `anchors` in the
+---Find the unmarked or stale file closest to the contiguous block of `anchors` in the
 ---panel's file list, alternating down then up by increasing distance (ties
 ---prefer down).
 ---@param panel FilePanel
@@ -63,10 +63,10 @@ local function find_nearest_unmarked(panel, anchors)
     if not down and not up then
       return
     end
-    if down and not panel:is_selected(down) then
+    if down and (not panel:is_selected(down) or panel:is_stale(down)) then
       return down
     end
-    if up and not panel:is_selected(up) then
+    if up and (not panel:is_selected(up) or panel:is_stale(up)) then
       return up
     end
   end
@@ -253,6 +253,7 @@ return function(view)
       view.initialized = true
       -- File entries may be replaced on update; prune stale selections.
       view.panel:prune_selections()
+      view:refresh_marks()
       -- Latch for the index-less conflict-resolved branch of `maybe_auto_close`.
       if #view.files.conflicting > 0 then
         had_conflicts = true
@@ -352,9 +353,9 @@ return function(view)
         api.nvim_feedkeys(api.nvim_replace_termcodes("<Esc>", true, false, true), "n", false)
         view.panel:render()
         view.panel:redraw()
-        if visible_files and cur_file and view.panel:is_selected(cur_file) then
+        if visible_files and cur_file and view.panel:is_hidden(cur_file) then
           local target = find_visible_neighbor(visible_files, cur_file, function(file)
-            return view.panel:is_selected(file)
+            return view.panel:is_hidden(file)
           end)
           if target then
             view:set_file(target, false, true)
@@ -375,7 +376,8 @@ return function(view)
 
       -- Resolve the affected leaves and whether this toggle will SELECT (hide)
       -- or DESELECT (reveal) them. A directory selects-all unless every child
-      -- is already selected, in which case it deselects-all.
+      -- is already selected, in which case it deselects-all. Selecting a stale
+      -- file marks it anew.
       local leaves = {} ---@type FileEntry[]
       if type(item.collapsed) == "boolean" then
         ---@cast item DirData
@@ -394,8 +396,8 @@ return function(view)
 
       local will_hide = false
       for _, f in ipairs(leaves) do
-        if not view.panel:is_selected(f) then
-          will_hide = true -- at least one unselected -> this toggle selects
+        if not view.panel:is_selected(f) or view.panel:is_stale(f) then
+          will_hide = true -- at least one unselected or stale -> this toggle selects
           break
         end
       end
@@ -1137,9 +1139,9 @@ return function(view)
       view.panel:toggle_hide_selected()
       view.panel:render()
       view.panel:redraw()
-      if files and cur_file and view.panel:is_selected(cur_file) then
+      if files and cur_file and view.panel:is_hidden(cur_file) then
         local target = find_visible_neighbor(files, cur_file, function(file)
-          return view.panel:is_selected(file)
+          return view.panel:is_hidden(file)
         end)
         if target then
           view:set_file(target, false, true)

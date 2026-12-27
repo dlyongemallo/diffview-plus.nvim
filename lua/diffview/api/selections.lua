@@ -48,9 +48,9 @@ end
 
 ---Get all currently selected files.
 ---
----Returns a list of tables with `path` and `kind` fields.
+---Returns a list of tables with `path`, `kind` and `stale` fields.
 ---@param view View? View to query (defaults to current view).
----@return { path: string, kind: vcs.FileKind }[]
+---@return { path: string, kind: vcs.FileKind, stale: boolean }[]
 function M.get(view)
   local panel = get_panel(view)
   if not panel then
@@ -58,7 +58,7 @@ function M.get(view)
   end
   local result = {}
   for _, file in ipairs(panel:get_selected_files()) do
-    result[#result + 1] = { path = file.path, kind = file.kind }
+    result[#result + 1] = { path = file.path, kind = file.kind, stale = panel:is_stale(file) }
   end
   return result
 end
@@ -93,6 +93,27 @@ function M.is_selected(path, opts)
   for _, file in panel.files:iter() do
     if file.path == path and (opts.kind == nil or file.kind == opts.kind) then
       if panel:is_selected(file) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+---Check whether a file is selected but its changes differ from when it was
+---marked.
+---@param path string File path relative to the VCS root (repo-relative).
+---@param opts? { kind?: vcs.FileKind, view?: View }
+---@return boolean
+function M.is_stale(path, opts)
+  opts = opts or {}
+  local panel = get_panel(opts.view)
+  if not panel then
+    return false
+  end
+  for _, file in panel.files:iter() do
+    if file.path == path and (opts.kind == nil or file.kind == opts.kind) then
+      if panel:is_stale(file) then
         return true
       end
     end

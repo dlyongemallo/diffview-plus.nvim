@@ -4,6 +4,17 @@ local listeners_factory = require("diffview.scene.views.diff.listeners")
 local eq = helpers.eq
 local api = vim.api
 
+---Methods shared by the panel stubs. A test flags a file as stale by setting
+---`stale` on it.
+local FilePanelStub = {
+  is_stale = function(self, file)
+    return self:is_selected(file) and file.stale == true
+  end,
+  is_hidden = function(self, file)
+    return self.hide_selected and self:is_selected(file) and not self:is_stale(file)
+  end,
+}
+
 describe("reviewed-file navigation", function()
   local original_get_mode
   local original_feedkeys
@@ -60,6 +71,8 @@ describe("reviewed-file navigation", function()
       is_selected = function(_, file)
         return selected[file] == true
       end,
+      is_stale = FilePanelStub.is_stale,
+      is_hidden = FilePanelStub.is_hidden,
       ordered_file_list = function()
         return { first, next_file }
       end,
@@ -106,6 +119,8 @@ describe("reviewed-file navigation", function()
       is_selected = function(_, file)
         return selected[file] == true
       end,
+      is_stale = FilePanelStub.is_stale,
+      is_hidden = FilePanelStub.is_hidden,
       ordered_file_list = function()
         return selected[current] and {} or { current }
       end,
@@ -153,6 +168,8 @@ describe("reviewed-file navigation", function()
       is_selected = function(_, file)
         return selected[file] == true
       end,
+      is_stale = FilePanelStub.is_stale,
+      is_hidden = FilePanelStub.is_hidden,
       batch_selection = function(_, callback)
         callback()
       end,
@@ -181,6 +198,35 @@ describe("reviewed-file navigation", function()
 
     eq(true, selected[b])
     eq({ a, false, true }, view.opened)
+  end)
+
+  it("jumps to a stale file as readily as to an unmarked one", function()
+    local a, b, c = { path = "a" }, { path = "b" }, { path = "c", stale = true }
+    local view = make_view({ a, b, c }, b, { [c] = true })
+
+    listeners_factory(view).toggle_select_entry()
+
+    eq({ c, false, true }, view.opened)
+  end)
+
+  it("marks a directory's stale files anew instead of unmarking it", function()
+    local a, b, c = { path = "d/a", stale = true }, { path = "d/b" }, { path = "e" }
+    local selected = { [a] = true, [b] = true }
+    local directory = {
+      collapsed = false,
+      _node = {
+        leaves = function()
+          return { { data = a }, { data = b } }
+        end,
+      },
+    }
+    local view = make_view({ a, b, c }, directory, selected)
+
+    listeners_factory(view).toggle_select_entry()
+
+    eq(true, selected[a])
+    eq(true, selected[b])
+    eq({ c, false, true }, view.opened)
   end)
 
   it("prefers the file below when marking with unmarked files on both sides", function()
@@ -221,6 +267,8 @@ describe("reviewed-file navigation", function()
       is_selected = function(_, file)
         return selected[file] == true
       end,
+      is_stale = FilePanelStub.is_stale,
+      is_hidden = FilePanelStub.is_hidden,
       toggle_hide_selected = function(self)
         self.hide_selected = not self.hide_selected
       end,
@@ -279,6 +327,8 @@ describe("reviewed-file navigation", function()
       is_selected = function(_, file)
         return selected[file] == true
       end,
+      is_stale = FilePanelStub.is_stale,
+      is_hidden = FilePanelStub.is_hidden,
       batch_selection = function(_, callback)
         callback()
       end,

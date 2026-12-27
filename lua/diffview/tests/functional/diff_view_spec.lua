@@ -891,6 +891,7 @@ describe("diffview.scene.views.diff.DiffView", function()
           return {}
         end,
         set_file = function() end,
+        refresh_marks = function() end,
         update_files = function(_self, _opts, callback)
           if callback then
             callback()

@@ -1277,6 +1277,15 @@ describe("panel_render", function()
         is_selected = function(_, _)
           return false
         end,
+        is_stale = function(_, _)
+          return false
+        end,
+        is_hidden = function(_, _)
+          return false
+        end,
+        count_marked = function(_)
+          return 0, 0
+        end,
         has_any_selections = function(_)
           return false
         end,

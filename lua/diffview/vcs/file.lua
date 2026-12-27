@@ -39,6 +39,7 @@ local M = {}
 ---@field package _lfs_smudge_from_pointer? boolean # Set by `create_buffer` when the LOCAL working tree holds a raw pointer and the user asked to smudge; `produce_data` reads it to drive the smudge path and `create_buffer` reads it to pick the `[lfs-local-smudged]` buffer context.
 ---@field bufnr? integer
 ---@field binary boolean
+---@field shown_empty? boolean # The null buffer stands in for a working-tree file that was empty, which `is_binary` reports as binary.
 ---@field _stage_verified boolean # True when an upfront VCS conflict probe already verified whether this stage exists.
 ---@field active boolean
 ---@field loaded boolean # True once the buffer's content is fully populated. Required by `is_valid()` to distinguish a fully-loaded buffer from a mid-load placeholder.
@@ -823,7 +824,12 @@ File.create_buffer = async.wrap(function(self, callback)
       self.binary = self.adapter:is_binary(self.path, self.rev)
     end
 
+    self.shown_empty = nil
     if self.nulled or self.binary then
+      if not self.nulled and self.rev.type == RevType.LOCAL then
+        local stat = vim.uv.fs_lstat(self.absolute_path)
+        self.shown_empty = stat ~= nil and stat.type == "file" and stat.size == 0
+      end
       self.bufnr = File._get_null_buffer()
       self:post_buf_created()
       return

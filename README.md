@@ -93,7 +93,9 @@ and committing workflows.
   Press `H` to hide or reveal reviewed (selected) files and focus on the
   remaining changes. These mappings can be overridden through
   `keymaps.file_panel`. When `persist_selections` is enabled, selections and
-  the hide-reviewed state survive Neovim restarts.
+  the hide-reviewed state survive Neovim restarts. Files
+  rewritten after you reviewed them are shown as stale; press `w` to mark
+  them as reviewed again.
 
 - **Pin Local in File History** — Run `:DiffviewFileHistory --pin-local`
   to keep the working tree on one side while cycling commits on the

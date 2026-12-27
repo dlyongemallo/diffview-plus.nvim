@@ -16,6 +16,7 @@ local function has_wide_sign(conf)
   local signs = conf.signs
   for _, s in ipairs({
     signs.selected_file,
+    signs.stale_file,
     signs.unselected_file,
     signs.selected_dir,
     signs.partially_selected_dir,
@@ -95,7 +96,7 @@ local function dir_all_hidden(panel, comp)
   end
   for _, child in ipairs(items.components) do
     if child.name == "file" then
-      if not panel:is_selected(child.context) then
+      if not panel:is_hidden(child.context) then
         return false
       end
     elseif child.name == "directory" then
@@ -117,7 +118,7 @@ local function render_file(conf, panel, comp, show_path, depth, sign_pad)
   ---@type FileEntry
   local file = comp.context
 
-  if panel.hide_selected and panel:is_selected(file) then
+  if panel:is_hidden(file) then
     return
   end
 
@@ -131,7 +132,10 @@ local function render_file(conf, panel, comp, show_path, depth, sign_pad)
 
   if show_marks then
     local mark, mark_hl
-    if panel:is_selected(file) then
+    if panel:is_stale(file) then
+      mark = conf.signs.stale_file
+      mark_hl = "DiffviewFilePanelMarkedStale"
+    elseif panel:is_selected(file) then
       mark = conf.signs.selected_file
       mark_hl = "DiffviewFilePanelMarked"
     else
@@ -244,16 +248,16 @@ local function render_file_tree_recurse(conf, panel, depth, comp, sign_pad)
     and (conf.file_panel.always_show_marks or panel:has_any_selections())
 
   if show_marks then
-    local sel_state = panel:dir_selection_state(ctx)
+    local sel_state, stale = panel:dir_selection_state(ctx)
     local sel_mark ---@type string
     local sel_mark_hl ---@type string?
 
     if sel_state == "all" then
       sel_mark = conf.signs.selected_dir
-      sel_mark_hl = "DiffviewFilePanelMarked"
+      sel_mark_hl = stale and "DiffviewFilePanelMarkedStale" or "DiffviewFilePanelMarked"
     elseif sel_state == "some" then
       sel_mark = conf.signs.partially_selected_dir
-      sel_mark_hl = "DiffviewFilePanelMarked"
+      sel_mark_hl = stale and "DiffviewFilePanelMarkedStale" or "DiffviewFilePanelMarked"
     else
       sel_mark = conf.signs.unselected_dir
     end
@@ -341,7 +345,10 @@ local function place_signs_recurse(conf, panel, comp)
   if comp.name == "file" then
     if comp.lstart >= 0 and comp.lstart < comp.lend then
       local sign_text, sign_hl
-      if panel:is_selected(comp.context) then
+      if panel:is_stale(comp.context) then
+        sign_text = conf.signs.stale_file
+        sign_hl = "DiffviewFilePanelMarkedStale"
+      elseif panel:is_selected(comp.context) then
         sign_text = conf.signs.selected_file
         sign_hl = "DiffviewFilePanelMarked"
       else
@@ -360,15 +367,15 @@ local function place_signs_recurse(conf, panel, comp)
     local items = comp.components[2]
 
     if dir_name and dir_name.lstart >= 0 and dir_name.lstart < dir_name.lend then
-      local sel_state = panel:dir_selection_state(comp.context)
+      local sel_state, stale = panel:dir_selection_state(comp.context)
       local sign_text, sign_hl
 
       if sel_state == "all" then
         sign_text = conf.signs.selected_dir
-        sign_hl = "DiffviewFilePanelMarked"
+        sign_hl = stale and "DiffviewFilePanelMarkedStale" or "DiffviewFilePanelMarked"
       elseif sel_state == "some" then
         sign_text = conf.signs.partially_selected_dir
-        sign_hl = "DiffviewFilePanelMarked"
+        sign_hl = stale and "DiffviewFilePanelMarkedStale" or "DiffviewFilePanelMarked"
       else
         sign_text = conf.signs.unselected_dir
       end
@@ -516,15 +523,20 @@ local function render_panel(panel)
 
   -- Footer hint, rendered below the file trees so it grows/shrinks at the
   -- bottom instead of pushing the trees down when it appears.
-  if panel.hide_selected then
-    local hidden = panel:count_selected()
+  local hidden, stale = panel:count_marked()
+  if hidden > 0 or stale > 0 then
+    comp = panel.components.hidden_hint.comp
+    if stale > 0 then
+      comp:add_text(conf.signs.stale_file .. " ", "DiffviewFilePanelMarkedStale")
+      comp:add_text(tostring(stale), "DiffviewFilePanelCounter")
+      comp:add_line(" reviewed file(s) stale", "DiffviewFilePanelPath")
+    end
     if hidden > 0 then
-      comp = panel.components.hidden_hint.comp
       comp:add_text("● ", "DiffviewFilePanelMarked")
       comp:add_text(tostring(hidden), "DiffviewFilePanelCounter")
       comp:add_line(" reviewed file(s) hidden", "DiffviewFilePanelPath")
-      comp:add_line()
     end
+    comp:add_line()
   end
 
   if panel.rev_pretty_name or (panel.path_args and #panel.path_args > 0) then
