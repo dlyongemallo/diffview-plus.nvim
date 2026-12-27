@@ -15,6 +15,7 @@ e.g., by a coding agent:
     `false`) unmarks them instead.
   - |diffview-goto-location-api| opens a file at a line of either side.
   - |diffview-file-panel-api| annotates files and sets their order.
+  - |diffview-line-map-api| follows a line from one revision to another.
 
                                                 *diffview.changelog-modify-delete-conflicts*
 
