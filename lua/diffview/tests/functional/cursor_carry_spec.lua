@@ -101,6 +101,19 @@ describe("diffview.line_map map", function()
 end)
 
 describe("diffview.line_map between", function()
+  it("reports a blank line as touched when the next revision is empty", function()
+    for _, from in ipairs({ { "" }, { "a", "" }, { "", "a" }, { "a", "", "b" } }) do
+      for i = 1, #from do
+        eq({ 1, true }, { line_map.between(from, {}, i) })
+      end
+    end
+  end)
+
+  it("maps from an empty revision to the first line", function()
+    eq({ 1, true }, { line_map.between({}, { "a", "b" }, 1) })
+    eq({ 1, false }, { line_map.between({}, {}, 1) })
+  end)
+
   it("reports a line the next revision rewrote as touched", function()
     local from = body("body", 20)
     local to = body("body", 20)
