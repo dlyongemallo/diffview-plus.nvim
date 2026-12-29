@@ -184,6 +184,15 @@ jobs:
       - name: Install Mercurial
         run: pip install mercurial
 
+      # Specs skip when their tool is missing, so fail here instead of
+      # silently losing coverage (e.g., if the runner image drops `git-lfs`).
+      - name: Check VCS tools
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          for t in git git-lfs hg jj p4 p4d; do
+            command -v "$t" >/dev/null || { echo "::error::Missing \`$t\` on PATH."; exit 1; }
+          done
+
       - name: Run tests
         # Keep nightly as an early-warning signal but don't let it block PRs.
         continue-on-error: ${{ matrix.neovim == 'nightly' }}
