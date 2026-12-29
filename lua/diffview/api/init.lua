@@ -4,6 +4,7 @@
 --   local api = require("diffview.api")
 --   api.selections.get()
 --   api.set_revs("abc123..def456")
+--   api.goto_location("src/a.lua", { side = "b", line = 42 })
 
 local lazy = require("diffview.lazy")
 
@@ -31,6 +32,23 @@ function M.set_revs(new_rev_arg, opts)
     return
   end
   view:set_revs(new_rev_arg, opts)
+end
+
+---Open a file in a DiffView and put the cursor on a line of one of its sides.
+---
+---@param path string File path relative to the VCS root (repo-relative).
+---@param opts? DiffView.GotoLocationOpts|{ view?: View }
+---@param callback? fun(location?: DiffView.Location, err?: string)
+function M.goto_location(path, opts, callback)
+  opts = opts or {}
+  callback = callback or function() end
+  local view = opts.view or lib.get_current_view()
+  ---@cast view DiffView?
+  if not (view and view.goto_location) then
+    callback(nil, "No diff view is open.")
+    return
+  end
+  view:goto_location(path, opts, callback)
 end
 
 return M

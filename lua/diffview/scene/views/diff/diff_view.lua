@@ -14,6 +14,7 @@ local StandardView = lazy.access("diffview.scene.views.standard.standard_view", 
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local debounce = lazy.require("diffview.debounce") ---@module "diffview.debounce"
 local diff_fingerprint = lazy.require("diffview.diff_fingerprint") ---@module "diffview.diff_fingerprint"
+local line_map = lazy.require("diffview.line_map") ---@module "diffview.line_map"
 local utils = lazy.require("diffview.utils") ---@module "diffview.utils"
 local vcs_utils = lazy.require("diffview.vcs.utils") ---@module "diffview.vcs.utils"
 local File = lazy.access("diffview.vcs.file", "File") ---@type vcs.File|LazyModule
@@ -61,6 +62,7 @@ local same_rev = lazy.access(rev_lib, "same_rev") --[[@as fun(a: Rev?, b: Rev?):
 ---@field _marks_unchecked? boolean # `_check_marks` skipped a file whose baseline was still pending.
 ---@field _refreshing_marks? boolean # A `refresh_marks` pass is running.
 ---@field _refresh_marks_again? boolean # `refresh_marks` was called during a running pass.
+---@field _goto_request? integer # Number of the newest `goto_location` call.
 local DiffView = oop.create_class("DiffView", StandardView.__get())
 
 ---DiffView constructor
@@ -909,6 +911,129 @@ DiffView.set_file_by_path = async.void(function(self, path, focus, highlight)
       return
     end
   end
+end)
+
+---@class DiffView.GotoLocationOpts
+---@field side? string # The symbol of the layout window to go to. Defaults to `"b"`, the new side.
+---@field line? integer # 1-based. Defaults to 1.
+---@field kind? vcs.FileKind # Defaults to the first section that lists the file.
+---@field focus? boolean # Move focus to the window. Defaults to true.
+
+---@class DiffView.Location
+---@field winid integer
+---@field bufnr integer
+---@field line integer # Where the cursor was put.
+---@field exact boolean # `false` when the requested line isn't shown, so that `line` is only the nearest place to it.
+
+---Resolve a line of `side` to a window of the current layout.
+---@param side string
+---@param line integer
+---@return DiffView.Location?
+function DiffView:_resolve_location(side, line)
+  local layout = self.cur_layout --[[@as Diff1Inline|Diff2 ]]
+  local entry_layout = self.cur_entry.layout --[[@as Diff1Raw ]]
+  local exact = true
+
+  if entry_layout._b_substituted then
+    -- The only window, `b`, shows the old side of a deleted file.
+    if side ~= "a" then
+      return nil
+    end
+    side = "b"
+  elseif side == "a" and not layout.a then
+    -- The inline layout has no window for the old side, whose deleted lines
+    -- are virtual text. Go to where the line is, or was, in the new side.
+    local old_lines = layout._cached_old_lines ---@type string[]?
+    local main = layout:get_main_win()
+    if not (old_lines and #old_lines > 0 and main.file and main.file:is_valid()) then
+      return nil
+    end
+    local new_lines = main.file.nulled and {}
+      or api.nvim_buf_get_lines(main.file.bufnr --[[@as integer ]], 0, -1, false)
+    line = line_map.between(old_lines, new_lines, math.min(line, #old_lines))
+    side, exact = "b", false
+  end
+
+  if not vim.tbl_contains(layout.symbols, side) then
+    return nil
+  end
+  local win = layout[side] ---@type Window?
+  if not (win and win.id and api.nvim_win_is_valid(win.id)) then
+    return nil
+  end
+  -- The null buffer also stands in for binary content and failed loads.
+  if not win.file or (win:is_nulled() and (exact or not win.file.nulled)) then
+    return nil
+  end
+
+  local bufnr = api.nvim_win_get_buf(win.id)
+  local clamped = math.max(1, math.min(line, api.nvim_buf_line_count(bufnr)))
+  return { winid = win.id, bufnr = bufnr, line = clamped, exact = exact and clamped == line }
+end
+
+---Open a file and put the cursor on a line of one of its sides.
+---@param self DiffView
+---@param path string
+---@param opts DiffView.GotoLocationOpts
+---@param callback fun(location?: DiffView.Location, err?: string)
+DiffView.goto_location = async.void(function(self, path, opts, callback)
+  if self.closing:check() or not self:is_cur_tabpage() then
+    callback(nil, ("The diff view is not current, so could not open: %s"):format(path))
+    return
+  end
+
+  local target ---@type FileEntry?
+  for _, file in self.files:iter() do
+    if file.path == path and (opts.kind == nil or file.kind == opts.kind) then
+      target = file
+      break
+    end
+  end
+  if not target then
+    callback(nil, ("Not in this diff: %s"):format(path))
+    return
+  end
+
+  -- Requests for the same file share one open, and may resume in any order.
+  local request = (self._goto_request or 0) + 1
+  self._goto_request = request
+
+  -- `set_file` leaves the panel cursor alone while the panel has focus.
+  local take_focus = opts.focus ~= false
+  local ok, err = async.pawait(self.set_file, self, target, false, take_focus or nil)
+  await(async.scheduler())
+  if not ok then
+    logger:error(err)
+    callback(nil, ("Could not open: %s"):format(path))
+    return
+  end
+  -- Opening a file is abandoned when another is requested meanwhile, or the
+  -- view is closed or left.
+  if
+    self._goto_request ~= request
+    or self.closing:check()
+    or not self:is_cur_tabpage()
+    or self.cur_entry ~= target
+  then
+    callback(nil, ("Could not open: %s"):format(path))
+    return
+  end
+
+  local side = opts.side or "b"
+  local location = self:_resolve_location(side, opts.line or 1)
+  if not location then
+    callback(nil, ("Side '%s' is not shown for: %s"):format(side, path))
+    return
+  end
+
+  api.nvim_win_call(location.winid, function()
+    api.nvim_win_set_cursor(0, { location.line, 0 })
+    vim.cmd("normal! zvzz")
+  end)
+  if take_focus then
+    api.nvim_set_current_win(location.winid)
+  end
+  callback(location)
 end)
 
 ---Get an updated list of files.

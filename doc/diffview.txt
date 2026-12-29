@@ -3045,6 +3045,47 @@ api.set_revs({new_rev_arg}, {opts?})
             sel.set(reviewed)
 <
 
+GOTO_LOCATION API                               *diffview-goto-location-api*
+
+                                                *diffview-goto-location-api-goto_location*
+api.goto_location({path}, {opts?}, {callback?})
+        Open a file in a DiffView and put the cursor on a line of one of
+        its sides. The view must be in the current tabpage.
+
+        Parameters: ~
+            {path}      (string)        File path relative to the VCS root.
+            {opts}      (table|nil)     Optional table with fields:
+                    {side}   (string|nil)   Symbol of the window to go to,
+                                            as shown under
+                                            |diffview-config-view.x.layout|.
+                                            Defaults to "b", the new side.
+                    {line}   (integer|nil)  1-based line number in that
+                                            side. Defaults to 1.
+                    {kind}   (string|nil)   Restrict to a specific file kind
+                                            ("working", "staged",
+                                            "conflicting"). Defaults to the
+                                            first section listing the file.
+                    {focus}  (boolean|nil)  Move focus to the window.
+                                            Defaults to `true`.
+                    {view}   (View|nil)     View to use (defaults to
+                                            current).
+            {callback}  (function|nil)  `fun(location, err)`, called once
+                                        the file is open. On failure,
+                                        `location` is `nil` and `err` says
+                                        why. Otherwise, `location` has:
+                    {winid}  (integer)      The window.
+                    {bufnr}  (integer)      The buffer it shows.
+                    {line}   (integer)      The line the cursor is on.
+                    {exact}  (boolean)      `false` when the requested line
+                                            is not shown and {line} is only
+                                            the nearest place to it. This is
+                                            always so for side "a" in the
+                                            `diff1_inline` layout.
+
+        Example: >lua
+            require("diffview.api").goto_location("src/a.lua", { line = 42 })
+<
+
 ==============================================================================
 
 MAPS                                            *diffview-maps*

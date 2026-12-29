@@ -13,6 +13,7 @@ e.g., by a coding agent:
   - Selected files whose changes differ from when they were marked are shown
     as stale. See |diffview-stale-marks|. `file_panel.expire_marks` (default
     `false`) unmarks them instead.
+  - |diffview-goto-location-api| opens a file at a line of either side.
 
                                                 *diffview.changelog-modify-delete-conflicts*
 
