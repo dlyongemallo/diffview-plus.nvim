@@ -248,4 +248,96 @@ describe("`toggle_stage_entry` on a jj working-copy conflict", function()
       error(err)
     end
   end)
+
+  -- Open `a.txt` of conflicts `a.txt`, `b.txt` and `c.txt`, let `setup` change
+  -- the panel, and resolve `a.txt`. Returns every path opened afterwards.
+  local function resolve_first_of_three(setup)
+    local repo, write = make_conflict_repo({ "a.txt", "b.txt", "c.txt" })
+    local view
+    local opened = {}
+
+    local ok, err = pcall(function()
+      view = open_view(repo)
+      assert.is_true(
+        vim.wait(5000, function()
+          return view.ready and #view.files.conflicting == 3
+        end),
+        "view never surfaced conflict entries"
+      )
+
+      local function entry(path)
+        for _, e in ipairs(view.files.conflicting) do
+          if e.path == path then
+            return e
+          end
+        end
+      end
+
+      setup(view, entry)
+      view:set_file(entry("a.txt"), false, true)
+      assert.is_true(
+        vim.wait(2000, function()
+          return view.cur_entry ~= nil and view.cur_entry.path == "a.txt"
+        end),
+        "could not open `a.txt`"
+      )
+
+      -- `update_files` opens a replacement before the listener's own advance,
+      -- so record every request rather than the first `cur_entry` change.
+      local set_file = view.set_file
+      view.set_file = function(self, file, ...)
+        opened[#opened + 1] = file and file.path
+        return set_file(self, file, ...)
+      end
+
+      -- Only the listener's refresh callback highlights here, after it advances.
+      local fired = false
+      local highlight = view.panel.highlight_cur_file
+      view.panel.highlight_cur_file = function(...)
+        fired = true
+        return highlight(...)
+      end
+
+      write("a.txt", "resolved\n")
+      view.emitter:emit("toggle_stage_entry")
+
+      assert.is_true(
+        vim.wait(5000, function()
+          local in_flight = view:set_file_in_flight()
+          return fired
+            and #view.files.conflicting == 2
+            and not (in_flight and not in_flight:is_done())
+        end),
+        "view did not settle after resolving `a.txt`"
+      )
+    end)
+
+    helpers.close_view(view)
+    vim.schedule(function()
+      pcall(vim.fn.delete, repo, "rf")
+    end)
+    if not ok then
+      error(err)
+    end
+    return opened
+  end
+
+  it("advances in the order set by `set_file_order`", function()
+    local opened = resolve_first_of_three(function(view)
+      view.panel:set_file_order({ "a.txt", "c.txt", "b.txt" })
+    end)
+    assert.is_true(#opened > 0)
+    assert.False(vim.tbl_contains(opened, "b.txt"))
+    assert.equals("c.txt", opened[#opened])
+  end)
+
+  it("skips conflicts hidden by `hide_selected`", function()
+    local opened = resolve_first_of_three(function(view, entry)
+      view.panel:select_file(entry("b.txt"))
+      view.panel.hide_selected = true
+    end)
+    assert.is_true(#opened > 0)
+    assert.False(vim.tbl_contains(opened, "b.txt"))
+    assert.equals("c.txt", opened[#opened])
+  end)
 end)

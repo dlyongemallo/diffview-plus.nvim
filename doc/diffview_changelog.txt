@@ -14,6 +14,7 @@ e.g., by a coding agent:
     as stale. See |diffview-stale-marks|. `file_panel.expire_marks` (default
     `false`) unmarks them instead.
   - |diffview-goto-location-api| opens a file at a line of either side.
+  - |diffview-file-panel-api| annotates files and sets their order.
 
                                                 *diffview.changelog-modify-delete-conflicts*
 

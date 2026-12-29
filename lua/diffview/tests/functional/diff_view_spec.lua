@@ -878,6 +878,11 @@ describe("diffview.scene.views.diff.DiffView", function()
           is_focused = function()
             return false
           end,
+          ordered_file_list = function()
+            local list = vim.list_extend({}, files.conflicting)
+            vim.list_extend(list, files.working)
+            return vim.list_extend(list, files.staged)
+          end,
         },
         adapter = {
           has_staging = function()
