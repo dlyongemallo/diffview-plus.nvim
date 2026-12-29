@@ -3133,6 +3133,38 @@ file_panel.set_order({paths}, {opts?})
                                      style.
             {opts}   (table|nil)     Optional table with a `view` field.
 
+LINE MAP API                                    *diffview-line-map-api*
+
+Follow a line of code from one revision of a file into another, e.g., to keep
+a comment attached to its line after the file changes.
+
+Access via: >lua
+    local line_map = require("diffview.api").line_map
+<
+                                                *diffview-line-map-api-between*
+line_map.between({from_lines}, {to_lines}, {lnum})
+        Diff two revisions, each given as a list of lines, and map {lnum}
+        from the first onto the second.
+
+        Returns: ~
+            `integer`  The line in the second revision.
+            `boolean`  `true` when the diff rewrote or deleted the line. The
+                     integer is then the first line of the rewritten text
+                     or, for a deletion, the line before it (at least 1).
+
+                                                *diffview-line-map-api-map*
+line_map.map({hunks}, {lnum})
+        Same, given the hunks. Use this to map several lines without
+        repeating the diff.
+
+        Parameters: ~
+            {hunks}  (integer[][])  As returned by |vim.diff()| with
+                                    `result_type = "indices"`. Both texts
+                                    given to it must be empty or end with a
+                                    newline, or the last line may wrongly
+                                    count as rewritten.
+            {lnum}   (integer)      Line in the first revision.
+
 ==============================================================================
 
 MAPS                                            *diffview-maps*

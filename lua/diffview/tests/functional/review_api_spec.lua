@@ -349,4 +349,8 @@ describe("diffview.api for review tools", function()
       assert.is_truthy(table.concat(panel_lines()):find("b.txt", 1, true))
     end)
   end)
+
+  it("exposes the line map", function()
+    eq(3, (dv_api.line_map.between({ "x", "y" }, { "new", "x", "y" }, 2)))
+  end)
 end)
