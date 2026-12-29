@@ -64,6 +64,11 @@ end
 ---@return integer
 ---@return boolean # `true` when the two revisions differ over `lnum`.
 function M.between(from_lines, to_lines, lnum)
+  -- `lines_text` cannot express a revision without lines.
+  if #from_lines == 0 or #to_lines == 0 then
+    return 1, #from_lines ~= #to_lines
+  end
+
   local ok, hunks =
     pcall(diff, lines_text(from_lines), lines_text(to_lines), { result_type = "indices" })
 
