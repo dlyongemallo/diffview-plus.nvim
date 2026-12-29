@@ -421,6 +421,7 @@ M.hl_links = {
   FilePanelDeletions = "diffRemoved",
   FilePanelConflicts = "DiagnosticSignWarn",
   FilePanelMarked = "DiagnosticSignInfo",
+  FilePanelMarkedStale = "DiagnosticSignWarn",
   FolderName = "Directory",
   FolderSign = "PreProc",
   Hash = "Identifier",

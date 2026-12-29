@@ -290,6 +290,7 @@ M.defaults = {
   ---@field fold_open string
   ---@field done string
   ---@field selected_file string
+  ---@field stale_file string
   ---@field unselected_file string
   ---@field selected_dir string
   ---@field partially_selected_dir string
@@ -300,6 +301,7 @@ M.defaults = {
   ---@field fold_open? string Sign for an open fold.
   ---@field done? string Sign for a completed item (e.g. resolved conflict).
   ---@field selected_file? string Sign for a selected file mark.
+  ---@field stale_file? string Sign for a selected file whose changes differ from when it was marked.
   ---@field unselected_file? string Sign for an unselected file mark.
   ---@field selected_dir? string Sign for a fully selected directory.
   ---@field partially_selected_dir? string Sign for a partially selected directory.
@@ -309,6 +311,7 @@ M.defaults = {
     fold_open = "",
     done = "✓",
     selected_file = "■",
+    stale_file = "◪",
     unselected_file = "□",
     selected_dir = "■",
     partially_selected_dir = "▣",
@@ -505,6 +508,7 @@ M.defaults = {
   ---@field show boolean
   ---@field always_show_sections boolean
   ---@field always_show_marks boolean
+  ---@field expire_marks boolean
   ---@field mark_placement DiffviewMarkPlacement
   ---@field show_branch_name boolean
 
@@ -517,6 +521,7 @@ M.defaults = {
   ---@field show? boolean Show the file panel when opening Diffview.
   ---@field always_show_sections? boolean Always show Changes and Staged sections even when empty.
   ---@field always_show_marks? boolean Show selection marks even when no files are selected.
+  ---@field expire_marks? boolean Unmark a selected file when it becomes stale, instead of showing it as stale.
   ---@field mark_placement? DiffviewMarkPlacement Where to render selection marks.
   ---@field show_branch_name? boolean Show branch name in the file panel header.
   file_panel = {
@@ -563,6 +568,7 @@ M.defaults = {
     show = true, -- Show the file panel by default when opening Diffview.
     always_show_sections = false, -- Always show Changes and Staged changes sections even when empty.
     always_show_marks = false, -- Show selection marks even when no files are selected.
+    expire_marks = false, -- Unmark a selected file when it becomes stale, instead of showing it as stale.
     mark_placement = "inline", -- Where to show selection marks: "inline" (next to file names) or "sign_column" (in the sign column).
     show_branch_name = false, -- Show branch name in the file panel header.
   },
@@ -1893,6 +1899,9 @@ function M.setup(user_config)
   )
   validate.boolean(file_panel, "always_show_marks", d.file_panel.always_show_marks, {
     path = "file_panel.always_show_marks",
+  })
+  validate.boolean(file_panel, "expire_marks", d.file_panel.expire_marks, {
+    path = "file_panel.expire_marks",
   })
   validate.enum(
     file_panel,

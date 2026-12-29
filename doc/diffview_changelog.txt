@@ -5,6 +5,15 @@ CHANGELOG
 
 NOTE: Breaking changes and notable feature additions are listed here.
 
+                                                *diffview.changelog-review-api*
+
+New building blocks for reviewing changes that are still being rewritten,
+e.g., by a coding agent:
+
+  - Selected files whose changes differ from when they were marked are shown
+    as stale. See |diffview-stale-marks|. `file_panel.expire_marks` (default
+    `false`) unmarks them instead.
+
                                                 *diffview.changelog-modify-delete-conflicts*
 
 ISSUE: https://github.com/dlyongemallo/diffview.nvim/issues/282

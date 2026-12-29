@@ -79,20 +79,23 @@ end
 ---@param scope_key string
 ---@return string[] selection_keys
 ---@return boolean hide
+---@return table<string, string> fingerprints # What each selected file's changes were when it was marked. See `diff_fingerprint`.
 function M.load(scope_key)
   local store = read_store(M.get_path())
   local scope = store[scope_key]
   if type(scope) == "table" and type(scope.selections) == "table" then
-    return scope.selections, scope.hide == true
+    local fingerprints = type(scope.fingerprints) == "table" and scope.fingerprints or {}
+    return scope.selections, scope.hide == true, fingerprints
   end
-  return {}, false
+  return {}, false, {}
 end
 
 ---Save selection keys and hide state for a given scope.
 ---@param scope_key string
 ---@param selection_keys string[]
 ---@param hide boolean?
-function M.save(scope_key, selection_keys, hide)
+---@param fingerprints table<string, string>?
+function M.save(scope_key, selection_keys, hide, fingerprints)
   local path = M.get_path()
   local store = read_store(path)
   if #selection_keys == 0 and not hide then
@@ -101,6 +104,7 @@ function M.save(scope_key, selection_keys, hide)
     store[scope_key] = {
       selections = selection_keys,
       hide = hide or false,
+      fingerprints = fingerprints and next(fingerprints) and fingerprints or nil,
       timestamp = os.time(),
     }
   end

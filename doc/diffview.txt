@@ -919,6 +919,10 @@ signs                                           *diffview-config-signs*
             {selected_file} (string)
                 Sign shown next to selected files.
 
+            {stale_file} (string)
+                Sign shown next to selected files that are stale. See
+                |diffview-stale-marks|.
+
             {unselected_file} (string)
                 Sign shown next to unselected files. Only rendered
                 when at least one file is selected, unless
@@ -936,6 +940,25 @@ signs                                           *diffview-config-signs*
                 Sign shown next to directories where no files are
                 selected. Only rendered when at least one file is
                 selected, unless `always_show_marks` is enabled.
+
+                                                *diffview-stale-marks*
+        A selected file is stale when its changes differ from when it was
+        marked, e.g., because it was rewritten after you reviewed it. It
+        stays selected, but is shown with `signs.stale_file` and the
+        `DiffviewFilePanelMarkedStale` highlight group, is counted at the
+        bottom of the file panel, and is not hidden along with the other
+        reviewed files. Toggling its selection marks it as
+        reviewed again, rather than unmarking it.
+
+        This is checked whenever the file list is refreshed. Only the added
+        and removed lines are compared, so rebasing does not make a file
+        stale if its own changes are the same, and undoing the rewrite makes
+        it current again. With |diffview-config-persist_selections|, changes
+        made while Neovim was closed are detected too. Files whose content
+        is supplied by another plugin, or is over 5 MiB, never become stale.
+        For a conflicted file, only its content in the working tree is
+        compared, so a change to the merge inputs alone goes unnoticed.
+        See also `expire_marks` under |diffview-config-file_panel|.
 
 persist_selections                              *diffview-config-persist_selections*
         Type: `table`, Default: `{ enabled = false, path = nil }`
@@ -1597,6 +1620,13 @@ file_panel                                      *diffview-config-file_panel*
                 Show selection marks even when no files are selected.
                 When `false`, marks only appear once at least one file
                 is selected. Default: `false`
+
+            {expire_marks} (boolean)
+                Unmark a selected file when it becomes stale (see
+                |diffview-stale-marks|), instead of showing it as stale.
+                Note that editing or partially staging a file also makes
+                it stale, which matters if you select files in order to
+                stage them together. Default: `false`
 
             {mark_placement} ("inline"|"sign_column")
                 Where to render selection marks. `"inline"` places
@@ -2694,6 +2724,8 @@ toggle_select_entry                             *diffview-actions-toggle_select_
         Toggle file selection for multi-file operations. When used on a
         directory (tree view), selects all files under it if any are
         unselected, or deselects all if every file is already selected.
+        A stale file (see |diffview-stale-marks|) is marked as reviewed
+        again instead of being deselected.
         Also works in visual mode to toggle all files in the selected
         line range. In normal mode, selecting moves the cursor to the
         nearest visible unselected file (the file below wins ties);
@@ -2701,7 +2733,7 @@ toggle_select_entry                             *diffview-actions-toggle_select_
         directory). When files are selected, `toggle_stage_entry` and
         `restore_entry` will operate on all selected files as a batch.
         Selection marks are shown using `signs.selected_file`,
-        `signs.unselected_file`, `signs.selected_dir`,
+        `signs.stale_file`, `signs.unselected_file`, `signs.selected_dir`,
         `signs.partially_selected_dir`, and `signs.unselected_dir`.
         Selections are preserved across tab switches and file list
         refreshes. Selections are cleared after a batch operation.
@@ -2838,7 +2870,8 @@ For information on how to use User autocommands, see |User|.
 `DiffviewSelectionChanged`
                       Fires after file selections change in the file panel.
                       This includes toggling, selecting, deselecting, clearing,
-                      and pruning of selections.
+                      and pruning of selections, and a selected file
+                      becoming or ceasing to be stale.
 
 SELECTIONS API                                  *diffview-selections-api*
 
@@ -2858,10 +2891,11 @@ query functions return empty/falsy values and mutation functions are no-ops.
 
                                                 *diffview-selections-api-get*
 selections.get({view?})
-        Return a list of selected files with `path` and `kind` fields.
+        Return a list of selected files with `path`, `kind` and `stale`
+        fields. See |diffview-stale-marks|.
 
         Returns: ~
-            `{ path: string, kind: string }[]`
+            `{ path: string, kind: string, stale: boolean }[]`
 
         Example: >lua
             local sel = require("diffview.api").selections
@@ -2888,6 +2922,15 @@ selections.is_selected({path}, {opts?})
                     {kind}  (string|nil)  Restrict to a specific file kind
                                           ("working", "staged", "conflicting").
                     {view}  (View|nil)    View to query.
+
+        Returns: ~
+            `boolean`
+
+                                                *diffview-selections-api-is_stale*
+selections.is_stale({path}, {opts?})
+        Check whether the file at {path} is selected but stale. See
+        |diffview-stale-marks|. Takes the same parameters as
+        |diffview-selections-api-is_selected|.
 
         Returns: ~
             `boolean`

@@ -13,6 +13,7 @@ local PerfTimer = lazy.access("diffview.perf", "PerfTimer") ---@type PerfTimer|L
 local StandardView = lazy.access("diffview.scene.views.standard.standard_view", "StandardView") ---@type StandardView|LazyModule
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local debounce = lazy.require("diffview.debounce") ---@module "diffview.debounce"
+local diff_fingerprint = lazy.require("diffview.diff_fingerprint") ---@module "diffview.diff_fingerprint"
 local utils = lazy.require("diffview.utils") ---@module "diffview.utils"
 local vcs_utils = lazy.require("diffview.vcs.utils") ---@module "diffview.vcs.utils"
 local File = lazy.access("diffview.vcs.file", "File") ---@type vcs.File|LazyModule
@@ -54,6 +55,12 @@ local same_rev = lazy.access(rev_lib, "same_rev") --[[@as fun(a: Rev?, b: Rev?):
 ---@field valid boolean
 ---@field update_needed? boolean # Set by external listeners to force a refresh on next redraw.
 ---@field watcher uv_fs_poll_t # UV fs poll handle.
+---@field _mark_baselines table<string, DiffView.MarkBaseline> # Keyed by `FilePanel.selection_key`.
+---@field _fingerprint_memos table<string, diffview.DiffFingerprint.Memo> # Keyed by `FilePanel.selection_key`.
+---@field _seen_stale table<string, true> # Files last reported as stale or expired, and not marked anew since. Keyed by `FilePanel.selection_key`.
+---@field _marks_unchecked? boolean # `_check_marks` skipped a file whose baseline was still pending.
+---@field _refreshing_marks? boolean # A `refresh_marks` pass is running.
+---@field _refresh_marks_again? boolean # `refresh_marks` was called during a running pass.
 local DiffView = oop.create_class("DiffView", StandardView.__get())
 
 ---DiffView constructor
@@ -330,6 +337,255 @@ function DiffView:file_open_post(e, new_entry, old_entry)
   end
 end
 
+---What a file's changes were when it was marked.
+---@class DiffView.MarkBaseline
+---@field fingerprint? string # `nil` while pending.
+---@field stale? boolean # Whether the file was last found to be stale.
+
+---Add baselines from the selection store, keeping any already recorded.
+---@param fingerprints table<string, string>
+function DiffView:_load_mark_baselines(fingerprints)
+  self._mark_baselines = self._mark_baselines or {}
+  for key, fingerprint in pairs(fingerprints) do
+    if self.panel.selected_files[key] and not self._mark_baselines[key] then
+      self._mark_baselines[key] = { fingerprint = fingerprint }
+    end
+  end
+end
+
+---Compute a fingerprint, treating an error like unreadable content.
+---@param self DiffView
+---@param request diffview.DiffFingerprint.Request
+---@param memo diffview.DiffFingerprint.Memo?
+---@param callback fun(fingerprint: string?, memo: diffview.DiffFingerprint.Memo?)
+DiffView._compute_fingerprint = async.wrap(function(self, request, memo, callback)
+  local ok, fingerprint, new_memo =
+    async.pawait(diff_fingerprint.compute, self.adapter, request, memo)
+  if not ok then
+    logger:error("[DiffView] Failed to fingerprint a file: " .. tostring(fingerprint))
+    callback(nil)
+    return
+  end
+  callback(fingerprint, new_memo)
+end, 4)
+
+---@param self DiffView
+---@param pending { key: string, baseline: DiffView.MarkBaseline, request: diffview.DiffFingerprint.Request }[]
+DiffView._record_mark_baselines = async.void(function(self, pending)
+  self._fingerprint_memos = self._fingerprint_memos or {}
+  for _, item in ipairs(pending) do
+    -- Reusing a memo would skip noticing a replacement, unless the content is
+    -- too large to compare anyway. A file left without a baseline is queued
+    -- again on each change of the marks.
+    local memo = self._fingerprint_memos[item.key]
+    local large = memo and not memo.fingerprint and memo or nil
+    local fingerprint, new_memo = await(self:_compute_fingerprint(item.request, large))
+    if new_memo and not new_memo.fingerprint then
+      self._fingerprint_memos[item.key] = new_memo
+    end
+    item.baseline.fingerprint = fingerprint
+    if not fingerprint and self._mark_baselines[item.key] == item.baseline then
+      -- Let the next refresh adopt a baseline.
+      self._mark_baselines[item.key] = nil
+    end
+  end
+  await(async.scheduler())
+  if self._marks_unchecked and not self.closing:check() then
+    self._marks_unchecked = nil
+    self:refresh_marks()
+  end
+  if self._save_selections then
+    self._save_selections()
+  elseif self.closing:check() and self._selection_scope_key then
+    self:_save_late_fingerprints(pending)
+  end
+end)
+
+---Save fingerprints that were still being computed when the view closed. The
+---store may have changed since, so only add what it lacks.
+---@param recorded { key: string, baseline: DiffView.MarkBaseline }[]
+function DiffView:_save_late_fingerprints(recorded)
+  local selection_store = require("diffview.selection_store")
+  local keys, hide, fingerprints = selection_store.load(self._selection_scope_key)
+  local added = false
+  for _, item in ipairs(recorded) do
+    if
+      item.baseline.fingerprint
+      -- The file may have been marked anew since.
+      and self._mark_baselines[item.key] == item.baseline
+      and not fingerprints[item.key]
+      and vim.tbl_contains(keys, item.key)
+    then
+      fingerprints[item.key] = item.baseline.fingerprint
+      added = true
+    end
+  end
+  if added then
+    selection_store.save(self._selection_scope_key, keys, hide, fingerprints)
+  end
+end
+
+---Record what newly marked files look like, and forget unmarked ones. A
+---baseline found stale whose flag was cleared belongs to a file marked anew.
+function DiffView:_update_mark_baselines()
+  local baselines = self._mark_baselines or {}
+  self._mark_baselines = baselines
+  self._seen_stale = self._seen_stale or {}
+  local selected = self.panel.selected_files
+  local stale_files = self.panel.stale_files
+  for key, baseline in pairs(baselines) do
+    if not selected[key] or (baseline.stale and not stale_files[key]) then
+      baselines[key] = nil
+      stale_files[key] = nil
+    end
+  end
+
+  local pending = {}
+  for _, file in self.panel.files:iter() do
+    local key = FilePanel.selection_key(file)
+    if selected[key] and not baselines[key] then
+      -- The buffer holds what was reviewed. The file on disk may already have
+      -- been rewritten. Once the user was told so, a buffer that is not on
+      -- display no longer counts.
+      local request = diff_fingerprint.request(file, {
+        unmodified = self._seen_stale[key] and "displayed" or "loaded",
+        marking = true,
+      })
+      self._seen_stale[key] = nil
+      if request then
+        baselines[key] = {}
+        pending[#pending + 1] = { key = key, baseline = baselines[key], request = request }
+      end
+    end
+  end
+  if #pending > 0 then
+    self:_record_mark_baselines(pending)
+  end
+end
+
+---@class DiffView.MarkCheck
+---@field file FileEntry
+---@field key string
+---@field baseline DiffView.MarkBaseline
+---@field stale boolean
+
+---Compare the marked files' changes with what they were when marked. Files that
+---cannot be compared are left out.
+---@param self DiffView
+---@param callback fun(checks: DiffView.MarkCheck[])
+DiffView._check_marks = async.wrap(function(self, callback)
+  self._mark_baselines = self._mark_baselines or {}
+  self._fingerprint_memos = self._fingerprint_memos or {}
+  self._marks_unchecked = nil
+  local checks = {}
+
+  for _, file in ipairs(self.panel:get_selected_files()) do
+    if self.closing:check() then
+      break
+    end
+    local key = FilePanel.selection_key(file)
+    local baseline = self._mark_baselines[key]
+    local request = diff_fingerprint.request(file)
+    if request and baseline and not baseline.fingerprint then
+      self._marks_unchecked = true
+    end
+    if request and (baseline == nil or baseline.fingerprint) then
+      local fingerprint, memo =
+        await(self:_compute_fingerprint(request, self._fingerprint_memos[key]))
+      await(async.scheduler())
+      -- Kept even if this pass is superseded, so that the next one is faster.
+      self._fingerprint_memos[key] = memo
+      if self._refresh_marks_again then
+        break
+      end
+
+      if fingerprint and self.panel.selected_files[key] then
+        if baseline then
+          checks[#checks + 1] = {
+            file = file,
+            key = key,
+            baseline = baseline,
+            stale = baseline.fingerprint ~= fingerprint,
+          }
+        elseif not self._mark_baselines[key] then
+          -- A mark saved without a fingerprint: count from now.
+          self._mark_baselines[key] = { fingerprint = fingerprint }
+          if self._save_selections then
+            self._save_selections()
+          end
+        end
+      end
+    end
+  end
+
+  callback(checks)
+end)
+
+---Act on checked marks: flag the stale ones, or unmark them when
+---`file_panel.expire_marks` is set.
+---@param checks DiffView.MarkCheck[]
+function DiffView:_apply_mark_checks(checks)
+  local expire = config.get_config().file_panel.expire_marks
+  local stale_files = self.panel.stale_files
+  local seen_stale = self._seen_stale or {}
+  self._seen_stale = seen_stale
+  local changed, expired = false, {}
+
+  self.panel:batch_selection(function()
+    for _, check in ipairs(checks) do
+      -- The file may have been marked anew while others were checked.
+      if self._mark_baselines[check.key] == check.baseline then
+        seen_stale[check.key] = check.stale or nil
+        if check.stale and expire then
+          self.panel:deselect_file(check.file)
+          expired[#expired + 1] = check.file.path
+        elseif check.stale ~= (stale_files[check.key] or false) then
+          stale_files[check.key] = check.stale or nil
+          check.baseline.stale = check.stale
+          changed = true
+        end
+      end
+    end
+  end)
+
+  if (changed or #expired > 0) and self.panel:buf_loaded() then
+    self.panel:render()
+    self.panel:redraw()
+    if self.panel.hide_selected then
+      self.panel:reconstrain_cursor()
+    end
+  end
+  if #expired > 0 then
+    utils.info(("Changed since marked: %s"):format(table.concat(expired, ", ")))
+  elseif changed then
+    DiffviewGlobal.emitter:emit("selection_changed", self)
+  end
+end
+
+---Update which marked files are stale.
+---@param self DiffView
+DiffView.refresh_marks = async.void(function(self)
+  if self._refreshing_marks then
+    self._refresh_marks_again = true
+    return
+  end
+  self._refreshing_marks = true
+
+  repeat
+    self._refresh_marks_again = false
+    local ok, checks = async.pawait(self._check_marks, self)
+    await(async.scheduler())
+
+    if not ok then
+      logger:error("[DiffView] Failed to check marked files: " .. tostring(checks))
+    elseif not (self.closing:check() or self._refresh_marks_again) then
+      self:_apply_mark_checks(checks)
+    end
+  until not self._refresh_marks_again or self.closing:check()
+
+  self._refreshing_marks = false
+end)
+
 ---Wire up selection change events and, when enabled, persistence.
 function DiffView:_init_selection_events()
   local conf = config.get_config()
@@ -340,10 +596,11 @@ function DiffView:_init_selection_events()
     self._selection_scope_key = selection_store.scope_key(self.adapter.ctx.toplevel, self.rev_arg)
 
     -- Load previously saved selections and hide state.
-    local saved, saved_hide = selection_store.load(self._selection_scope_key)
+    local saved, saved_hide, fingerprints = selection_store.load(self._selection_scope_key)
     for _, key in ipairs(saved) do
       self.panel.selected_files[key] = true
     end
+    self:_load_mark_baselines(fingerprints)
     if saved_hide then
       self.panel.hide_selected = true
     end
@@ -357,6 +614,7 @@ function DiffView:_init_selection_events()
   -- Always wire the panel callback so the User event fires regardless of
   -- whether persistence is enabled.
   self.panel.on_selection_changed = function(_)
+    self:_update_mark_baselines()
     if self._save_selections then
       self._save_selections()
     end
@@ -372,7 +630,13 @@ function DiffView:_save_selections_now()
   local selection_store = require("diffview.selection_store")
   local keys = vim.tbl_keys(self.panel.selected_files)
   table.sort(keys)
-  selection_store.save(self._selection_scope_key, keys, self.panel.hide_selected)
+  local fingerprints = {}
+  for key, baseline in pairs(self._mark_baselines or {}) do
+    if self.panel.selected_files[key] then
+      fingerprints[key] = baseline.fingerprint
+    end
+  end
+  selection_store.save(self._selection_scope_key, keys, self.panel.hide_selected, fingerprints)
 end
 
 ---Replace the revision range for this view in-place and refresh the file
@@ -414,10 +678,11 @@ function DiffView:set_revs(new_rev_arg, opts)
     -- If the new scope already has saved selections, merge them with the
     -- current in-memory set so nothing is lost.
     if old_scope ~= self._selection_scope_key then
-      local saved, saved_hide = selection_store.load(self._selection_scope_key)
+      local saved, saved_hide, fingerprints = selection_store.load(self._selection_scope_key)
       for _, key in ipairs(saved) do
         self.panel.selected_files[key] = true
       end
+      self:_load_mark_baselines(fingerprints)
       self.panel.hide_selected = saved_hide
 
       -- Persist under the new scope key so selections survive a restart.

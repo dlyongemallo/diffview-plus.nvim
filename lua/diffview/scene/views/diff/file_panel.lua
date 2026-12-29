@@ -19,6 +19,7 @@ local M = {}
 ---@field constrain_cursor function
 ---@field help_mapping string
 ---@field selected_files table<string, true>
+---@field stale_files table<string, true> # Selected files whose changes differ from when they were marked. Keyed like `selected_files`.
 ---@field hide_selected boolean
 ---@field on_selection_changed fun(selected_files: table<string, true>)?
 local FilePanel = oop.create_class("FilePanel", Panel)
@@ -58,6 +59,7 @@ function FilePanel:init(adapter, files, path_args, rev_pretty_name)
   self.listing_style = conf.file_panel.listing_style
   self.tree_options = conf.file_panel.tree_options
   self.selected_files = {}
+  self.stale_files = {}
   self.hide_selected = false
   self.is_loading = true
 
@@ -167,13 +169,14 @@ function FilePanel:update_components()
   })
 end
 
+---@param include? FileEntry # List this file even if it is hidden.
 ---@return FileEntry[]
-function FilePanel:ordered_file_list()
+function FilePanel:ordered_file_list(include)
   if self.listing_style == "list" then
     local list = {}
 
     for _, file in self.files:iter() do
-      if not (self.hide_selected and self:is_selected(file)) then
+      if file == include or not self:is_hidden(file) then
         list[#list + 1] = file
       end
     end
@@ -188,7 +191,7 @@ function FilePanel:ordered_file_list()
 
     local result = {}
     for _, node in ipairs(nodes) do
-      if node.data and not (self.hide_selected and self:is_selected(node.data)) then
+      if node.data and (node.data == include or not self:is_hidden(node.data)) then
         result[#result + 1] = node.data
       end
     end
@@ -197,21 +200,24 @@ function FilePanel:ordered_file_list()
 end
 
 ---Toggle the hide-selected filter.
----When active, marked (reviewed) files are hidden from the file panel.
+---When active, marked (reviewed) files are hidden from the file panel, except
+---stale ones.
 function FilePanel:toggle_hide_selected()
   self.hide_selected = not self.hide_selected
 end
 
----Count selected files across every kind.
----@return integer
-function FilePanel:count_selected()
-  local count = 0
+---Count hidden and stale files across every kind.
+---@return integer hidden, integer stale
+function FilePanel:count_marked()
+  local hidden, stale = 0, 0
   for _, file in self.files:iter() do
-    if self:is_selected(file) then
-      count = count + 1
+    if self:is_hidden(file) then
+      hidden = hidden + 1
+    elseif self:is_stale(file) then
+      stale = stale + 1
     end
   end
-  return count
+  return hidden, stale
 end
 
 ---Count visible (non-hidden) files for a given kind.
@@ -228,7 +234,7 @@ function FilePanel:count_visible(kind)
   end
   local hidden = 0
   for _, file in ipairs(files) do
-    if self:is_selected(file) then
+    if self:is_hidden(file) then
       hidden = hidden + 1
     end
   end
@@ -246,50 +252,52 @@ function FilePanel:set_cur_file(file)
   end
 end
 
-function FilePanel:prev_file()
-  local files = self:ordered_file_list()
+---Move `v:count1` files forward (`step` 1) or backward (`step` -1).
+---@param step 1|-1
+---@return FileEntry?
+function FilePanel:_step_file(step)
+  -- The current file may be hidden, e.g., when it stops being stale.
+  local files = self:ordered_file_list(self.cur_file)
   if not self.cur_file and self.files:len() > 0 then
     self:set_cur_file(files[1])
     return self.cur_file
   end
 
   local i = utils.vec_indexof(files, self.cur_file)
-  if i ~= -1 then
-    local new_idx
-    if config.get_config().wrap_entries then
-      new_idx = (i - vim.v.count1 - 1) % #files + 1
-    else
-      new_idx = math.max(i - vim.v.count1, 1)
-      if new_idx == i then
-        return
-      end
-    end
-    self:set_cur_file(files[new_idx])
-    return self.cur_file
+  if i == -1 then
+    return
   end
+  -- A hidden current file only tells where to start from: going forward
+  -- starts from the visible file before it.
+  if self:is_hidden(self.cur_file) then
+    table.remove(files, i)
+    if step > 0 then
+      i = i - 1
+    end
+  end
+  if #files == 0 then
+    return
+  end
+
+  local new_idx = i + step * vim.v.count1
+  if config.get_config().wrap_entries then
+    new_idx = (new_idx - 1) % #files + 1
+  else
+    new_idx = math.max(math.min(new_idx, #files), 1)
+    if new_idx == i then
+      return
+    end
+  end
+  self:set_cur_file(files[new_idx])
+  return self.cur_file
+end
+
+function FilePanel:prev_file()
+  return self:_step_file(-1)
 end
 
 function FilePanel:next_file()
-  local files = self:ordered_file_list()
-  if not self.cur_file and self.files:len() > 0 then
-    self:set_cur_file(files[1])
-    return self.cur_file
-  end
-
-  local i = utils.vec_indexof(files, self.cur_file)
-  if i ~= -1 then
-    local new_idx
-    if config.get_config().wrap_entries then
-      new_idx = (i + vim.v.count1 - 1) % #files + 1
-    else
-      new_idx = math.min(i + vim.v.count1, #files)
-      if new_idx == i then
-        return
-      end
-    end
-    self:set_cur_file(files[new_idx])
-    return self.cur_file
-  end
+  return self:_step_file(1)
 end
 
 ---Get the item (file or directory) at a given line number.
@@ -540,10 +548,12 @@ function FilePanel:_notify_selection_changed()
   end
 end
 
----Select a file entry.
+---Select a file entry. A stale one counts as marked anew.
 ---@param file FileEntry
 function FilePanel:select_file(file)
-  self.selected_files[FilePanel.selection_key(file)] = true
+  local key = FilePanel.selection_key(file)
+  self.selected_files[key] = true
+  self.stale_files[key] = nil
   self:_notify_selection_changed()
 end
 
@@ -554,22 +564,35 @@ function FilePanel:deselect_file(file)
   self:_notify_selection_changed()
 end
 
----Toggle selection for a file entry.
+---Toggle selection for a file entry. A stale one is marked anew rather than
+---deselected.
 ---@param file FileEntry
 function FilePanel:toggle_selection(file)
-  local key = FilePanel.selection_key(file)
-  if self.selected_files[key] then
-    self.selected_files[key] = nil
+  if self:is_selected(file) and not self:is_stale(file) then
+    self:deselect_file(file)
   else
-    self.selected_files[key] = true
+    self:select_file(file)
   end
-  self:_notify_selection_changed()
 end
 
 ---@param file FileEntry
 ---@return boolean
 function FilePanel:is_selected(file)
   return self.selected_files[FilePanel.selection_key(file)] == true
+end
+
+---Whether a file is selected but its changes differ from when it was marked.
+---@param file FileEntry
+---@return boolean
+function FilePanel:is_stale(file)
+  return self:is_selected(file) and self.stale_files[FilePanel.selection_key(file)] == true
+end
+
+---Whether the hide-selected filter leaves a file out of the panel.
+---@param file FileEntry
+---@return boolean
+function FilePanel:is_hidden(file)
+  return self.hide_selected and self:is_selected(file) and not self:is_stale(file)
 end
 
 ---Return true when at least one file is selected.
@@ -581,30 +604,32 @@ end
 ---Return the selection state of a directory's files.
 ---@param dir_data DirData
 ---@return "all"|"some"|"none"
+---@return boolean stale # Whether any of the files is stale.
 function FilePanel:dir_selection_state(dir_data)
   if not dir_data._node then
-    return "none"
+    return "none", false
   end
   local leaves = dir_data._node:leaves()
   if #leaves == 0 then
-    return "none"
+    return "none", false
   end
-  local selected, total = 0, 0
+  local selected, total, stale = 0, 0, false
   for _, leaf in ipairs(leaves) do
     if leaf.data then
       total = total + 1
       if self:is_selected(leaf.data) then
         selected = selected + 1
+        stale = stale or self:is_stale(leaf.data)
       end
     end
   end
   if selected == 0 then
-    return "none"
+    return "none", false
   end
   if selected == total then
-    return "all"
+    return "all", stale
   end
-  return "some"
+  return "some", stale
 end
 
 ---Get all currently selected files.

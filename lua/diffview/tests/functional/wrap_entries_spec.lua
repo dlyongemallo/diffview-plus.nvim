@@ -208,7 +208,9 @@ describe("diffview.wrap_entries", function()
           end,
         },
         ordered_file_list = FilePanel.ordered_file_list,
+        is_hidden = FilePanel.is_hidden,
         set_cur_file = FilePanel.set_cur_file,
+        _step_file = FilePanel._step_file,
         next_file = FilePanel.next_file,
         prev_file = FilePanel.prev_file,
       }
@@ -259,6 +261,47 @@ describe("diffview.wrap_entries", function()
         local fp = make_file_panel({ "a", "b", "c" }, 1)
         local result = fp:prev_file()
         eq(nil, result)
+      end)
+    end)
+
+    describe("when the current file is hidden", function()
+      local function make_hidden(cur_idx)
+        local fp = make_file_panel({ "a", "b", "c" }, cur_idx)
+        local hidden = files[cur_idx]
+        fp.is_hidden = function(_, file)
+          return file == hidden
+        end
+        return fp
+      end
+
+      ---Call `method` with `count` as `v:count1`.
+      local function counted(fp, method, count)
+        local lhs, result = "<Plug>(diffview-test-step)", nil
+        vim.keymap.set("n", lhs, function()
+          result = fp[method](fp)
+        end)
+        vim.api.nvim_feedkeys(count .. vim.keycode(lhs), "x", false)
+        vim.keymap.del("n", lhs)
+        return result and result.name
+      end
+
+      it("counts only the visible files when wrapping", function()
+        config.setup({ wrap_entries = true })
+        for count, name in ipairs({ "b", "c", "b", "c" }) do
+          eq(name, counted(make_hidden(1), "next_file", count))
+        end
+        for count, name in ipairs({ "c", "b", "c", "b" }) do
+          eq(name, counted(make_hidden(1), "prev_file", count))
+        end
+      end)
+
+      it("moves only past visible files without wrapping", function()
+        config.setup({ wrap_entries = false })
+        eq("b", counted(make_hidden(1), "next_file", 1))
+        eq("c", counted(make_hidden(1), "next_file", 3))
+        eq(nil, counted(make_hidden(1), "prev_file", 1))
+        eq("b", counted(make_hidden(3), "prev_file", 1))
+        eq(nil, counted(make_hidden(3), "next_file", 1))
       end)
     end)
   end)
