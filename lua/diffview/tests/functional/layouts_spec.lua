@@ -2501,4 +2501,33 @@ describe("diffview.scene.layouts.diff_1_inline working-tree old side", function(
       end
     end)
   )
+
+  local function refreshed_old_lines(expected)
+    view:update_files()
+    assert.is_true(vim.wait(10000, function()
+      return vim.deep_equal(view.cur_layout._cached_old_lines, expected)
+    end))
+  end
+
+  it("re-reads the working-tree old side on refresh", function()
+    open({ "HEAD..change", "--imply-local" })
+    helpers.write(repo, "file.txt", { "one", "two", "three", "four" })
+    refreshed_old_lines({ "one", "two", "three", "four" })
+    eq({ { 2, 1, 2, 1 }, { 4, 1, 3, 0 } }, inline_diff.get_hunks(view.cur_layout.b.file.bufnr))
+  end)
+
+  it("re-reads the index old side on refresh", function()
+    helpers.write(repo, "file.txt", { "ONE", "two", "THREE" })
+    open({})
+    eq(RevType.STAGE, view.cur_layout.a_file.rev.type)
+    -- Stage only the first change, from outside the work tree so the file
+    -- list doesn't change.
+    local staged = vim.fn.tempname()
+    vim.fn.writefile({ "ONE", "two", "three" }, staged)
+    local blob = helpers.run({ "git", "hash-object", "-w", staged }, repo)
+    vim.fn.delete(staged)
+    helpers.run({ "git", "update-index", "--cacheinfo", "100644," .. blob .. ",file.txt" }, repo)
+    refreshed_old_lines({ "ONE", "two", "three" })
+    eq({ { 3, 1, 3, 1 } }, inline_diff.get_hunks(view.cur_layout.b.file.bufnr))
+  end)
 end)

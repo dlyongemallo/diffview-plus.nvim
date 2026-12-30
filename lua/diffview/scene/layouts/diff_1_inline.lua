@@ -9,6 +9,7 @@ local oop = require("diffview.oop")
 
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local inline_diff = lazy.require("diffview.scene.inline_diff") ---@module "diffview.scene.inline_diff"
+local RevType = lazy.access("diffview.vcs.rev", "RevType") ---@type RevType|LazyModule
 local Window = lazy.access("diffview.scene.window", "Window") ---@type Window|LazyModule
 
 local api = vim.api
@@ -288,6 +289,28 @@ Diff1Inline._load_old_lines = async.wrap(function(self, callback)
   end
 
   callback(data)
+end)
+
+---Re-read an old side that can change without the entry being replaced (the
+---index, the working tree, or a rev that follows `HEAD`) and repaint. Called
+---when a refresh keeps the current entry, since `_cached_old_lines` would
+---otherwise go stale.
+---@param self Diff1Inline
+Diff1Inline.reload_old_side = async.void(function(self)
+  local a = self.a_file
+  if not a or (a.rev.type == RevType.COMMIT and not a.rev.track_head) then
+    return
+  end
+  -- Not bumped: that would cancel an open still in flight. The old cache
+  -- serves repaints until the new lines arrive.
+  local generation = self._render_generation
+  local old_lines = await(self:_load_old_lines())
+  await(async.scheduler())
+  if not self:_is_active_render(generation) or self.a_file ~= a then
+    return
+  end
+  self._cached_old_lines = old_lines
+  self:_repaint()
 end)
 
 ---Build the options table forwarded to `inline_diff.render`. Merges the

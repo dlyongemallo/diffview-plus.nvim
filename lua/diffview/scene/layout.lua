@@ -342,6 +342,13 @@ function Layout:owned_files()
   return out
 end
 
+---Return every file the layout holds: the windowed ones, including borrowed
+---ones, and owned ones without a window (e.g., `Diff1Inline.a_file`).
+---@return vcs.File[]
+function Layout:all_files()
+  return utils.vec_union(self:files(), self:owned_files())
+end
+
 ---Look up the file the layout assigns to `sym`. Default behaviour reads
 ---`self[sym].file`; subclasses with files outside the window set can
 ---override to expose them (used by `FileEntry:convert_layout`).
