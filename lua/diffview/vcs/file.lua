@@ -912,11 +912,12 @@ File.create_buffer = async.wrap(function(self, callback)
     end
 
     local data_err, lines = await(self:produce_data())
+    -- Ensure the cleanup below and the caller don't run in the job's fast
+    -- callback.
+    await(async.scheduler())
     if data_err then
       error(table.concat(data_err, "\n"))
     end
-
-    await(async.scheduler())
 
     -- If the file was deactivated while produce_data was running, bail
     -- out. The outer handler wipes `created_fresh_bufnr`.
