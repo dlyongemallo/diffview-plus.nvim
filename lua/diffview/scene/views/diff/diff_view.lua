@@ -949,8 +949,7 @@ function DiffView:_resolve_location(side, line)
     if not (old_lines and #old_lines > 0 and main.file and main.file:is_valid()) then
       return nil
     end
-    local new_lines = main.file.nulled and {}
-      or api.nvim_buf_get_lines(main.file.bufnr --[[@as integer ]], 0, -1, false)
+    local new_lines = main.file.nulled and {} or utils.buf_lines(main.file.bufnr --[[@as integer ]])
     line = line_map.between(old_lines, new_lines, math.min(line, #old_lines))
     side, exact = "b", false
   end

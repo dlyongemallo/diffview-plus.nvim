@@ -2502,6 +2502,43 @@ describe("diffview.scene.layouts.diff_1_inline working-tree old side", function(
     end)
   )
 
+  it("treats an empty loaded old side as having no lines", function()
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/file.txt"))
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, {})
+    eq({ "" }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+    open({ "HEAD..change", "--imply-local" })
+    local layout = view.cur_layout
+    eq({}, layout._cached_old_lines)
+    eq({ { 0, 0, 1, 3 } }, inline_diff.get_hunks(layout.b.file.bufnr))
+
+    -- Give the old side a buffer, as a side-by-side layout would have.
+    async.void(function()
+      async.await(layout.a_file:create_buffer())
+    end)()
+    assert.is_true(vim.wait(5000, function()
+      return layout.a_file:is_valid()
+    end))
+    layout._cached_old_lines = nil
+    layout:reload_old_side()
+    assert.is_true(vim.wait(5000, function()
+      return layout._cached_old_lines ~= nil
+    end))
+    eq({}, layout._cached_old_lines)
+  end)
+
+  it("treats an empty new side as having no lines", function()
+    helpers.write(repo, "file.txt", { "one", "two", "THREE" })
+    open({})
+    local layout = view.cur_layout
+    local bufnr = layout.b.file.bufnr
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {})
+    layout:_repaint()
+    eq({ { 1, 3, 0, 0 } }, inline_diff.get_hunks(bufnr))
+
+    eq(1, layout:diffget(1, 1))
+    eq({ "one", "two", "three" }, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+  end)
+
   local function refreshed_old_lines(expected)
     view:update_files()
     assert.is_true(vim.wait(10000, function()

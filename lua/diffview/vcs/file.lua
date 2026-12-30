@@ -519,7 +519,7 @@ end
 local function read_local_lines(abs_path)
   local bufnr = utils.find_file_buffer(abs_path)
   if bufnr and api.nvim_buf_is_loaded(bufnr) then
-    return nil, api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    return nil, utils.buf_lines(bufnr)
   end
   -- Read through a scratch buffer, not `readfile`, so NUL bytes, line endings
   -- and encodings are decoded exactly as `:edit` would. `:read` appends below
