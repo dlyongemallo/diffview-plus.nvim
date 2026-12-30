@@ -284,7 +284,7 @@ function FileEntry:validate_stage_buffers(stat)
   local cached_stat = utils.tbl_access(fstat_cache, { self.adapter.ctx.toplevel, "index" })
 
   if stat and (not cached_stat or cached_stat.mtime < stat.mtime.sec) then
-    for _, f in ipairs(self.layout:files()) do
+    for _, f in ipairs(self.layout:all_files()) do
       if f.rev.type == RevType.STAGE and f:is_valid() then
         if f.rev.stage > 0 then
           -- We only care about stage 0 here

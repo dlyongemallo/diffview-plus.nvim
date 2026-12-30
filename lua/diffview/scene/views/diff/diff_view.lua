@@ -4,6 +4,7 @@ local oop = require("diffview.oop")
 
 local CommitLogPanel = lazy.access("diffview.ui.panels.commit_log_panel", "CommitLogPanel") ---@type CommitLogPanel|LazyModule
 local Diff = lazy.access("diffview.diff", "Diff") ---@type Diff|LazyModule
+local Diff1Inline = lazy.access("diffview.scene.layouts.diff_1_inline", "Diff1Inline") ---@type Diff1Inline|LazyModule
 local EditToken = lazy.access("diffview.diff", "EditToken") ---@type EditToken|LazyModule
 local EventName = lazy.access("diffview.events", "EventName") ---@type EventName|LazyModule
 local FileDict = lazy.access("diffview.vcs.file_dict", "FileDict") ---@type FileDict|LazyModule
@@ -948,8 +949,7 @@ function DiffView:_resolve_location(side, line)
     if not (old_lines and #old_lines > 0 and main.file and main.file:is_valid()) then
       return nil
     end
-    local new_lines = main.file.nulled and {}
-      or api.nvim_buf_get_lines(main.file.bufnr --[[@as integer ]], 0, -1, false)
+    local new_lines = main.file.nulled and {} or utils.buf_lines(main.file.bufnr --[[@as integer ]])
     line = line_map.between(old_lines, new_lines, math.min(line, #old_lines))
     side, exact = "b", false
   end
@@ -1199,7 +1199,7 @@ local update_files_impl = debounce.debounce_trailing(
             -- `:edit!` them via the standard Vim mechanism), and
             -- COMMIT/HEAD buffers have no editable state to drop.
             if not replace_noop and opts.force then
-              for _, f in ipairs(old_file.layout:files()) do
+              for _, f in ipairs(old_file.layout:all_files()) do
                 if f.rev.type == RevType.STAGE then
                   replace_noop = true
                   break
@@ -1328,7 +1328,7 @@ local update_files_impl = debounce.debounce_trailing(
               -- would otherwise leave the LOCAL side showing stale content.
               -- `on_local_buffer_reused` is a no-op for adapters that don't
               -- rewrite working-copy files (git, hg).
-              for _, f in ipairs(old_file.layout:files()) do
+              for _, f in ipairs(old_file.layout:all_files()) do
                 if f.rev.type == RevType.LOCAL and f.bufnr and api.nvim_buf_is_valid(f.bufnr) then
                   -- LOCAL buffers routed through `diffview://` (LFS
                   -- pointer-view, or `_lfs_smudge_from_pointer`, or
@@ -1460,6 +1460,9 @@ local update_files_impl = debounce.debounce_trailing(
     if needs_reopen then
       local focus = self:_should_focus_diff(next_file)
       self:set_file(next_file, focus, not self.initialized or nil)
+    elseif self.cur_layout and self.cur_layout:instanceof(Diff1Inline.__get()) then
+      local layout = self.cur_layout --[[@as Diff1Inline ]]
+      layout:reload_old_side()
     end
 
     -- Cursor positioning lives in the `file_open_new` listener; setting

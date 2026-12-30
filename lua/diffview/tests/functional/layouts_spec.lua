@@ -2364,3 +2364,207 @@ describe("diffview.layout.create_wins integration", function()
     end)
   )
 end)
+
+describe("diffview.scene.layouts.diff_1_inline working-tree old side", function()
+  local config = require("diffview.config")
+  local inline_diff = require("diffview.scene.inline_diff")
+  local lib = require("diffview.lib")
+
+  local repo, view, original
+
+  before_each(function()
+    original = vim.deepcopy(config.get_config())
+    repo = helpers.make_repo()
+    helpers.write(repo, "file.txt", { "one", "two", "three" })
+    helpers.commit(repo, "first")
+    helpers.run({ "git", "switch", "-q", "-c", "change" }, repo)
+    helpers.write(repo, "file.txt", { "one", "TWO", "three" })
+    helpers.commit(repo, "second")
+    helpers.run({ "git", "switch", "-q", "-" }, repo)
+  end)
+
+  after_each(function()
+    helpers.close_view(view)
+    view = nil
+    config.setup(original)
+    vim.cmd("silent! %bwipeout!")
+    vim.fn.delete(repo, "rf")
+  end)
+
+  local function open(args)
+    config.setup({ view = { default = { layout = "diff1_inline" } } })
+    view = lib.diffview_open(vim.list_extend({ "-C=" .. repo }, args))
+    view:open()
+    assert.is_true(vim.wait(10000, function()
+      return view.ready
+        and view.initialized
+        and view.cur_layout ~= nil
+        and view.cur_layout._cached_old_lines ~= nil
+    end))
+  end
+
+  it("diffs against the working tree when it is the old side", function()
+    open({ "HEAD..change", "--imply-local" })
+    local layout = view.cur_layout
+    eq(RevType.LOCAL, layout.a_file.rev.type)
+    eq({ "one", "two", "three" }, layout._cached_old_lines)
+    eq({ { 2, 1, 2, 1 } }, inline_diff.get_hunks(layout.b.file.bufnr))
+  end)
+
+  it("includes unsaved edits to a loaded working-tree buffer", function()
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/file.txt"))
+    vim.api.nvim_buf_set_lines(0, 2, 3, false, { "THREE" })
+    open({ "HEAD..change", "--imply-local" })
+    eq({ "one", "two", "THREE" }, view.cur_layout._cached_old_lines)
+  end)
+
+  it(
+    "reads files from disk the same way as from a loaded buffer",
+    helpers.async_test(function()
+      local File = require("diffview.vcs.file").File
+      local GitAdapter = require("diffview.vcs.adapters.git").GitAdapter
+      local adapter = GitAdapter({ toplevel = repo, cpath = repo, path_args = {} })
+      local function read(name)
+        local file = File({
+          adapter = adapter,
+          path = name,
+          kind = "working",
+          rev = adapter.Rev(RevType.LOCAL),
+        })
+        local err, lines = async.await(File.produce_data(file))
+        assert.is_nil(err)
+        return lines
+      end
+
+      local cases = {
+        ["nul.txt"] = "one\0two\nthree\n",
+        ["mixed_eol.txt"] = "one\ntwo\r\nthree\n",
+        ["utf16_bom.txt"] = "\255\254h\0i\0\n\0",
+      }
+      for name, bytes in pairs(cases) do
+        local abs = repo .. "/" .. name
+        local f = assert(io.open(abs, "wb"))
+        f:write(bytes)
+        f:close()
+
+        local from_disk = read(name)
+        async.await(async.scheduler())
+        vim.cmd("edit " .. vim.fn.fnameescape(abs))
+        eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), from_disk, name)
+        eq(from_disk, read(name), name)
+      end
+    end)
+  )
+
+  it(
+    "reads from disk without being affected by global 'modifiable' or 'cpoptions'",
+    helpers.async_test(function()
+      local File = require("diffview.vcs.file").File
+      local GitAdapter = require("diffview.vcs.adapters.git").GitAdapter
+      local adapter = GitAdapter({ toplevel = repo, cpath = repo, path_args = {} })
+      local abs = repo .. "/file.txt"
+      local function read()
+        local file = File({
+          adapter = adapter,
+          path = "file.txt",
+          kind = "working",
+          rev = adapter.Rev(RevType.LOCAL),
+        })
+        return async.await(File.produce_data(file))
+      end
+
+      local orig_modifiable, orig_cpo = vim.go.modifiable, vim.o.cpoptions
+      local ok, err = pcall(function()
+        vim.go.modifiable = false
+        local rerr, lines = read()
+        async.await(async.scheduler())
+        vim.go.modifiable = orig_modifiable
+        assert.is_nil(rerr)
+        eq({ "one", "two", "three" }, lines)
+
+        -- With `f`, `:read` would name the scratch buffer after `abs` and
+        -- clobber this unloaded buffer.
+        local unloaded = vim.fn.bufadd(abs)
+        vim.o.cpoptions = orig_cpo .. "f"
+        rerr, lines = read()
+        async.await(async.scheduler())
+        vim.o.cpoptions = orig_cpo
+        assert.is_nil(rerr)
+        eq({ "one", "two", "three" }, lines)
+        assert.is_true(vim.api.nvim_buf_is_valid(unloaded))
+        eq(abs, vim.api.nvim_buf_get_name(unloaded))
+      end)
+      async.await(async.scheduler())
+      vim.go.modifiable, vim.o.cpoptions = orig_modifiable, orig_cpo
+      if not ok then
+        error(err)
+      end
+    end)
+  )
+
+  it("treats an empty loaded old side as having no lines", function()
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/file.txt"))
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, {})
+    eq({ "" }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+    open({ "HEAD..change", "--imply-local" })
+    local layout = view.cur_layout
+    eq({}, layout._cached_old_lines)
+    eq({ { 0, 0, 1, 3 } }, inline_diff.get_hunks(layout.b.file.bufnr))
+
+    -- Give the old side a buffer, as a side-by-side layout would have.
+    async.void(function()
+      async.await(layout.a_file:create_buffer())
+    end)()
+    assert.is_true(vim.wait(5000, function()
+      return layout.a_file:is_valid()
+    end))
+    layout._cached_old_lines = nil
+    layout:reload_old_side()
+    assert.is_true(vim.wait(5000, function()
+      return layout._cached_old_lines ~= nil
+    end))
+    eq({}, layout._cached_old_lines)
+  end)
+
+  it("treats an empty new side as having no lines", function()
+    helpers.write(repo, "file.txt", { "one", "two", "THREE" })
+    open({})
+    local layout = view.cur_layout
+    local bufnr = layout.b.file.bufnr
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {})
+    layout:_repaint()
+    eq({ { 1, 3, 0, 0 } }, inline_diff.get_hunks(bufnr))
+
+    eq(1, layout:diffget(1, 1))
+    eq({ "one", "two", "three" }, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+  end)
+
+  local function refreshed_old_lines(expected)
+    view:update_files()
+    assert.is_true(vim.wait(10000, function()
+      return vim.deep_equal(view.cur_layout._cached_old_lines, expected)
+    end))
+  end
+
+  it("re-reads the working-tree old side on refresh", function()
+    open({ "HEAD..change", "--imply-local" })
+    helpers.write(repo, "file.txt", { "one", "two", "three", "four" })
+    refreshed_old_lines({ "one", "two", "three", "four" })
+    eq({ { 2, 1, 2, 1 }, { 4, 1, 3, 0 } }, inline_diff.get_hunks(view.cur_layout.b.file.bufnr))
+  end)
+
+  it("re-reads the index old side on refresh", function()
+    helpers.write(repo, "file.txt", { "ONE", "two", "THREE" })
+    open({})
+    eq(RevType.STAGE, view.cur_layout.a_file.rev.type)
+    -- Stage only the first change, from outside the work tree so the file
+    -- list doesn't change.
+    local staged = vim.fn.tempname()
+    vim.fn.writefile({ "ONE", "two", "three" }, staged)
+    local blob = helpers.run({ "git", "hash-object", "-w", staged }, repo)
+    vim.fn.delete(staged)
+    helpers.run({ "git", "update-index", "--cacheinfo", "100644," .. blob .. ",file.txt" }, repo)
+    refreshed_old_lines({ "ONE", "two", "three" })
+    eq({ { 3, 1, 3, 1 } }, inline_diff.get_hunks(view.cur_layout.b.file.bufnr))
+  end)
+end)

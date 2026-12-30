@@ -9,6 +9,8 @@ local oop = require("diffview.oop")
 
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local inline_diff = lazy.require("diffview.scene.inline_diff") ---@module "diffview.scene.inline_diff"
+local utils = lazy.require("diffview.utils") ---@module "diffview.utils"
+local RevType = lazy.access("diffview.vcs.rev", "RevType") ---@type RevType|LazyModule
 local Window = lazy.access("diffview.scene.window", "Window") ---@type Window|LazyModule
 
 local api = vim.api
@@ -276,7 +278,9 @@ Diff1Inline._load_old_lines = async.wrap(function(self, callback)
   end
 
   if self.a_file:is_valid() then
-    callback(api.nvim_buf_get_lines(self.a_file.bufnr --[[@as integer ]], 0, -1, false))
+    -- An empty file must give `{}`, as `produce_data` does, or the old side
+    -- would show a deleted blank line.
+    callback(utils.buf_lines(self.a_file.bufnr --[[@as integer ]]))
     return
   end
 
@@ -288,6 +292,28 @@ Diff1Inline._load_old_lines = async.wrap(function(self, callback)
   end
 
   callback(data)
+end)
+
+---Re-read an old side that can change without the entry being replaced (the
+---index, the working tree, or a rev that follows `HEAD`) and repaint. Called
+---when a refresh keeps the current entry, since `_cached_old_lines` would
+---otherwise go stale.
+---@param self Diff1Inline
+Diff1Inline.reload_old_side = async.void(function(self)
+  local a = self.a_file
+  if not a or (a.rev.type == RevType.COMMIT and not a.rev.track_head) then
+    return
+  end
+  -- Not bumped: that would cancel an open still in flight. The old cache
+  -- serves repaints until the new lines arrive.
+  local generation = self._render_generation
+  local old_lines = await(self:_load_old_lines())
+  await(async.scheduler())
+  if not self:_is_active_render(generation) or self.a_file ~= a then
+    return
+  end
+  self._cached_old_lines = old_lines
+  self:_repaint()
 end)
 
 ---Build the options table forwarded to `inline_diff.render`. Merges the
@@ -373,10 +399,7 @@ Diff1Inline._prerender = async.void(function(self)
     self._cached_old_lines = old_lines
   end
 
-  -- A nulled b-file shares the empty `NULL_FILE` buffer; reading its lines
-  -- yields `{""}` which `vim.diff` would treat as "one added empty line".
-  -- Pass `{}` instead so the diff is a pure deletion of the old content.
-  local new_lines = self.b.file.nulled and {} or api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local new_lines = self:_new_lines(bufnr)
   -- `self.b.id` is the `full_width` pad-target hint: valid in `use_entry`,
   -- nil in `create` (where `create_post` fires a follow-up `_repaint` once
   -- the window exists).
@@ -389,6 +412,15 @@ Diff1Inline._prerender = async.void(function(self)
     inline_diff.attach_to_window(bufnr, self.b.id)
   end
 end)
+
+---The new side's lines for `inline_diff.render`. A buffer always has a line,
+---which `vim.diff` would take for an added empty line (issue #172), so a
+---deleted file (sharing the null buffer) and an empty file give `{}`.
+---@param bufnr integer
+---@return string[]
+function Diff1Inline:_new_lines(bufnr)
+  return self.b.file.nulled and {} or utils.buf_lines(bufnr)
+end
 
 ---Re-paint extmarks against the buffer's current contents. Called from
 ---`InsertLeave`/`TextChanged` autocmds so edits are reflected without a
@@ -420,11 +452,7 @@ function Diff1Inline:_repaint()
     return
   end
 
-  -- A nulled b-file feeds `render` an empty `new_lines` to suppress the
-  -- spurious "1 added empty line" hunk from issue #172 (see `_prerender`).
-  -- Needed here too because the `create_post` full_width follow-up calls
-  -- `_repaint`.
-  local new_lines = self.b.file.nulled and {} or api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local new_lines = self:_new_lines(bufnr)
   inline_diff.render(bufnr, old_lines, new_lines, render_opts(self.b.id))
   self:_update_folds()
 end
@@ -643,7 +671,7 @@ Diff1Inline._render_inline = async.void(function(self)
     self._cached_old_lines = old_lines
   end
 
-  local new_lines = self.b.file.nulled and {} or api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local new_lines = self:_new_lines(bufnr)
   inline_diff.render(bufnr, old_lines, new_lines, render_opts(self.b.id))
   self:_install_window_hooks()
 end)
@@ -709,6 +737,8 @@ function Diff1Inline:diffget(first, last)
   -- Suppress the per-edit `TextChanged` repaint so a multi-hunk batch
   -- doesn't trigger N full re-diffs; a single trailing repaint below
   -- refreshes the extmarks once.
+  -- An empty buffer still has a line, which restored lines must replace.
+  local was_empty = #utils.buf_lines(bufnr) == 0
   self._suppress_repaint = true
   local ok, err = pcall(function()
     for i = #matches, 1, -1 do
@@ -727,7 +757,7 @@ function Diff1Inline:diffget(first, last)
         -- Pure deletion: insert after `new_start`, or at BOF when
         -- `new_start == 0`.
         s = new_start
-        e = new_start
+        e = was_empty and -1 or new_start
       end
       api.nvim_buf_set_lines(bufnr, s, e, false, repl)
     end

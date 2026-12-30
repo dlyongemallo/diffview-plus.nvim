@@ -36,7 +36,7 @@ local M = {}
 ---@field lfs_smudge boolean # When true, `produce_data` smudges LFS pointers so the buffer shows the real content. Default false.
 ---@field _lfs_tracked_cached? boolean # Memoised result of the first `_lfs_tracked` call; nil means not yet probed. Read by `FileEntry:convert_layout` to pre-seed the cache on sibling instances.
 ---@field _lfs_force_route? boolean # Set when `toggle_lfs_smudge`'s `side_is_pointer` fallback accepted a file not tracked by the current `.gitattributes` (historical attribute mismatch, rename to an untracked extension). Forces `create_buffer` to take the LFS routing path despite `_lfs_tracked()` returning false, so both sides diff consistently.
----@field package _lfs_smudge_from_pointer? boolean # Set by `create_buffer` when the LOCAL working tree holds a raw pointer and the user asked to smudge; `produce_data` reads it to drive the smudge path and `create_buffer` reads it to pick the `[lfs-local-smudged]` buffer context.
+---@field package _lfs_smudge_from_pointer? boolean # Set by `create_buffer` when the LOCAL working tree holds a raw pointer and the user asked to smudge; `create_buffer` reads it to pick the `[lfs-local-smudged]` buffer context.
 ---@field bufnr? integer
 ---@field binary boolean
 ---@field shown_empty? boolean # The null buffer stands in for a working-tree file that was empty, which `is_binary` reports as binary.
@@ -511,6 +511,35 @@ function File:_create_local_buffer()
   self:post_buf_created()
 end
 
+---Read a working-tree file, preferring a loaded buffer so unsaved edits match
+---what `_create_local_buffer` would show.
+---@param abs_path string
+---@return string[]? err
+---@return string[]? lines
+local function read_local_lines(abs_path)
+  local bufnr = utils.find_file_buffer(abs_path)
+  if bufnr and api.nvim_buf_is_loaded(bufnr) then
+    return nil, utils.buf_lines(bufnr)
+  end
+  -- Read through a scratch buffer, not `readfile`, so NUL bytes, line endings
+  -- and encodings are decoded exactly as `:edit` would. `:read` appends below
+  -- the scratch buffer's initial empty line, which is skipped. The buffer is
+  -- named first so `'cpoptions'` flag `f` can't give it `abs_path`'s name, and
+  -- made modifiable in case the global default isn't (`nvim -M`).
+  local scratch = api.nvim_create_buf(false, true)
+  local ok, err = pcall(api.nvim_buf_call, scratch, function()
+    vim.cmd("noautocmd setlocal modifiable undolevels=-1")
+    vim.cmd("noautocmd silent keepalt file diffview://read-scratch/" .. vim.uv.hrtime())
+    vim.cmd("noautocmd silent keepalt read ++edit " .. vim.fn.fnameescape(abs_path))
+  end)
+  local lines = ok and api.nvim_buf_get_lines(scratch, 1, -1, false) or nil
+  api.nvim_buf_delete(scratch, { force = true })
+  if not ok then
+    return { tostring(err) }
+  end
+  return nil, lines
+end
+
 ---@private
 ---@param self vcs.File
 ---@param callback (fun(err?: string[], data?: string[]))
@@ -523,14 +552,22 @@ File.produce_data = async.wrap(function(self, callback)
   end
 
   -- `create_buffer` routes LOCAL here for three LFS-tracked cases:
-  -- pointer-view (`lfs_smudge=false`), smudge-from-raw-pointer-on-disk
-  -- (`_lfs_smudge_from_pointer`), and oversized-smudged-on-disk fallback
-  -- (shown as pointer). The last two require inspecting the working-tree
-  -- bytes; the first can reuse the same probe to shortcut
-  -- `git lfs pointer` when disk already holds the pointer.
+  -- pointer-view (`lfs_smudge=false`), smudge-from-raw-pointer-on-disk,
+  -- and oversized-smudged-on-disk fallback (shown as pointer). The last
+  -- two require inspecting the working-tree bytes; the first can reuse the
+  -- same probe to shortcut `git lfs pointer` when disk already holds the
+  -- pointer. Callers that read data without a buffer (e.g., the inline
+  -- layout's old side) also reach here for the cases `create_buffer`
+  -- opens as a plain file, so those return the working-tree contents.
   if self.rev.type == RevType.LOCAL then
     local git_lfs = require("diffview.vcs.adapters.git.lfs")
+    ---@diagnostic disable-next-line: invisible -- LuaLS doesn't treat `async.wrap` bodies as `vcs.File` methods.
+    local is_lfs = await(self:_lfs_tracked()) or self._lfs_force_route
     await(async.scheduler())
+    if not is_lfs then
+      callback(read_local_lines(self.absolute_path))
+      return
+    end
     -- Stat first so a huge, newline-free file can't be pulled into a
     -- single Lua line by `readfile` before any guard runs. The 11-line
     -- sample below bounds *line count* only; it is byte-safe only when
@@ -547,11 +584,9 @@ File.produce_data = async.wrap(function(self, callback)
       -- pointer and must be real content.
       sample_ok, sample = pcall(vim.fn.readfile, self.absolute_path, "", 11)
     end
-    if self._lfs_smudge_from_pointer and sample_ok and git_lfs.is_pointer(sample) then
+    if self.lfs_smudge and sample_ok and git_lfs.is_pointer(sample) then
       -- Smudge the on-disk pointer, subject to the same size cap as the
-      -- COMMIT path. The flag is only set when `create_buffer` saw a
-      -- pointer on disk; re-check here to handle the (narrow) race
-      -- where the working tree changed between the two probes.
+      -- COMMIT path.
       local sz = git_lfs.parse_size(sample)
       if git_lfs.MAX_SMUDGE_BYTES > 0 and sz and sz > git_lfs.MAX_SMUDGE_BYTES then
         DiffviewGlobal.logger:warn(
@@ -578,6 +613,12 @@ File.produce_data = async.wrap(function(self, callback)
         )
       )
       callback(nil, sample)
+      return
+    end
+    if self.lfs_smudge and sample_ok then
+      -- Smudged content on disk within the cap, which `create_buffer`
+      -- opens as a plain file.
+      callback(read_local_lines(self.absolute_path))
       return
     end
     -- Pointer-view (either `lfs_smudge=false` or oversized-smudged

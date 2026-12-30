@@ -938,6 +938,23 @@ function M.vec_sort(t, comparator)
   return ret
 end
 
+---Get the lines of a buffer. Unlike `nvim_buf_get_lines`, an empty buffer
+---gives no lines rather than one empty line.
+---@param bufnr integer
+---@return string[]
+function M.buf_lines(bufnr)
+  local lines = api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  if #lines == 1 and lines[1] == "" then
+    local bytes = api.nvim_buf_call(bufnr, function()
+      return vim.fn.wordcount().bytes
+    end)
+    if bytes == 0 then
+      return {}
+    end
+  end
+  return lines
+end
+
 ---@class utils.buf_search.Opt
 ---@field reverse boolean
 
