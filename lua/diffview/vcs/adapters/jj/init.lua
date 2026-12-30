@@ -2022,7 +2022,7 @@ JjAdapter.show = async.wrap(function(self, path, rev, callback)
     fail_cond = Job.FAIL_COND.on_empty,
     log_opt = { label = "JjAdapter:show()" },
     on_exit = async.void(function(_, ok, err)
-      if not ok or job.code ~= 0 then
+      if job.code ~= 0 then
         local out = job.stderr and job.stderr[1] or ""
         if out:match("No such path") then
           callback(nil, {})
@@ -2031,8 +2031,8 @@ JjAdapter.show = async.wrap(function(self, path, rev, callback)
         end
         return
       end
-
-      callback(nil, job.stdout)
+      -- Still empty after the retries: an empty file.
+      callback(nil, ok and job.stdout or {})
     end),
   })
   vcs_utils.queue_sync_job(job)
