@@ -754,6 +754,15 @@ enhanced_diff_hl                                *diffview-config-enhanced_diff_h
             actually represents a deletion from the perspective of the new
             state.
 
+            The old-state buffer uses `DiffviewDiffAddAsDelete` for this. It
+            is derived from |hl-DiffDelete| and rebuilt on every
+            |ColorScheme|, unless your colourscheme or config defines it, in
+            which case that definition is kept. A colourscheme change clears
+            highlight groups (|:hi-clear|), so set a config override from a
+            |ColorScheme| autocmd to keep it across `:colorscheme`. The delete
+            fill-chars use `DiffviewDiffDeleteDim` (linked to |hl-Comment| by
+            default).
+
 git_cmd                                         *diffview-config-git_cmd*
         Type: `string[]`, Default: `{ "git" }`
 
@@ -1527,7 +1536,7 @@ view.connector_ribbons                  *diffview-config-view.connector_ribbons*
             of layout, so overrides take effect in 2-way (with or without
             `enhanced_diff_hl`), 3-way, and 4-way views alike. When unset,
             the fallback follows the left pane's |hl-DiffAdd| via
-            |'winhighlight'|, which keeps `enhanced_diff_hl`'s red
+            |'winhighlight'|, which keeps `enhanced_diff_hl`'s
             `DiffviewDiffAddAsDelete` on the left of a 2-way diff and
             otherwise matches |hl-DiffAdd| so left-only bands read as the
             add colour.
