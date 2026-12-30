@@ -40,6 +40,11 @@ function Diff2.should_null(rev, status, sym)
   assert(sym == "a" or sym == "b")
 
   if rev.type == RevType.LOCAL then
+    -- On the left with `--imply-local`, the working tree lacks added files.
+    if sym == "a" then
+      return status == "A"
+    end
+
     return status == "D"
   elseif rev.type == RevType.COMMIT then
     if sym == "a" then

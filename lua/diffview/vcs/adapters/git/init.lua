@@ -2372,12 +2372,12 @@ function GitAdapter:rev_to_args(left, right)
       return { left.commit }
     end
   elseif left.type == RevType.LOCAL then
-    -- WARN: these require special handling when creating the diff file list.
-    -- I.e. the stats for 'additions' and 'deletions' need to be swapped.
+    -- Git can only diff towards the working tree, so reverse that diff, which
+    -- also gets the statuses, rename paths and stats the right way round.
     if right.type == RevType.STAGE then
-      return { "--cached" }
+      return { "-R" }
     elseif right.type == RevType.COMMIT then
-      return { right.commit }
+      return { "-R", right.commit }
     end
   end
 
@@ -3093,14 +3093,6 @@ GitAdapter.tracked_files = async.wrap(function(self, left, right, args, kind, op
         b = right,
       },
     })
-
-    if left and left.type == RevType.LOCAL and file.stats then
-      -- Special handling is required here. The rev range `LOCAL..{REV}` can't be
-      -- expressed in Git's rev syntax, but logically it should be the same as
-      -- just `{REV}`, but with the diff stats swapped (as we want the diff from
-      -- the perspective of LOCAL).
-      file.stats.additions, file.stats.deletions = file.stats.deletions, file.stats.additions
-    end
 
     table.insert(files, file)
   end
