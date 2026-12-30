@@ -1254,6 +1254,36 @@ describe("diffview.scene.connector_ribbons", function()
       close_tab(tab)
     end)
 
+    it("keeps a user DiffviewDiffAddAsDelete across a colourscheme rebuild", function()
+      local hl = require("diffview.hl")
+      local saved = {}
+      for _, name in ipairs({ "DiffDelete", "DiffviewDiffAddAsDelete" }) do
+        saved[name] = api.nvim_get_hl(0, { name = name, link = true })
+      end
+
+      local tab, win_a = open_scratch_tab()
+      vim.cmd("belowright vsplit")
+      local win_b = api.nvim_get_current_win()
+
+      -- A `DiffDelete` without a background must not replace the user's
+      -- delete colour when diffview rebuilds its groups on `ColorScheme`.
+      api.nvim_set_hl(0, "DiffDelete", { fg = 0x494d64 })
+      api.nvim_set_hl(0, "DiffviewDiffAddAsDelete", { bg = 0x5a2a32 })
+      hl.update_diff_hl()
+      vim.wo[win_a].winhighlight = "DiffAdd:DiffviewDiffAddAsDelete"
+      vim.wo[win_b].winhighlight = ""
+
+      local ok, err = pcall(function()
+        eq(0x5a2a32, rt.resolve_palette(win_a, win_b).delete.gui)
+      end)
+
+      for name, def in pairs(saved) do
+        api.nvim_set_hl(0, name, def)
+      end
+      close_tab(tab)
+      assert.is_true(ok, err)
+    end)
+
     it("applies DiffviewRibbonDelete to delete bands under production winhighlight", function()
       -- `vcs.File` installs `"DiffAdd:DiffviewDiffAdd"` on every real
       -- Diffview pane; only `enhanced_diff_hl` additionally rewrites the
