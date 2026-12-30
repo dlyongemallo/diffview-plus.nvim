@@ -409,7 +409,7 @@ describe("file_panel.expire_marks", function()
     it("compares against an empty buffer on display, not an unseen rewrite", function()
       vim.fn.writefile({}, repo .. "/b.txt")
       open()
-      show("b.txt")
+      local bufnr = show("b.txt")
       mark("b.txt")
       refresh()
       assert.is_false(is_stale("b.txt"))
@@ -419,7 +419,11 @@ describe("file_panel.expire_marks", function()
       refresh()
       assert.is_true(is_stale("b.txt"))
 
-      -- Having been told so, the user can still mark the rewrite.
+      -- Having been told so and reloaded the buffer, the user can mark the
+      -- rewrite.
+      vim.api.nvim_buf_call(bufnr, function()
+        vim.cmd("edit")
+      end)
       view.panel:deselect_file(entry("b.txt"))
       mark("b.txt")
       refresh()

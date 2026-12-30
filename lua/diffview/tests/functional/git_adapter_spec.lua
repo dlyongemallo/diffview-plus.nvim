@@ -243,13 +243,18 @@ describe("diffview.vcs.adapters.git", function()
     )
   end)
 
-  describe("empty files", function()
+  describe("empty and binary files", function()
     local repo, adapter
 
     before_each(function()
       repo, adapter = make_repo_and_adapter()
       local files = {
         ["empty.txt"] = "",
+        ["blank.txt"] = "\n\n",
+        ["text.txt"] = "x\n",
+        ["nul.bin"] = "a\0b\n",
+        ["attr.txt"] = "marked binary\n",
+        [".gitattributes"] = "attr.txt binary\n",
       }
       for name, bytes in pairs(files) do
         local f = assert(io.open(repo .. "/" .. name, "wb"))
@@ -261,6 +266,27 @@ describe("diffview.vcs.adapters.git", function()
 
     after_each(function()
       vim.fn.delete(repo, "rf")
+    end)
+
+    it("detects binary files in the working tree, the index and a commit", function()
+      local revs = {
+        GitRev(RevType.LOCAL),
+        GitRev(RevType.STAGE, 0),
+        GitRev(RevType.COMMIT, run({ "git", "rev-parse", "HEAD" }, repo)),
+      }
+      local expected = {
+        ["empty.txt"] = false,
+        ["blank.txt"] = false,
+        ["text.txt"] = false,
+        ["nul.bin"] = true,
+        ["attr.txt"] = true,
+        ["missing.txt"] = true,
+      }
+      for _, rev in ipairs(revs) do
+        for name, binary in pairs(expected) do
+          assert.equals(binary, adapter:is_binary(name, rev), name .. " at " .. rev.type)
+        end
+      end
     end)
 
     it(
