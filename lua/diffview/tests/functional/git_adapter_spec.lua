@@ -300,6 +300,55 @@ describe("diffview.vcs.adapters.git", function()
         end
       end)
     )
+
+    ---Count the warnings and errors logged while running `fn`.
+    local function count_logged(fn)
+      local logger = DiffviewGlobal.logger
+      local orig_warn, orig_error = logger.warn, logger.error
+      local count = 0
+      logger.warn = function(...)
+        count = count + 1
+        return orig_warn(...)
+      end
+      logger.error = function(...)
+        count = count + 1
+        return orig_error(...)
+      end
+      local ok, err = pcall(fn)
+      logger.warn, logger.error = orig_warn, orig_error
+      if not ok then
+        error(err)
+      end
+      return count
+    end
+
+    it(
+      "shows an empty file without logging a failure",
+      test_utils.async_test(function()
+        local logged = count_logged(function()
+          local err = async.await(adapter:show("empty.txt", GitRev(RevType.STAGE, 0)))
+          assert.is_nil(err)
+        end)
+        assert.equals(0, logged)
+      end)
+    )
+
+    it(
+      "still logs and retries when output is missing for a non-empty file",
+      test_utils.async_test(function()
+        -- Prints nothing in a clean work tree, like a silently failed `show`.
+        adapter.get_show_args = function()
+          return { "status", "--porcelain" }
+        end
+        local err, lines
+        local logged = count_logged(function()
+          err, lines = async.await(adapter:show("text.txt", GitRev(RevType.STAGE, 0)))
+        end)
+        assert.is_nil(err)
+        assert.same({}, lines)
+        assert.is_true(logged > 0)
+      end)
+    )
   end)
 
   describe("show_untracked", function()

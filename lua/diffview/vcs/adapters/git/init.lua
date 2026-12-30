@@ -348,6 +348,18 @@ function GitAdapter:get_show_args(path, rev)
   )
 end
 
+---@override
+---@param path string
+---@param rev Rev?
+---@return boolean?
+function GitAdapter:is_empty_file(path, rev)
+  local out, code = self:exec_sync(
+    { "cat-file", "-s", fmt("%s:%s", rev and rev:object_name() or "", path) },
+    { cwd = self.ctx.toplevel, silent = true }
+  )
+  return code == 0 and out[1] == "0"
+end
+
 ---@param args string[]
 ---@param paths? string[] # Optional file paths to filter the log by.
 ---@return string[]
