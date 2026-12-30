@@ -117,12 +117,6 @@ local function add_buffer_content(file, side, unmodified)
     -- A buffer shows a symlink's target, whereas the diff is of the link.
     if is_buffer_used(bufnr, unmodified) and not (stat and stat.type == "link") then
       take_buffer_text(side, bufnr --[[@as integer ]])
-    elseif unmodified == "loaded" then
-      for _, f in ipairs(file.layout:files()) do
-        if f.shown_empty and f:is_valid() and f.absolute_path == side.absolute_path then
-          side.text = ""
-        end
-      end
     end
   elseif side.rev.type == RevType.STAGE and side.rev.stage == 0 then
     local toplevel = file.adapter.ctx.toplevel

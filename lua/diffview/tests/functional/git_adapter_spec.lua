@@ -243,6 +243,114 @@ describe("diffview.vcs.adapters.git", function()
     )
   end)
 
+  describe("empty and binary files", function()
+    local repo, adapter
+
+    before_each(function()
+      repo, adapter = make_repo_and_adapter()
+      local files = {
+        ["empty.txt"] = "",
+        ["blank.txt"] = "\n\n",
+        ["text.txt"] = "x\n",
+        ["nul.bin"] = "a\0b\n",
+        ["attr.txt"] = "marked binary\n",
+        [".gitattributes"] = "attr.txt binary\n",
+      }
+      for name, bytes in pairs(files) do
+        local f = assert(io.open(repo .. "/" .. name, "wb"))
+        f:write(bytes)
+        f:close()
+      end
+      test_utils.commit(repo, "files")
+    end)
+
+    after_each(function()
+      vim.fn.delete(repo, "rf")
+    end)
+
+    it("detects binary files in the working tree, the index and a commit", function()
+      local revs = {
+        GitRev(RevType.LOCAL),
+        GitRev(RevType.STAGE, 0),
+        GitRev(RevType.COMMIT, run({ "git", "rev-parse", "HEAD" }, repo)),
+      }
+      local expected = {
+        ["empty.txt"] = false,
+        ["blank.txt"] = false,
+        ["text.txt"] = false,
+        ["nul.bin"] = true,
+        ["attr.txt"] = true,
+        ["missing.txt"] = true,
+      }
+      for _, rev in ipairs(revs) do
+        for name, binary in pairs(expected) do
+          assert.equals(binary, adapter:is_binary(name, rev), name .. " at " .. rev.type)
+        end
+      end
+    end)
+
+    it(
+      "shows an empty file in the index and a commit as no lines",
+      test_utils.async_test(function()
+        local head = run({ "git", "rev-parse", "HEAD" }, repo)
+        for _, rev in ipairs({ GitRev(RevType.STAGE, 0), GitRev(RevType.COMMIT, head) }) do
+          local err, lines = async.await(adapter:show("empty.txt", rev))
+          assert.is_nil(err)
+          assert.same({}, lines)
+        end
+      end)
+    )
+
+    ---Count the warnings and errors logged while running `fn`.
+    local function count_logged(fn)
+      local logger = DiffviewGlobal.logger
+      local orig_warn, orig_error = logger.warn, logger.error
+      local count = 0
+      logger.warn = function(...)
+        count = count + 1
+        return orig_warn(...)
+      end
+      logger.error = function(...)
+        count = count + 1
+        return orig_error(...)
+      end
+      local ok, err = pcall(fn)
+      logger.warn, logger.error = orig_warn, orig_error
+      if not ok then
+        error(err)
+      end
+      return count
+    end
+
+    it(
+      "shows an empty file without logging a failure",
+      test_utils.async_test(function()
+        local logged = count_logged(function()
+          local err = async.await(adapter:show("empty.txt", GitRev(RevType.STAGE, 0)))
+          assert.is_nil(err)
+        end)
+        assert.equals(0, logged)
+      end)
+    )
+
+    it(
+      "still logs and retries when output is missing for a non-empty file",
+      test_utils.async_test(function()
+        -- Prints nothing in a clean work tree, like a silently failed `show`.
+        adapter.get_show_args = function()
+          return { "status", "--porcelain" }
+        end
+        local err, lines
+        local logged = count_logged(function()
+          err, lines = async.await(adapter:show("text.txt", GitRev(RevType.STAGE, 0)))
+        end)
+        assert.is_nil(err)
+        assert.same({}, lines)
+        assert.is_true(logged > 0)
+      end)
+    )
+  end)
+
   describe("show_untracked", function()
     it(
       "returns true when left is STAGE and right is LOCAL",

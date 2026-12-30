@@ -1221,6 +1221,28 @@ describe("diffview.vcs.adapters.jj", function()
       )
 
       it(
+        "shows an empty file as no lines",
+        helpers.async_test(function()
+          if not jj_available() then
+            pending("jj not installed")
+            return
+          end
+
+          repo.write("empty.txt", "")
+          repo.jj({ "describe", "-m", "add empty file" })
+
+          local adapter = repo.adapter()
+          local commit_id = run({ "jj", "show", "-T", "commit_id", "@", "--no-patch" }, repo.dir)
+          local rev = adapter.Rev(RevType.COMMIT, commit_id)
+
+          local err, content = await(adapter:show("empty.txt", rev))
+
+          assert.is_nil(err)
+          assert.same({}, content)
+        end)
+      )
+
+      it(
         "paths do not contain revision specifiers",
         helpers.async_test(function()
           if not jj_available() then

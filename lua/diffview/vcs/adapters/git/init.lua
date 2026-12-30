@@ -348,6 +348,18 @@ function GitAdapter:get_show_args(path, rev)
   )
 end
 
+---@override
+---@param path string
+---@param rev Rev?
+---@return boolean?
+function GitAdapter:is_empty_file(path, rev)
+  local out, code = self:exec_sync(
+    { "cat-file", "-s", fmt("%s:%s", rev and rev:object_name() or "", path) },
+    { cwd = self.ctx.toplevel, silent = true }
+  )
+  return code == 0 and out[1] == "0"
+end
+
 ---@param args string[]
 ---@param paths? string[] # Optional file paths to filter the log by.
 ---@return string[]
@@ -3174,30 +3186,28 @@ function GitAdapter:is_binary(path, rev)
     return false
   end
 
-  local cmd = {
-    "-c",
-    "submodule.recurse=false",
-    "-c",
-    "core.quotePath=false",
-    "grep",
-    "-I",
-    "--name-only",
-    "-e",
-    ".",
-  }
+  local source
   if rev.type == RevType.LOCAL then
-    cmd[#cmd + 1] = "--untracked"
-    cmd[#cmd + 1] = "--no-exclude-standard"
+    source = { "--untracked", "--no-exclude-standard" }
   elseif rev.type == RevType.STAGE then
-    cmd[#cmd + 1] = "--cached"
+    source = { "--cached" }
   else
-    cmd[#cmd + 1] = rev.commit
+    source = { rev.commit }
   end
 
-  utils.vec_push(cmd, "--", path)
+  -- `-I` skips binary files, so any text file with a line matches `^`.
+  local function grep(...)
+    local cmd = { "-c", "submodule.recurse=false", "-c", "core.quotePath=false", "grep", "-I" }
+    utils.vec_push(cmd, ...)
+    utils.vec_push(cmd, unpack(source))
+    utils.vec_push(cmd, "--", path)
+    local out = self:exec_sync(cmd, { cwd = self.ctx.toplevel, silent = true })
+    return out[1] ~= nil and out[1] ~= ""
+  end
 
-  local _, code = self:exec_sync(cmd, { cwd = self.ctx.toplevel, silent = true })
-  return code ~= 0
+  -- An empty text file has no line to match. `-L` lists it, but not a
+  -- skipped binary file or a missing one.
+  return not (grep("--name-only", "-e", "^") or grep("-L", "-e", "^"))
 end
 
 GitAdapter.flags = {

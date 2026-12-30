@@ -449,6 +449,15 @@ function VCSAdapter:get_show_args(path, rev)
   oop.abstract_stub()
 end
 
+---Whether `path` is an empty file at `rev`, which tells an empty file from a
+---`show` that printed nothing in error.
+---@param path string
+---@param rev Rev?
+---@return boolean? # `nil` when the adapter can't tell.
+function VCSAdapter:is_empty_file(path, rev)
+  return nil
+end
+
 ---@param args string[]
 ---@param paths? string[] # Optional file paths to filter the log by.
 ---@return string[] args to show commit log message
@@ -648,27 +657,54 @@ end)
 ---@param rev? Rev
 ---@param callback fun(stderr: string[]?, stdout: string[]?)
 VCSAdapter.show = async.wrap(function(self, path, rev, callback)
-  local job
-  job = Job({
-    command = self:bin(),
-    args = self:get_show_args(path, rev),
-    cwd = self.ctx.toplevel,
-    retry = 2,
-    fail_cond = Job.FAIL_COND.on_empty,
-    log_opt = { label = "VCSAdapter:show()" },
-    on_exit = async.void(function(_, ok, err)
-      if not ok or job.code ~= 0 then
-        callback(utils.vec_join(err, job.stderr), nil)
-        return
-      end
+  ---@param opt? table
+  local function new_job(opt)
+    return Job(vim.tbl_extend("force", {
+      command = self:bin(),
+      args = self:get_show_args(path, rev),
+      cwd = self.ctx.toplevel,
+      log_opt = { label = "VCSAdapter:show()" },
+    }, opt or {}))
+  end
 
-      callback(nil, job.stdout)
-    end),
-  })
   -- Problem: Running multiple 'show' jobs simultaneously may cause them to fail
   -- silently.
   -- Solution: queue them and run them one after another.
-  await(vcs_utils.queue_sync_job(job))
+  ---@param job diffview.Job
+  ---@param cb fun(ok: boolean, err?: string)
+  local run = async.wrap(function(job, cb)
+    job:on_exit(function(_, ok, err)
+      cb(ok, err)
+    end)
+    vcs_utils.queue_sync_job(job)
+  end)
+
+  local first = new_job()
+  local ok = await(run(first))
+  await(async.scheduler())
+  local stdout = first.stdout
+  local empty = #stdout == 0 or (#stdout == 1 and stdout[1] == "")
+  if ok and not empty then
+    callback(nil, stdout)
+    return
+  end
+  -- Check before retrying, which would log an empty file as a failure.
+  if ok and self:is_empty_file(path, rev) then
+    callback(nil, {})
+    return
+  end
+  if ok then
+    logger:log_job(first, { func = "warn", label = "VCSAdapter:show() printed nothing" })
+  end
+
+  local job = new_job({ retry = 1, fail_cond = Job.FAIL_COND.on_empty })
+  local retry_ok, err = await(run(job))
+  if job.code ~= 0 then
+    callback(utils.vec_join(err, job.stderr), nil)
+    return
+  end
+  -- Still empty after the retries: an empty file.
+  callback(nil, retry_ok and job.stdout or {})
 end)
 
 ---Convert revs to string representation.
