@@ -43,6 +43,41 @@ describe("diffview.vcs.file", function()
     assert.False(show_called)
   end)
 
+  it(
+    "cleans up outside a fast event when the content fails to load",
+    helpers.async_test(function()
+      local adapter = {
+        ctx = { toplevel = vim.uv.cwd(), dir = vim.uv.cwd() },
+        is_binary = function()
+          return false
+        end,
+        -- Fail from a libuv callback, as a job does.
+        show = async.wrap(function(_, _, _, callback)
+          local timer = assert(vim.uv.new_timer())
+          timer:start(0, 0, function()
+            timer:close()
+            callback({ "show broke" })
+          end)
+        end),
+      }
+      local file = File({
+        adapter = adapter,
+        path = "failing.txt",
+        kind = "working",
+        rev = GitRev(RevType.COMMIT, string.rep("a", 40)),
+      })
+
+      local ok, err = async.pawait(file.create_buffer, file)
+
+      assert.is_false(ok)
+      assert.truthy(tostring(err):find("show broke", 1, true))
+      assert.is_false(vim.in_fast_event())
+      for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+        assert.is_nil(vim.api.nvim_buf_get_name(bufnr):find("failing.txt", 1, true))
+      end
+    end)
+  )
+
   it("adopts a stale `diffview://null` in a tab's only window without raising E444", function()
     -- Regression: `_get_null_buffer` used to call `utils.wipe_named_buffer`
     -- when `nvim_buf_set_name` collided with an existing `diffview://null`
