@@ -146,16 +146,26 @@ describe("conflict_choose_side integration (git modify/delete)", function()
   local view
   local orig_config
   local errors
+  local warnings
   local infos
+
+  ---The messages reported so far, for an assertion's failure message.
+  ---@return string
+  local function messages()
+    return vim.inspect({ errors = errors, warnings = warnings, infos = infos })
+  end
 
   before_each(function()
     orig_config = vim.deepcopy(config.get_config())
     errors = {}
+    warnings = {}
     infos = {}
     stub(utils, "err", function(msg)
       errors[#errors + 1] = msg
     end)
-    stub(utils, "warn", function() end)
+    stub(utils, "warn", function(msg)
+      warnings[#warnings + 1] = msg
+    end)
     stub(utils, "info", function(msg)
       infos[#infos + 1] = msg
     end)
@@ -200,8 +210,8 @@ describe("conflict_choose_side integration (git modify/delete)", function()
       eq(2, default_choice)
 
       -- Working-copy file is removed and buffer is deleted.
-      assert.is_nil(vim.uv.fs_lstat(abs))
-      assert.is_false(api.nvim_buf_is_valid(main_buf))
+      assert.is_nil(vim.uv.fs_lstat(abs), messages())
+      assert.is_false(api.nvim_buf_is_valid(main_buf), messages())
 
       -- Git index is resolved (`D  <file>`) and `git commit` succeeds.
       -- Poll because `actions.conflict_choose_side` kicks off a trailing
@@ -213,14 +223,17 @@ describe("conflict_choose_side integration (git modify/delete)", function()
         vim.wait(3000, function()
           return helpers.run({ "git", "status", "--porcelain=v1", file }, repo) == "D  " .. file
         end),
-        "git status did not report a staged deletion within 3 s"
+        "git status did not report a staged deletion within 3 s: " .. messages()
       )
       helpers.run({ "git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "resolved" }, repo)
 
       -- View refreshes and clears `conflicting`.
-      assert.is_true(vim.wait(3000, function()
-        return #view.files.conflicting == 0
-      end))
+      assert.is_true(
+        vim.wait(3000, function()
+          return #view.files.conflicting == 0
+        end),
+        messages()
+      )
 
       -- Close the view before switching tabs so closing the undo tab cannot
       -- trigger a `tab_enter` refresh right before `cleanup_repo`.
@@ -294,7 +307,7 @@ describe("conflict_choose_side integration (git modify/delete)", function()
       view = open_conflict_view(repo, glob_file)
       await(actions.conflict_choose_side("theirs")())
 
-      assert.is_nil(vim.uv.fs_lstat(repo .. "/" .. glob_file))
+      assert.is_nil(vim.uv.fs_lstat(repo .. "/" .. glob_file), messages())
       assert.is_not_nil(vim.uv.fs_lstat(repo .. "/" .. other_file))
       eq("", helpers.run({ "git", "status", "--porcelain=v1", "--", other_file }, repo))
       eq(
@@ -304,9 +317,12 @@ describe("conflict_choose_side integration (git modify/delete)", function()
           repo
         )
       )
-      assert.is_true(vim.wait(3000, function()
-        return #view.files.conflicting == 0
-      end))
+      assert.is_true(
+        vim.wait(3000, function()
+          return #view.files.conflicting == 0
+        end),
+        messages()
+      )
     end)
   )
 
@@ -327,14 +343,17 @@ describe("conflict_choose_side integration (git modify/delete)", function()
 
       await(actions.conflict_choose_side("ours")())
 
-      assert.is_nil(vim.uv.fs_lstat(abs))
-      assert.is_false(api.nvim_buf_is_valid(main_buf))
+      assert.is_nil(vim.uv.fs_lstat(abs), messages())
+      assert.is_false(api.nvim_buf_is_valid(main_buf), messages())
       eq("", helpers.run({ "git", "status", "--porcelain=v1", file }, repo))
       helpers.run({ "git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "resolved" }, repo)
 
-      assert.is_true(vim.wait(3000, function()
-        return #view.files.conflicting == 0
-      end))
+      assert.is_true(
+        vim.wait(3000, function()
+          return #view.files.conflicting == 0
+        end),
+        messages()
+      )
     end)
   )
 
@@ -352,7 +371,7 @@ describe("conflict_choose_side integration (git modify/delete)", function()
       view = open_conflict_view(repo, file, { allow_null_local = true })
       await(actions.conflict_choose_side("theirs")())
 
-      assert.is_nil(vim.uv.fs_lstat(abs))
+      assert.is_nil(vim.uv.fs_lstat(abs), messages())
       -- The 100 ms trailing-debounced `update_files_impl` kicks off after
       -- `accept_delete` returns and pumps git commands on the same repo
       -- via `helpers.run`'s `vim.wait`; without a bounded wait, the first
@@ -364,11 +383,14 @@ describe("conflict_choose_side integration (git modify/delete)", function()
         vim.wait(3000, function()
           return helpers.run({ "git", "status", "--porcelain=v1", file }, repo) == "D  " .. file
         end),
-        "git status did not report a staged deletion within 3 s"
+        "git status did not report a staged deletion within 3 s: " .. messages()
       )
-      assert.is_true(vim.wait(3000, function()
-        return #view.files.conflicting == 0
-      end))
+      assert.is_true(
+        vim.wait(3000, function()
+          return #view.files.conflicting == 0
+        end),
+        messages()
+      )
       assert.is_not_nil(infos[1])
       assert.matches("ln -s", infos[1], 1, true)
       assert.matches("missing_target", infos[1], 1, true)
@@ -418,17 +440,20 @@ describe("conflict_choose_side integration (git modify/delete)", function()
       await(actions.conflict_choose_side("theirs")())
 
       assert.is_false(prompted)
-      assert.is_nil(vim.uv.fs_lstat(abs))
+      assert.is_nil(vim.uv.fs_lstat(abs), messages())
       -- See the comment on the equivalent poll in the first `it` above.
       assert.is_true(
         vim.wait(3000, function()
           return helpers.run({ "git", "status", "--porcelain=v1", file }, repo) == "D  " .. file
         end),
-        "git status did not report a staged deletion within 3 s"
+        "git status did not report a staged deletion within 3 s: " .. messages()
       )
-      assert.is_true(vim.wait(3000, function()
-        return #view.files.conflicting == 0
-      end))
+      assert.is_true(
+        vim.wait(3000, function()
+          return #view.files.conflicting == 0
+        end),
+        messages()
+      )
     end)
   )
 
@@ -485,13 +510,16 @@ describe("conflict_choose_side integration (git modify/delete)", function()
 
       await(actions.conflict_choose_side("theirs")())
 
-      assert.is_nil(vim.uv.fs_lstat(abs))
-      assert.is_false(api.nvim_buf_is_valid(main_buf))
+      assert.is_nil(vim.uv.fs_lstat(abs), messages())
+      assert.is_false(api.nvim_buf_is_valid(main_buf), messages())
       assert.is_true(api.nvim_win_is_valid(extra_win))
       assert.is_true(vim.wo[extra_win].winfixbuf)
-      assert.is_true(vim.wait(3000, function()
-        return #view.files.conflicting == 0
-      end))
+      assert.is_true(
+        vim.wait(3000, function()
+          return #view.files.conflicting == 0
+        end),
+        messages()
+      )
 
       -- Close the view before closing `extra_tab` so closing `extra_tab` does
       -- not trigger a `tab_enter` refresh on `view` right before `cleanup_repo`.
@@ -553,7 +581,7 @@ describe("conflict_choose_side integration (git modify/delete)", function()
       local ok, undo = await(adapter:accept_delete(file, "theirs"))
 
       assert.is_true(ok)
-      assert.is_nil(vim.uv.fs_lstat(abs))
+      assert.is_nil(vim.uv.fs_lstat(abs), messages())
       local blob = undo and undo:match("'show'%s+'(%x+)'")
       assert.is_not_nil(blob, "expected hash in undo command: " .. tostring(undo))
       assert.is_true(#blob >= 40, "expected full SHA in undo command, got: " .. blob)
