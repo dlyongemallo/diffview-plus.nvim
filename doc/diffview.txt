@@ -3144,8 +3144,8 @@ file_panel.set_order({paths}, {opts?})
 
 LINE MAP API                                    *diffview-line-map-api*
 
-Follow a line of code from one revision of a file into another, e.g., to keep
-a comment attached to its line after the file changes.
+Follow lines of code from one revision of a file into another, e.g., to keep
+a comment attached to its lines after the file changes.
 
 Access via: >lua
     local line_map = require("diffview.api").line_map
@@ -3173,6 +3173,20 @@ line_map.map({hunks}, {lnum})
                                     newline, or the last line may wrongly
                                     count as rewritten.
             {lnum}   (integer)      Line in the first revision.
+
+                                                *diffview-line-map-api-map_range*
+line_map.map_range({hunks}, {first}, {last})
+        Same, for the lines {first} through {last}. The range grows or
+        shrinks with changes inside it. When a hunk covers either end, the
+        range takes in all of the hunk's rewritten text on that side.
+
+        Returns: ~
+            `integer`  The first line in the second revision.
+            `integer`  The last line. It is one less than the first when
+                     nothing is left of the range, and is then the line
+                     before where the range was (0 at the top of the file).
+            `boolean`  `true` when a line in the range was rewritten or
+                     deleted, or a line was inserted between two of them.
 
 ==============================================================================
 
