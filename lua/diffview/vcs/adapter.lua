@@ -657,12 +657,12 @@ VCSAdapter.show = async.wrap(function(self, path, rev, callback)
     fail_cond = Job.FAIL_COND.on_empty,
     log_opt = { label = "VCSAdapter:show()" },
     on_exit = async.void(function(_, ok, err)
-      if not ok or job.code ~= 0 then
+      if job.code ~= 0 then
         callback(utils.vec_join(err, job.stderr), nil)
         return
       end
-
-      callback(nil, job.stdout)
+      -- Still empty after the retries: an empty file.
+      callback(nil, ok and job.stdout or {})
     end),
   })
   -- Problem: Running multiple 'show' jobs simultaneously may cause them to fail

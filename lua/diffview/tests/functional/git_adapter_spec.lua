@@ -243,6 +243,39 @@ describe("diffview.vcs.adapters.git", function()
     )
   end)
 
+  describe("empty files", function()
+    local repo, adapter
+
+    before_each(function()
+      repo, adapter = make_repo_and_adapter()
+      local files = {
+        ["empty.txt"] = "",
+      }
+      for name, bytes in pairs(files) do
+        local f = assert(io.open(repo .. "/" .. name, "wb"))
+        f:write(bytes)
+        f:close()
+      end
+      test_utils.commit(repo, "files")
+    end)
+
+    after_each(function()
+      vim.fn.delete(repo, "rf")
+    end)
+
+    it(
+      "shows an empty file in the index and a commit as no lines",
+      test_utils.async_test(function()
+        local head = run({ "git", "rev-parse", "HEAD" }, repo)
+        for _, rev in ipairs({ GitRev(RevType.STAGE, 0), GitRev(RevType.COMMIT, head) }) do
+          local err, lines = async.await(adapter:show("empty.txt", rev))
+          assert.is_nil(err)
+          assert.same({}, lines)
+        end
+      end)
+    )
+  end)
+
   describe("show_untracked", function()
     it(
       "returns true when left is STAGE and right is LOCAL",
