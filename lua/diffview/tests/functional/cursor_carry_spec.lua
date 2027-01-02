@@ -100,6 +100,78 @@ describe("diffview.line_map map", function()
   end)
 end)
 
+describe("diffview.line_map map_range", function()
+  ---@param expected { [1]: integer, [2]: integer, [3]: boolean }
+  local function check(expected, hunks, first, last)
+    eq(expected, { line_map.map_range(hunks, first, last) })
+  end
+
+  it("shifts a range by the changes before it, and only those", function()
+    check({ 5, 7, false }, { { 0, 0, 1, 3 }, { 4, 0, 8, 2 } }, 2, 4)
+    check({ 2, 4, false }, { { 1, 3, 0, 0 } }, 5, 7)
+    check({ 7, 7, false }, {}, 7, 7)
+  end)
+
+  it("takes in lines inserted within the range, but not next to it", function()
+    check({ 2, 6, true }, { { 3, 0, 4, 2 } }, 2, 4)
+    check({ 4, 6, false }, { { 1, 0, 2, 2 } }, 2, 4)
+    check({ 2, 4, false }, { { 4, 0, 5, 2 } }, 2, 4)
+  end)
+
+  it("takes in the rewritten text of a hunk over either end", function()
+    check({ 10, 15, true }, { { 10, 4, 10, 6 } }, 11, 12)
+    check({ 2, 6, true }, { { 2, 2, 2, 3 } }, 3, 5)
+    check({ 2, 5, true }, { { 3, 3, 3, 3 } }, 2, 4)
+  end)
+
+  it("leaves out deleted ends", function()
+    check({ 3, 4, true }, { { 3, 2, 2, 0 } }, 3, 6)
+    check({ 2, 3, true }, { { 4, 2, 3, 0 } }, 2, 5)
+  end)
+
+  it("ends before it starts when nothing is left", function()
+    check({ 5, 4, true }, { { 5, 3, 4, 0 } }, 5, 7)
+    check({ 1, 0, true }, { { 1, 3, 0, 0 } }, 1, 2)
+  end)
+
+  it("agrees with where each line of a random edit went", function()
+    math.randomseed(1)
+    for _ = 1, 300 do
+      -- The lines are unique, so where each one went is known.
+      local from, to, where = {}, {}, {}
+      for i = 1, 12 do
+        from[i] = "line " .. i
+        local dice = math.random(8)
+        if dice == 1 then
+          to[#to + 1] = "added before " .. i
+        end
+        if dice ~= 2 then
+          to[#to + 1] = from[i]
+          where[i] = #to
+        end
+      end
+      local hunks = vim.diff(
+        table.concat(from, "\n") .. "\n",
+        table.concat(to, "\n") .. "\n",
+        { result_type = "indices" }
+      )
+      local first = math.random(12)
+      local last = math.random(first, 12)
+      local intact = where[first] ~= nil
+      for i = first + 1, last do
+        intact = intact and where[i] == where[i - 1] + 1
+      end
+
+      local new_first, new_last, changed =
+        line_map.map_range(hunks --[[@as integer[][] ]], first, last)
+      eq(not intact, changed)
+      eq(where[first] or new_first, new_first)
+      eq(where[last] or new_last, new_last)
+      assert.is_true(1 <= new_first and new_first <= new_last + 1 and new_last <= #to)
+    end
+  end)
+end)
+
 describe("diffview.line_map between", function()
   it("reports a blank line as touched when the next revision is empty", function()
     for _, from in ipairs({ { "" }, { "a", "" }, { "", "a" }, { "a", "", "b" } }) do
